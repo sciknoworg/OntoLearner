@@ -212,11 +212,3 @@ set how the examples are written:
 
    print(learner.prompt_template)                  # the prompt in use
    print(learner.build_prompt("Paris is a city."))  # filled for one text, no API call
-
-.. note::
-
-   ``XuanJiFSLearner`` supports **ontology construction only**.
-   ``ontology_expansion`` raises ``NotImplementedError``. Some canonical-name
-   correction rules are specific to the LLMs4OL challenge data and may not
-   generalize to other ontologies; pass ``entity_aliases={}`` to turn the
-   alias table off.

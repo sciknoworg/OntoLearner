@@ -28,13 +28,14 @@ class XuanJiFSLearner(PrimitiveOntologyLearner):
     """
     Few-shot LLM learner for ontology construction (the XuanJi submission); expansion is not supported.
 
-    ``fit`` picks example documents and, with ``adaptive_few_shot``, indexes the training documents for retrieval;
-    nothing is trained. ``predict`` sends one prompt per document, reads the ``head | relation | tail`` answer,
-    corrects it with the submission's rules and keeps the ``is-a`` and ``instance-of`` triples (``kept_relations``).
+    ``fit`` picks fixed example documents and, with ``retrieve_similar_examples``, indexes the training documents to
+    find similar ones; nothing is trained. ``predict`` sends one prompt per document, reads the
+    ``head | relation | tail`` answer, corrects it with the submission's rules and keeps the ``is-a`` and
+    ``instance-of`` triples (``relations_to_keep``).
 
     Example::
 
-        learner = XuanJiFSLearner(model_id="gpt-5.4", api_key=api_key, adaptive_few_shot=True)
+        learner = XuanJiFSLearner(model_id="gpt-5.4", api_key=api_key, retrieve_similar_examples=True)
         learner.load()
         learner.fit(train_data, task="ontology_construction", ontologizer=False)
         predictions = learner.predict(test_data, task="ontology_construction", ontologizer=False)
@@ -48,42 +49,42 @@ class XuanJiFSLearner(PrimitiveOntologyLearner):
                  base_url: Optional[str] = None,
                  max_new_tokens: int = 32768,
                  disable_thinking: bool = False,
-                 max_train: Optional[int] = None,
-                 adaptive_few_shot: bool = False,
+                 max_train_records: Optional[int] = None,
+                 retrieve_similar_examples: bool = False,
                  *,
                  # Model calls
                  temperature: float = 0.0,
-                 timeout: float = 120.0,
-                 max_attempts: int = 6,
+                 request_timeout: float = 120.0,
+                 max_request_attempts: int = 6,
                  # Examples in the prompt
-                 num_examples: int = 5,
-                 example_pool_size: int = 15,
-                 example_text_chars: int = 2000,
-                 example_max_triples: int = 20,
+                 examples_per_prompt: int = 5,
+                 fixed_example_pool_size: int = 15,
+                 max_example_chars: int = 2000,
+                 max_example_triples: int = 20,
                  # Adaptive retrieval of examples
-                 retrieval_pool_size: int = 2000,
-                 retrieval_weights: Optional[Dict[str, float]] = None,
-                 min_similarity: float = 0.03,
+                 max_indexed_train_records: int = 2000,
+                 retrieval_score_weights: Optional[Dict[str, float]] = None,
+                 min_tfidf_similarity: float = 0.03,
                  tfidf_max_features: int = 5000,
                  tfidf_ngram_range: Tuple[int, int] = (1, 2),
                  domain_keywords: Optional[Dict[str, Iterable[str]]] = None,
                  # Prompt
                  prompt_template: Optional[str] = None,
-                 examples_block: str = "Here are examples:\n{examples}\n",
-                 example_format: str = ("Example {number}:\nTitle: {title}\nText: {text}\n\n"
-                                        "Output triples:\n{triples}\n---"),
-                 max_text_chars: int = 16000,
+                 examples_section_template: str = "Here are examples:\n{examples}\n",
+                 example_template: str = ("Example {number}:\nTitle: {title}\nText: {text}\n\n"
+                                          "Output triples:\n{triples}\n---"),
+                 max_document_chars: int = 16000,
                  # Corrections of the predicted triples
-                 entity_aliases: Optional[Dict[str, str]] = None,
-                 disease_tokens: Optional[Iterable[str]] = None,
-                 named_individual_heads: Optional[Iterable[str]] = None,
-                 instance_of_to_is_a: Optional[Iterable[Tuple[str, str]]] = None,
-                 placeholder_triples: Optional[Iterable[Sequence[str]]] = None,
-                 non_taxonomic_patterns: Optional[Sequence[Tuple[str, str]]] = None,
-                 stop_entities: Optional[Iterable[str]] = None,
-                 relation_words: Optional[Iterable[str]] = None,
-                 disjoint_opposites: Optional[Iterable[Tuple[str, str]]] = None,
-                 kept_relations: Optional[Iterable[str]] = None,
+                 entity_spelling_corrections: Optional[Dict[str, str]] = None,
+                 disease_name_keywords: Optional[Iterable[str]] = None,
+                 self_typed_named_individuals: Optional[Iterable[str]] = None,
+                 instance_of_to_is_a_pairs: Optional[Iterable[Tuple[str, str]]] = None,
+                 prompt_placeholder_triples: Optional[Iterable[Sequence[str]]] = None,
+                 non_taxonomic_regex_rules: Optional[Sequence[Tuple[str, str]]] = None,
+                 non_entity_generic_words: Optional[Iterable[str]] = None,
+                 non_entity_function_words: Optional[Iterable[str]] = None,
+                 opposite_word_pairs: Optional[Iterable[Tuple[str, str]]] = None,
+                 relations_to_keep: Optional[Iterable[str]] = None,
                  # Record field
                  construction_target: str = "primitive-ontology-triples") -> None:
         r"""
@@ -91,46 +92,52 @@ class XuanJiFSLearner(PrimitiveOntologyLearner):
             model_id: Model used when ``load`` gets none (``gpt-5.4`` in the submission).
             api_key: API key; ``None`` reads ``OPENAI_API_KEY``.
             base_url: OpenAI-compatible endpoint; ``None`` uses ``OPENAI_BASE_URL`` or the OpenAI API.
-            max_new_tokens: Maximum length of the answer.
+            max_new_tokens: Maximum length of the answer, in tokens.
             disable_thinking: Ask the endpoint to turn reasoning off (DeepSeek-style APIs only).
-            max_train: Optional cap on the training records, chosen for relation variety.
-            adaptive_few_shot: Retrieve the most similar training documents per input, instead of fixed examples.
+            max_train_records: Optional cap on the training records used, chosen for relation variety.
+            retrieve_similar_examples: For each document, show the most similar training documents as examples;
+                ``False`` shows the same fixed examples for every document.
             temperature: Sampling temperature.
-            timeout: Seconds before a request times out.
-            max_attempts: Attempts per request when the endpoint is busy or times out.
-            num_examples: Example documents shown in each prompt.
-            example_pool_size: Fixed example documents that ``fit`` picks (best-scoring, varied relations).
-            example_text_chars: Characters of each example's text shown in the prompt.
-            example_max_triples: Triples of each example shown in the prompt.
-            retrieval_pool_size: Training documents indexed for adaptive retrieval.
-            retrieval_weights: Weights of the retrieval scores ``tfidf``, ``domain``, ``entities`` and ``density``;
-                ``None``: 0.25, 0.25, 0.20 and 0.30.
-            min_similarity: Smallest TF-IDF similarity for a retrieved example.
+            request_timeout: Seconds before a request times out.
+            max_request_attempts: Attempts per request when the endpoint is busy or times out.
+            examples_per_prompt: Example documents shown in each prompt.
+            fixed_example_pool_size: Fixed example documents that ``fit`` picks (best-scoring, varied relations).
+            max_example_chars: Characters of each example's text shown in the prompt.
+            max_example_triples: Triples of each example shown in the prompt.
+            max_indexed_train_records: Training documents indexed for finding similar examples.
+            retrieval_score_weights: Weights of the four similarity scores ``tfidf``, ``domain``, ``entities`` and
+                ``density``; ``None``: 0.25, 0.25, 0.20 and 0.30.
+            min_tfidf_similarity: Smallest TF-IDF similarity for a training document to count as similar.
             tfidf_max_features: Vocabulary size of the TF-IDF index.
             tfidf_ngram_range: Word n-gram range of the TF-IDF index.
-            domain_keywords: Domain -> keywords, used to match documents of the same domain; ``None``: food,
+            domain_keywords: Domain -> keywords, used to find documents of the same domain; ``None``: food,
                 disease, automotive and chemical keywords.
-            prompt_template: The prompt, with ``{few_shot}``, ``{title}`` and ``{text}`` (required); ``None`` uses
-                the submission's. Write literal braces as ``{{`` and ``}}``.
-            examples_block: Text that fills ``{few_shot}`` when there are examples; must contain ``{examples}``.
-            example_format: One example, with ``{number}``, ``{title}``, ``{text}`` and ``{triples}``.
-            max_text_chars: Characters of the document's text put in the prompt.
-            entity_aliases: Model spelling -> gold spelling, applied to every entity; ``None`` uses the
-                submission's 396 aliases.
-            disease_tokens: Words marking an entity as a disease, for "Overview of X diseases" documents.
-            named_individual_heads: Entities whose ``instance-of named individual`` is retyped to the entity itself.
-            instance_of_to_is_a: (head, tail) pairs whose ``instance-of`` becomes ``is-a``.
-            placeholder_triples: Answer lines copied from the prompt's format examples, which are dropped.
-            non_taxonomic_patterns: (regular expression, relation) rules that find non-taxonomic triples in the text.
-            stop_entities: Words that are never an entity of those rules.
-            relation_words: Function words that are never an entity of those rules.
-            disjoint_opposites: Pairs of opposite words (``benign``/``malignant``) that make two entities disjoint.
-            kept_relations: Relations kept in the final triples, compared without case, spaces, hyphens, underscores
-                or colons; ``None``: ``is-a``, ``instance-of`` and their synonyms.
+            prompt_template: The prompt, with ``{examples_section}``, ``{title}`` and ``{text}`` (required);
+                ``None`` uses the submission's. Write literal braces as ``{{`` and ``}}``.
+            examples_section_template: What fills ``{examples_section}`` when there are examples; must contain
+                ``{examples}``.
+            example_template: One example, with ``{number}``, ``{title}``, ``{text}`` and ``{triples}``.
+            max_document_chars: Characters of the document's text put in the prompt.
+            entity_spelling_corrections: Model spelling -> gold spelling, applied to every entity; ``None`` uses
+                the submission's 396 corrections.
+            disease_name_keywords: Words that mark an entity as a disease, for "Overview of X diseases" documents.
+            self_typed_named_individuals: Entities whose ``instance-of named individual`` triple is retyped to
+                the entity itself.
+            instance_of_to_is_a_pairs: (head, tail) pairs whose ``instance-of`` triple becomes ``is-a``.
+            prompt_placeholder_triples: The prompt's own format examples (``head | relation | tail``), dropped
+                when the model repeats them.
+            non_taxonomic_regex_rules: (regular expression, relation) rules that find non-taxonomic triples in
+                the text.
+            non_entity_generic_words: Generic words (``example``, ``type``, ...) that those rules never take as
+                an entity.
+            non_entity_function_words: Function words (``is``, ``the``, ...) that those rules never take as an
+                entity.
+            opposite_word_pairs: Pairs of opposite words (``benign``/``malignant``) that make two entities disjoint.
+            relations_to_keep: Relations kept in the final triples, compared without case, spaces, hyphens,
+                underscores or colons; ``None``: ``is-a``, ``instance-of`` and their synonyms.
             construction_target: Record field holding the triples.
-
         Raises:
-            ValueError: If a template has an unknown placeholder or lacks a required one, or ``retrieval_weights``
+            ValueError: If a template has an unknown placeholder or lacks a required one, or ``retrieval_score_weights``
                 does not have the four scores.
         """
         super().__init__()
@@ -141,23 +148,25 @@ class XuanJiFSLearner(PrimitiveOntologyLearner):
         self.max_new_tokens = max_new_tokens
         self.disable_thinking = disable_thinking
         self.temperature = temperature
-        self.timeout = timeout
-        self.max_attempts = max_attempts
+        self.request_timeout = request_timeout
+        self.max_request_attempts = max_request_attempts
 
         # ---- Examples and retrieval ----
-        self.max_train = max_train
-        self.adaptive_few_shot = adaptive_few_shot
-        self.num_examples = num_examples
-        self.example_pool_size = example_pool_size
-        self.example_text_chars = example_text_chars
-        self.example_max_triples = example_max_triples
-        self.retrieval_pool_size = retrieval_pool_size
-        if retrieval_weights is None:
-            retrieval_weights = {"tfidf": 0.25, "domain": 0.25, "entities": 0.20, "density": 0.30}
-        if set(retrieval_weights) != {"tfidf", "domain", "entities", "density"}:
-            raise ValueError("retrieval_weights needs exactly the scores 'tfidf', 'domain', 'entities' and 'density'.")
-        self.retrieval_weights = dict(retrieval_weights)
-        self.min_similarity = min_similarity
+        self.max_train_records = max_train_records
+        self.retrieve_similar_examples = retrieve_similar_examples
+        self.examples_per_prompt = examples_per_prompt
+        self.fixed_example_pool_size = fixed_example_pool_size
+        self.max_example_chars = max_example_chars
+        self.max_example_triples = max_example_triples
+        self.max_indexed_train_records = max_indexed_train_records
+        if retrieval_score_weights is None:
+            retrieval_score_weights = {"tfidf": 0.25, "domain": 0.25, "entities": 0.20, "density": 0.30}
+        if set(retrieval_score_weights) != {"tfidf", "domain", "entities", "density"}:
+            raise ValueError(
+                "retrieval_score_weights needs exactly the scores 'tfidf', 'domain', 'entities' and 'density'."
+            )
+        self.retrieval_score_weights = dict(retrieval_score_weights)
+        self.min_tfidf_similarity = min_tfidf_similarity
         self.tfidf_max_features = tfidf_max_features
         self.tfidf_ngram_range = tuple(tfidf_ngram_range)
         if domain_keywords is None:
@@ -212,8 +221,8 @@ class XuanJiFSLearner(PrimitiveOntologyLearner):
 
         # ---- Prompt ----
         if prompt_template is None:
-            # The submission's prompt; build_prompt fills {few_shot}, {title} and {text}.
-            prompt_template = """{few_shot}
+            # The submission's prompt; build_prompt fills {examples_section}, {title} and {text}.
+            prompt_template = """{examples_section}
 Extract ALL ontology triples from the text below. Each triple is: head | relation | tail
 
 === DIRECTION 4: ENTITY NAME SPAN-LEVEL EXACT COPYING ===
@@ -466,18 +475,18 @@ Example: "property determined by test method" → property is defined by test me
 
 Return ONLY the pipe-delimited triples, one per line:"""
         self.prompt_template = self._check_template("prompt_template", prompt_template,
-                                                    allowed=("few_shot", "title", "text"), required=("text",))
-        self.examples_block = self._check_template("examples_block", examples_block, allowed=("examples",),
-                                                   required=("examples",))
-        self.example_format = self._check_template("example_format", example_format,
+                                                    allowed=("examples_section", "title", "text"), required=("text",))
+        self.examples_section_template = self._check_template(
+            "examples_section_template", examples_section_template, allowed=("examples",), required=("examples",))
+        self.example_template = self._check_template("example_template", example_template,
                                                    allowed=("number", "title", "text", "triples"))
-        self.max_text_chars = max_text_chars
+        self.max_document_chars = max_document_chars
 
         # ---- Corrections of the predicted triples ----
-        if entity_aliases is None:
+        if entity_spelling_corrections is None:
             # The submission's alias table (model spelling -> gold spelling), built over many rounds of the
             # challenge; the comments record each round.
-            entity_aliases = {
+            entity_spelling_corrections = {
                 "namedindividual": "named individual",
                 "waterbody": "water body",
                 "freshwater body": "fresh water body",
@@ -959,26 +968,26 @@ Return ONLY the pipe-delimited triples, one per line:"""
                 "codelist licenses": "codelist_license",  # 2x plural+space->underscore (0)
                 "22130 - freshwater fish": "22130 - freshwater fish (efsa foodex2)",  # 2x FoodEx suffix (0.35)
             }
-        self.entity_aliases = {key.lower(): value for key, value in entity_aliases.items()}
-        if disease_tokens is None:
-            disease_tokens = (
+        self.entity_spelling_corrections = {key.lower(): value for key, value in entity_spelling_corrections.items()}
+        if disease_name_keywords is None:
+            disease_name_keywords = (
                 "disease", "syndrome", "deficiency", "disorder", "myopathy", "dystrophy",
                 "anemia", "amaurosis", "cataract", "hypotrichosis", "microcephaly",
                 "hyperphenylalaninemia",
             )
-        self.disease_tokens = tuple(disease_tokens)
-        if named_individual_heads is None:
-            named_individual_heads = {
+        self.disease_name_keywords = tuple(disease_name_keywords)
+        if self_typed_named_individuals is None:
+            self_typed_named_individuals = {
                 "cube",
                 "refractive index",
                 "youngs modulus",
                 "planck time",
                 "thermal expansion coefficient",
             }
-        self.named_individual_heads = {head.lower() for head in named_individual_heads}
-        if instance_of_to_is_a is None:
+        self.self_typed_named_individuals = {head.lower() for head in self_typed_named_individuals}
+        if instance_of_to_is_a_pairs is None:
             # Compared without case, spaces or underscores.
-            instance_of_to_is_a = {
+            instance_of_to_is_a_pairs = {
                 ("greenwichmeantimezoneidentifier", "timezoneidentifier"),
                 ("militarytimezoneidentifier", "timezoneidentifier"),
                 ("pilatussettemp", "quality"),
@@ -987,20 +996,21 @@ Return ONLY the pipe-delimited triples, one per line:"""
                 ("relativehumidityset", "relativehumidity"),
                 ("relativehumiditymeasured", "relativehumidity"),
             }
-        self.instance_of_to_is_a = {(self._compact_name(head), self._compact_name(tail))
-                                    for head, tail in instance_of_to_is_a}
-        if placeholder_triples is None:
+        self.instance_of_to_is_a_pairs = {(self._compact_name(head), self._compact_name(tail))
+                                    for head, tail in instance_of_to_is_a_pairs}
+        if prompt_placeholder_triples is None:
             # The prompt's own format examples, which a model sometimes repeats.
-            placeholder_triples = {
+            prompt_placeholder_triples = {
                 ("subclass", "is-a", "superclass"),
                 ("head", "relation_name", "tail"),
                 ("head", "relation name", "tail"),
                 ("head", "relation", "tail"),
                 ("term", "instance-of", "type"),
             }
-        self.placeholder_triples = {tuple(part.lower() for part in triple) for triple in placeholder_triples}
-        if non_taxonomic_patterns is None:
-            non_taxonomic_patterns = [
+        self.prompt_placeholder_triples = {tuple(part.lower() for part in triple)
+                                           for triple in prompt_placeholder_triples}
+        if non_taxonomic_regex_rules is None:
+            non_taxonomic_regex_rules = [
                 # --- Equivalent relations ---
                 (r"(.+?)\s+is\s+equivalent\s+class\s+to\s+(.+?)\s*[\.\n,;]",
                  "equivalent class"),
@@ -1051,26 +1061,26 @@ Return ONLY the pipe-delimited triples, one per line:"""
                 (r"(.+?)\s+also\s+known\s+as\s+(.+?)\s*[\.\n,;]",
                  "also known as"),
             ]
-        self.non_taxonomic_patterns = [(pattern, relation) for pattern, relation in non_taxonomic_patterns]
-        if stop_entities is None:
-            stop_entities = {
+        self.non_taxonomic_regex_rules = [(pattern, relation) for pattern, relation in non_taxonomic_regex_rules]
+        if non_entity_generic_words is None:
+            non_entity_generic_words = {
                 "example", "figure", "table", "section", "chapter", "reference",
                 "note", "et", "al", "etc", "ie", "eg", "definition", "description",
                 "type", "kind", "form", "instance", "class", "subclass", "subtype",
                 "category", "individual", "entity", "concept", "relation", "property",
                 "characteristic", "feature", "attribute", "value", "data", "information",
             }
-        self.stop_entities = {word.lower() for word in stop_entities}
-        if relation_words is None:
-            relation_words = {
+        self.non_entity_generic_words = {word.lower() for word in non_entity_generic_words}
+        if non_entity_function_words is None:
+            non_entity_function_words = {
                 "is", "are", "was", "were", "to", "a", "an", "the", "of", "in", "on",
                 "at", "by", "for", "with", "from", "as", "has", "have", "be", "been",
                 "it", "its", "this", "that", "these", "those", "or", "and", "not",
                 "also", "other", "each", "all", "some", "any", "such", "both",
             }
-        self.relation_words = {word.lower() for word in relation_words}
-        if disjoint_opposites is None:
-            disjoint_opposites = {
+        self.non_entity_function_words = {word.lower() for word in non_entity_function_words}
+        if opposite_word_pairs is None:
+            opposite_word_pairs = {
                 # Cellular/organismal structure
                 ("multicellular", "acellular"),
                 ("unicellular", "multicellular"),
@@ -1130,23 +1140,23 @@ Return ONLY the pipe-delimited triples, one per line:"""
                 ("volatile", "nonvolatile"),
                 # Add more as discovered
             }
-        self.disjoint_opposites = list(dict.fromkeys(tuple(pair) for pair in disjoint_opposites))
-        if kept_relations is None:
+        self.opposite_word_pairs = list(dict.fromkeys(tuple(pair) for pair in opposite_word_pairs))
+        if relations_to_keep is None:
             # is-a, instance-of and their synonyms: the submission found its non-taxonomic triples ~2.5% precise.
-            kept_relations = {
+            relations_to_keep = {
                 "isa", "subclassof", "subtypeof", "rdfssubclassof", "rdfsubclassof",
                 "hassubtype", "hassubclass",
                 "instanceof", "instanciates", "rdftype", "type", "typeof",
                 "isatypeof", "hasinstance",
             }
-        self.kept_relations = {self._compact_relation(relation) for relation in kept_relations}
+        self.relations_to_keep = {self._compact_relation(relation) for relation in relations_to_keep}
 
         # ---- Record field ----
         self.construction_target = construction_target
 
         # ---- Built by load() and fit() ----
         self.client = None
-        self.few_shot_docs: List[Dict[str, Any]] = []
+        self.fixed_examples: List[Dict[str, Any]] = []
         self._trained = False
         self._all_train_samples: List[tuple] = []
         self._tfidf_vectorizer = None
@@ -1191,7 +1201,7 @@ Return ONLY the pipe-delimited triples, one per line:"""
             self.model_id = model_id
         from openai import OpenAI
 
-        client_kwargs: Dict[str, Any] = {"timeout": self.timeout}
+        client_kwargs: Dict[str, Any] = {"timeout": self.request_timeout}
         if self.api_key:
             client_kwargs["api_key"] = self.api_key
         if self.base_url:
@@ -1219,19 +1229,19 @@ Return ONLY the pipe-delimited triples, one per line:"""
                 raise ValueError(f"Construction training records need '{self.construction_target}'.")
         # (id, context, triples) per record
         all_parsed = [(s["id"], s["context"], s.get(self.construction_target, [])) for s in data]
-        samples = self._select_training_samples(all_parsed) if self.max_train else all_parsed
+        samples = self._select_training_samples(all_parsed) if self.max_train_records else all_parsed
 
-        self._all_train_samples = all_parsed[:self.retrieval_pool_size]
-        if self.adaptive_few_shot:
+        self._all_train_samples = all_parsed[:self.max_indexed_train_records]
+        if self.retrieve_similar_examples:
             self._build_tfidf_index()
 
-        max_docs = min(len(samples), self.example_pool_size)
-        self.few_shot_docs = self._build_few_shot_documents(samples=samples, max_docs=max_docs)
+        max_docs = min(len(samples), self.fixed_example_pool_size)
+        self.fixed_examples = self._pick_fixed_examples(samples=samples, max_docs=max_docs)
         self._trained = True
 
     def _select_training_samples(self, all_parsed: List[tuple]) -> List[tuple]:
-        """Cap the training records at ``max_train``, preferring varied relations."""
-        max_train = self.max_train
+        """Cap the training records at ``max_train_records``, preferring varied relations."""
+        max_train_records = self.max_train_records
         nontax_samples = []
         tax_mixed = []
         tax_single = []
@@ -1251,13 +1261,13 @@ Return ONLY the pipe-delimited triples, one per line:"""
                 tax_mixed.append(s)
             else:
                 tax_single.append(s)
-        n_nontax = min(max(2, max_train // 5), len(nontax_samples))
+        n_nontax = min(max(2, max_train_records // 5), len(nontax_samples))
         selected = nontax_samples[:n_nontax]
-        remaining = max_train - len(selected)
+        remaining = max_train_records - len(selected)
         selected.extend(tax_mixed[:remaining])
-        if len(selected) < max_train:
-            selected.extend(tax_single[:(max_train - len(selected))])
-        return selected[:max_train]
+        if len(selected) < max_train_records:
+            selected.extend(tax_single[:(max_train_records - len(selected))])
+        return selected[:max_train_records]
 
     def _split_title_and_text(self, context_text: str) -> Tuple[str, str]:
         """Split a context into its title and text."""
@@ -1313,7 +1323,7 @@ Return ONLY the pipe-delimited triples, one per line:"""
         variety_bonus = len(self._classify_triple_types(triples)) * 0.1
         return density + variety_bonus
 
-    def _build_few_shot_documents(self, samples: List[tuple], max_docs: int = 10) -> List[Dict[str, Any]]:
+    def _pick_fixed_examples(self, samples: List[tuple], max_docs: int = 10) -> List[Dict[str, Any]]:
         """Pick the fixed example documents: one of each kind of relation first, then the best-scoring."""
         parsed = []
         for sample_id, context, triples in samples:
@@ -1458,16 +1468,16 @@ Return ONLY the pipe-delimited triples, one per line:"""
         union = len(q_entities | c_entities)
         return intersection / union if union > 0 else 0.0
 
-    def retrieve(self, title: str, text: str, k: Optional[int] = None) -> List[Dict[str, Any]]:
+    def find_similar_examples(self, title: str, text: str, k: Optional[int] = None) -> List[Dict[str, Any]]:
         """
-        Return the ``k`` training documents (default ``num_examples``) that best match a document. Needs ``fit``.
+        Return the ``k`` training documents (default ``examples_per_prompt``) that best match a document. Needs ``fit``.
 
         Candidates come from TF-IDF; each is scored by TF-IDF similarity, same domain, shared entities, and
-        triples per character, weighted by ``retrieval_weights``. Without an index, the fixed examples are used.
+        triples per character, weighted by ``retrieval_score_weights``. Without an index, the fixed examples are used.
         """
-        k = self.num_examples if k is None else k
+        k = self.examples_per_prompt if k is None else k
         if self._tfidf_vectorizer is None or self._tfidf_matrix is None:
-            return self.few_shot_docs[:k]
+            return self.fixed_examples[:k]
 
         query_text = self._tokenize_for_tfidf(title + " " + text[:1000])
         query_vec = self._tfidf_vectorizer.transform([query_text])
@@ -1477,11 +1487,11 @@ Return ONLY the pipe-delimited triples, one per line:"""
         top_n = min(3 * k, len(sims))
         top_indices = np.argsort(sims)[::-1][:top_n]
 
-        weights = self.retrieval_weights
+        weights = self.retrieval_score_weights
         scored_candidates = []
         for idx in top_indices:
             tfidf_sim = float(sims[idx])
-            if tfidf_sim < self.min_similarity:
+            if tfidf_sim < self.min_tfidf_similarity:
                 continue
             sample_id, context, triples = self._all_train_samples[int(idx)]
             doc_title = ""
@@ -1524,56 +1534,56 @@ Return ONLY the pipe-delimited triples, one per line:"""
             scored_candidates.append((combined, {
                 "id": sample_id,
                 "title": doc_title,
-                "text": doc_text[:self.example_text_chars],
-                "triples": triples[:self.example_max_triples],
+                "text": doc_text[:self.max_example_chars],
+                "triples": triples[:self.max_example_triples],
             }))
 
         scored_candidates.sort(key=lambda x: x[0], reverse=True)
         retrieved_docs = [doc for _, doc in scored_candidates[:k]]
 
         if len(retrieved_docs) < k:
-            for doc in self.few_shot_docs:
+            for doc in self.fixed_examples:
                 if len(retrieved_docs) >= k:
                     break
                 if doc["id"] not in {d["id"] for d in retrieved_docs}:
                     retrieved_docs.append(doc)
         return retrieved_docs
 
-    def set_adaptive_few_shot(self, enabled: bool) -> None:
+    def set_retrieve_similar_examples(self, enabled: bool) -> None:
         """Turn adaptive retrieval on or off, also after ``fit``; the index is built when needed."""
-        self.adaptive_few_shot = bool(enabled)
-        if self.adaptive_few_shot and self._trained and self._tfidf_matrix is None:
+        self.retrieve_similar_examples = bool(enabled)
+        if self.retrieve_similar_examples and self._trained and self._tfidf_matrix is None:
             self._build_tfidf_index()
 
     def format_examples(self, documents: List[Dict[str, Any]]) -> str:
-        """Format the first ``num_examples`` example documents and their triples with ``example_format``."""
+        """Format the first ``examples_per_prompt`` example documents and their triples with ``example_template``."""
         if not documents:
             return ""
         blocks = []
-        for i, doc in enumerate(documents[:self.num_examples], 1):
+        for i, doc in enumerate(documents[:self.examples_per_prompt], 1):
             title = str(doc.get("title", ""))
-            text = str(doc.get("text", ""))[:self.example_text_chars]
+            text = str(doc.get("text", ""))[:self.max_example_chars]
             triples = doc.get("triples", [])
             output_lines = []
-            for h, r, t in triples[:self.example_max_triples]:
+            for h, r, t in triples[:self.max_example_triples]:
                 if len([h, r, t]) == 3:
                     output_lines.append(f"{h} | {r} | {t}")
             output_str = "\n".join(output_lines) if output_lines else "(none)"
-            blocks.append(self.example_format.format(number=i, title=title, text=text, triples=output_str))
+            blocks.append(self.example_template.format(number=i, title=title, text=text, triples=output_str))
         return "\n".join(blocks)
 
     def build_prompt(self, text: str, title: str = "", examples: Optional[List[Dict[str, Any]]] = None) -> str:
         """Fill ``prompt_template`` for a document. Needs neither ``fit`` nor ``load``."""
         examples_text = self.format_examples(examples or [])
         return self.prompt_template.format(
-            few_shot=self.examples_block.format(examples=examples_text) if examples_text else "",
+            examples_section=self.examples_section_template.format(examples=examples_text) if examples_text else "",
             title=title,
-            text=text[:self.max_text_chars],
+            text=text[:self.max_document_chars],
         )
 
     def parse_triples(self, raw: str, relation: Optional[str] = None) -> List[Tuple[str, str, str]]:
         """
-        Read ``head | relation | tail`` lines from an answer; self-loops and ``placeholder_triples`` are skipped.
+        Read ``head | relation | tail`` lines from an answer; self-loops and ``prompt_placeholder_triples`` are skipped.
 
         Example:
             >>> XuanJiFSLearner().parse_triples("Apple | is-a | Fruit\\nhead | relation | tail\\nx | is-a | X")
@@ -1590,7 +1600,7 @@ Return ONLY the pipe-delimited triples, one per line:"""
                 if head.lower().strip() == tail.lower().strip():
                     continue
                 key = (head.lower(), rel.lower(), tail.lower())
-                if key in self.placeholder_triples:
+                if key in self.prompt_placeholder_triples:
                     continue
                 if relation is None or rel.lower() == relation.lower():
                     triples.append((head, rel, tail))
@@ -1651,13 +1661,13 @@ Return ONLY the pipe-delimited triples, one per line:"""
         if self.disable_thinking:
             request["extra_body"] = {"thinking": {"type": "disabled"}}
         delay = 2.0
-        for attempt in range(self.max_attempts):
+        for attempt in range(self.max_request_attempts):
             try:
                 response = self.client.chat.completions.create(**request)
                 content = response.choices[0].message.content
                 return content.strip() if content else ""
             except (RateLimitError, APIConnectionError, APITimeoutError):
-                if attempt >= self.max_attempts - 1:
+                if attempt >= self.max_request_attempts - 1:
                     raise
                 time.sleep(delay)
                 delay = min(delay * 2, 30.0)
@@ -1672,7 +1682,7 @@ Return ONLY the pipe-delimited triples, one per line:"""
                     or "request_failed" in message
                     or ("invalid request parameter" in message and "request id" in message)
                 )
-                if not retryable or attempt >= self.max_attempts - 1:
+                if not retryable or attempt >= self.max_request_attempts - 1:
                     raise
                 time.sleep(delay)
                 delay = min(delay * 2, 30.0)
@@ -1687,11 +1697,14 @@ Return ONLY the pipe-delimited triples, one per line:"""
         predictions = []
         for sample in data:
             title, text = self._split_title_and_text(sample["context"])
-            examples = self.retrieve(title, text) if self.adaptive_few_shot else self.few_shot_docs
+            if self.retrieve_similar_examples:
+                examples = self.find_similar_examples(title, text)
+            else:
+                examples = self.fixed_examples
             raw = self.call_llm(self.build_prompt(text=text, title=title, examples=examples))
             all_triples = self.parse_triples(raw)
             triples = self._aggregate_to_triples(*self._split_by_relation(all_triples))
-            triples = self.postprocess(triples, title=title, text=text)
+            triples = self.correct_triples(triples, title=title, text=text)
             predictions.append({"id": sample["id"], self.construction_target: triples})
         return predictions
 
@@ -1708,7 +1721,7 @@ Return ONLY the pipe-delimited triples, one per line:"""
         return f"{parent} disease" if parent else None
 
     def _add_overview_disease_edges(self, triples: List[List[str]], title: str) -> int:
-        """Link disease-like entities (``disease_tokens``) to the disease named in the title."""
+        """Link disease-like entities (``disease_name_keywords``) to the disease named in the title."""
         parent = self._derive_overview_disease_parent(title)
         if not parent:
             return 0
@@ -1721,7 +1734,7 @@ Return ONLY the pipe-delimited triples, one per line:"""
             tail_lower = tail.lower()
             if head_lower == parent or tail_lower == parent:
                 continue
-            if not any(token in head_lower for token in self.disease_tokens):
+            if not any(token in head_lower for token in self.disease_name_keywords):
                 continue
             candidate = [head, "is-a", parent]
             key = tuple(candidate)
@@ -1811,7 +1824,7 @@ Return ONLY the pipe-delimited triples, one per line:"""
         return changed
 
     def _normalize_targeted_entities(self, triples: List[List[str]]) -> int:
-        """Respell entities with ``entity_aliases`` and a few spelling rules."""
+        """Respell entities with ``entity_spelling_corrections`` and a few spelling rules."""
         mya = re.compile(r"\b(\d+(?:\.\d+)?)\s+mya\b", re.IGNORECASE)
         # The model often writes "foodproduct" where the gold data has "food product".
         foodproduct = re.compile(r"foodproduct", re.IGNORECASE)
@@ -1825,7 +1838,7 @@ Return ONLY the pipe-delimited triples, one per line:"""
             for idx in (0, 2):
                 entity = triple[idx].strip()
                 normalized = entity
-                alias = self.entity_aliases.get(entity.lower())
+                alias = self.entity_spelling_corrections.get(entity.lower())
                 if alias is not None:
                     normalized = alias
                 normalized = mya.sub(lambda m: f"{m.group(1)}mya", normalized)
@@ -1848,7 +1861,7 @@ Return ONLY the pipe-delimited triples, one per line:"""
         return changed
 
     def _retag_named_individual_instances(self, triples: List[List[str]]) -> int:
-        """Fix ``instance-of named individual`` triples of the ``named_individual_heads``."""
+        """Fix ``instance-of named individual`` triples of the ``self_typed_named_individuals``."""
         changed = 0
         for triple in triples:
             if len(triple) != 3 or triple[1] != "instance-of":
@@ -1861,18 +1874,18 @@ Return ONLY the pipe-delimited triples, one per line:"""
                 triple[2] = "cube"
                 changed += 2
                 continue
-            if head_lower in self.named_individual_heads:
+            if head_lower in self.self_typed_named_individuals:
                 triple[2] = head_lower
                 changed += 1
         return changed
 
     def _retag_verified_instance_of_to_is_a(self, triples: List[List[str]]) -> int:
-        """Turn the ``instance-of`` triples listed in ``instance_of_to_is_a`` into ``is-a``."""
+        """Turn the ``instance-of`` triples listed in ``instance_of_to_is_a_pairs`` into ``is-a``."""
         changed = 0
         for triple in triples:
             if len(triple) != 3 or triple[1] != "instance-of":
                 continue
-            if (self._compact_name(triple[0]), self._compact_name(triple[2])) in self.instance_of_to_is_a:
+            if (self._compact_name(triple[0]), self._compact_name(triple[2])) in self.instance_of_to_is_a_pairs:
                 triple[1] = "is-a"
                 changed += 1
         return changed
@@ -1952,10 +1965,10 @@ Return ONLY the pipe-delimited triples, one per line:"""
         return span.strip()
 
     def _extract_non_taxonomic_by_rules(self, text: str) -> List[List[str]]:
-        """Extract non-taxonomic triples from the text with ``non_taxonomic_patterns``."""
+        """Extract non-taxonomic triples from the text with ``non_taxonomic_regex_rules``."""
         triples = []
         seen = set()
-        for pattern, rel_name in self.non_taxonomic_patterns:
+        for pattern, rel_name in self.non_taxonomic_regex_rules:
             for m in re.finditer(pattern, text, re.IGNORECASE):
                 head = self._clean_entity_span(m.group(1))
                 tail = self._clean_entity_span(m.group(2))
@@ -1965,9 +1978,9 @@ Return ONLY the pipe-delimited triples, one per line:"""
                     continue
                 if len(head) > 120 or len(tail) > 120:
                     continue
-                if head.lower() in self.stop_entities or tail.lower() in self.stop_entities:
+                if head.lower() in self.non_entity_generic_words or tail.lower() in self.non_entity_generic_words:
                     continue
-                if head.lower() in self.relation_words or tail.lower() in self.relation_words:
+                if head.lower() in self.non_entity_function_words or tail.lower() in self.non_entity_function_words:
                     continue
                 if " is a " in m.group(0).lower():
                     continue
@@ -1984,10 +1997,10 @@ Return ONLY the pipe-delimited triples, one per line:"""
         return s
 
     def _detect_disjoint_relations(self, entities: List[str]) -> List[Tuple[str, str]]:
-        """Find entity pairs that match a pair of ``disjoint_opposites``."""
+        """Find entity pairs that match a pair of ``opposite_word_pairs``."""
         disjoint_pairs = []
         normalized_entities = {self._normalize_for_matching(e): e for e in entities}
-        for (opp1, opp2) in self.disjoint_opposites:
+        for (opp1, opp2) in self.opposite_word_pairs:
             norm_opp1 = self._normalize_for_matching(opp1)
             norm_opp2 = self._normalize_for_matching(opp2)
             matched_e1 = None
@@ -2001,12 +2014,12 @@ Return ONLY the pipe-delimited triples, one per line:"""
                 disjoint_pairs.append((matched_e1, matched_e2))
         return disjoint_pairs
 
-    def postprocess(self, triples: List[List[str]], title: str = "", text: str = "") -> List[List[str]]:
+    def correct_triples(self, triples: List[List[str]], title: str = "", text: str = "") -> List[List[str]]:
         """
-        Apply the submission's corrections to a document's triples and keep the ``kept_relations``.
+        Apply the submission's corrections to a document's triples and keep the ``relations_to_keep``.
 
         Example:
-            >>> XuanJiFSLearner().postprocess([["Minerals", "is-a", "thing"], ["salt", "part of", "sea"]])
+            >>> XuanJiFSLearner().correct_triples([["Minerals", "is-a", "thing"], ["salt", "part of", "sea"]])
             [['mineral', 'is-a', 'thing']]
         """
         triples = [list(t) for t in triples if len(t) == 3]
@@ -2053,5 +2066,5 @@ Return ONLY the pipe-delimited triples, one per line:"""
             if not existing_disjoint:
                 triples.append([e1, "disjointwith", e2])
 
-        # Keep only the kept_relations (by default is-a / instance-of and their synonyms).
-        return [triple for triple in triples if self._compact_relation(triple[1]) in self.kept_relations]
+        # Keep only the relations_to_keep (by default is-a / instance-of and their synonyms).
+        return [triple for triple in triples if self._compact_relation(triple[1]) in self.relations_to_keep]
