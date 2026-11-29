@@ -85,18 +85,20 @@ Generating Documents
 
 ``SyntheticGenerator`` produces documents associated with the two ontology
 partitions. The OpenAI-based extraction settings below belong to
-**synthetic-data preparation**, not to XuanJi's own inference method.
+**synthetic-data preparation**, not to XuanJi's own inference method. Fill in
+your keys directly in the script, and do not commit them.
 
 .. code-block:: python
 
-   import os
    from openai import OpenAI
    from ontolearner.text2onto import SyntheticGenerator, SyntheticDataPreprocessor
 
-   api_key = os.environ["OPENAI_API_KEY"]
+   api_key = ""   # OpenAI API key
+   hf_token = ""  # Hugging Face token, if the model needs one
+
    generator = SyntheticGenerator(
-       model_id=os.getenv("TEXT2ONTO_MODEL_ID", "Qwen/Qwen2.5-0.5B-Instruct"),
-       token=os.getenv("HF_TOKEN", ""),
+       model_id="Qwen/Qwen2.5-0.5B-Instruct",
+       token=hf_token,
        extraction_method="openai",
        openai_api_key=api_key,
        openai_model="gpt-4o-mini",
@@ -151,9 +153,9 @@ examples and retrieval index; it does not update model weights.
    from ontolearner.learner.primitive import XuanJiFSLearner
 
    learner = XuanJiFSLearner(
-       model_id=os.getenv("XUANJI_MODEL_ID", "gpt-5.4"),
+       model_id="gpt-5.4",
        api_key=api_key,
-       base_url=os.getenv("XUANJI_BASE_URL"),
+       base_url=None,           # another OpenAI-compatible endpoint, if needed
        adaptive_few_shot=True,
    )
 
@@ -183,9 +185,38 @@ Run construction with ``LearnerPipeline``. Each predicted record contains
    print("Metrics:", outputs.get("metrics"))
    print("Elapsed time:", outputs.get("elapsed_time"))
 
+Prompt and Settings
+~~~~~~~~~~~~~~~~~~~
+
+Every setting is a constructor argument, with the submission's values as
+defaults, and ``learner.get_config()`` returns the current settings. They
+cover the model calls (``temperature``, ``timeout``, ``max_attempts``), the
+examples (``num_examples``, ``example_pool_size``), adaptive retrieval
+(``retrieval_weights``, ``min_similarity``, ``domain_keywords``), the prompt,
+and the correction rules (``entity_aliases``, ``kept_relations`` and others).
+
+The prompt is ``prompt_template``, with the placeholders ``{few_shot}`` (the
+examples), ``{title}`` and ``{text}``; a custom prompt should still ask for
+``head | relation | tail`` lines. ``examples_block`` and ``example_format``
+set how the examples are written:
+
+.. code-block:: python
+
+   learner = XuanJiFSLearner(
+       model_id="gpt-5.4",
+       api_key=api_key,
+       prompt_template="{few_shot}Extract is-a and instance-of triples as "
+                       "head | relation | tail lines.\nTitle: {title}\nText: {text}",
+       kept_relations=["is-a", "instance-of", "part of"],  # also keep part-of triples
+   )
+
+   print(learner.prompt_template)                  # the prompt in use
+   print(learner.build_prompt("Paris is a city."))  # filled for one text, no API call
+
 .. note::
 
    ``XuanJiFSLearner`` supports **ontology construction only**.
    ``ontology_expansion`` raises ``NotImplementedError``. Some canonical-name
    correction rules are specific to the LLMs4OL challenge data and may not
-   generalize to other ontologies.
+   generalize to other ontologies; pass ``entity_aliases={}`` to turn the
+   alias table off.

@@ -64,17 +64,40 @@ AutoRAGLearner
    :undoc-members:
    :show-inheritance:
 
-AutoRetriever
----------------------
-.. autoclass:: ontolearner.base.learner.AutoRetriever
-   :members:
-   :undoc-members:
-   :show-inheritance:
-
 LaboroAIPrimitiveLearner
 -------------------------
 .. autoclass:: ontolearner.learner.primitive.laboroai.LaboroAIPrimitiveLearner
    :members:
    :undoc-members:
    :show-inheritance:
-   :special-members: __init__
+
+HybridAISquaredZSLearner
+-------------------------
+.. autoclass:: ontolearner.learner.primitive.hybridsquared.HybridAISquaredZSLearner
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :inherited-members: PrimitiveOntologyLearner
+
+HybridAISquaredPerRelationLearner
+----------------------------------
+.. autoclass:: ontolearner.learner.primitive.hybridsquared.HybridAISquaredPerRelationLearner
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :inherited-members: PrimitiveOntologyLearner
+
+HybridAISquaredSFTLearner
+-------------------------
+.. autoclass:: ontolearner.learner.primitive.hybridsquared.HybridAISquaredSFTLearner
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :inherited-members: PrimitiveOntologyLearner
+
+XuanJiFSLearner
+-------------------------
+.. autoclass:: ontolearner.learner.primitive.xuanji.XuanJiFSLearner
+   :members:
+   :undoc-members:
+   :show-inheritance:

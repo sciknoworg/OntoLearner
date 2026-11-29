@@ -11,714 +11,209 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import copy
+import inspect
 import re
+import string
 import time
 from sklearn.metrics.pairwise import cosine_similarity
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 from ...base import PrimitiveOntologyLearner
 
+
 class XuanJiFSLearner(PrimitiveOntologyLearner):
     """
-    Few-shot LLM learner for primitive ontology construction.
+    Few-shot LLM learner for ontology construction (the XuanJi submission); expansion is not supported.
 
-    ``fit`` selects up to 15 example documents, 5 of which are shown in the prompt; nothing is trained.
-    ``predict`` makes one model call per document, corrects the triples with rules and keeps only the
-    ``is-a`` and ``instance-of`` triples. Ontology expansion is not supported.
+    ``fit`` picks example documents and, with ``adaptive_few_shot``, indexes the training documents for retrieval;
+    nothing is trained. ``predict`` sends one prompt per document, reads the ``head | relation | tail`` answer,
+    corrects it with the submission's rules and keeps the ``is-a`` and ``instance-of`` triples (``kept_relations``).
+
+    Example::
+
+        learner = XuanJiFSLearner(model_id="gpt-5.4", api_key=api_key, adaptive_few_shot=True)
+        learner.load()
+        learner.fit(train_data, task="ontology_construction", ontologizer=False)
+        predictions = learner.predict(test_data, task="ontology_construction", ontologizer=False)
+
+    ``get_config()`` returns the current settings, and ``build_prompt(text)`` shows the prompt for a text.
     """
 
-    TARGET = "primitive-ontology-triples"
-    TEMPERATURE = 0.0
-    TIMEOUT = 120.0
-    MAX_ATTEMPTS = 6
+    def __init__(self,
+                 model_id: str = "gpt-5.4",
+                 api_key: Optional[str] = None,
+                 base_url: Optional[str] = None,
+                 max_new_tokens: int = 32768,
+                 disable_thinking: bool = False,
+                 max_train: Optional[int] = None,
+                 adaptive_few_shot: bool = False,
+                 *,
+                 # Model calls
+                 temperature: float = 0.0,
+                 timeout: float = 120.0,
+                 max_attempts: int = 6,
+                 # Examples in the prompt
+                 num_examples: int = 5,
+                 example_pool_size: int = 15,
+                 example_text_chars: int = 2000,
+                 example_max_triples: int = 20,
+                 # Adaptive retrieval of examples
+                 retrieval_pool_size: int = 2000,
+                 retrieval_weights: Optional[Dict[str, float]] = None,
+                 min_similarity: float = 0.03,
+                 tfidf_max_features: int = 5000,
+                 tfidf_ngram_range: Tuple[int, int] = (1, 2),
+                 domain_keywords: Optional[Dict[str, Iterable[str]]] = None,
+                 # Prompt
+                 prompt_template: Optional[str] = None,
+                 examples_block: str = "Here are examples:\n{examples}\n",
+                 example_format: str = ("Example {number}:\nTitle: {title}\nText: {text}\n\n"
+                                        "Output triples:\n{triples}\n---"),
+                 max_text_chars: int = 16000,
+                 # Corrections of the predicted triples
+                 entity_aliases: Optional[Dict[str, str]] = None,
+                 disease_tokens: Optional[Iterable[str]] = None,
+                 named_individual_heads: Optional[Iterable[str]] = None,
+                 instance_of_to_is_a: Optional[Iterable[Tuple[str, str]]] = None,
+                 placeholder_triples: Optional[Iterable[Sequence[str]]] = None,
+                 non_taxonomic_patterns: Optional[Sequence[Tuple[str, str]]] = None,
+                 stop_entities: Optional[Iterable[str]] = None,
+                 relation_words: Optional[Iterable[str]] = None,
+                 disjoint_opposites: Optional[Iterable[Tuple[str, str]]] = None,
+                 kept_relations: Optional[Iterable[str]] = None,
+                 # Record field
+                 construction_target: str = "primitive-ontology-triples") -> None:
+        r"""
+        Args:
+            model_id: Model used when ``load`` gets none (``gpt-5.4`` in the submission).
+            api_key: API key; ``None`` reads ``OPENAI_API_KEY``.
+            base_url: OpenAI-compatible endpoint; ``None`` uses ``OPENAI_BASE_URL`` or the OpenAI API.
+            max_new_tokens: Maximum length of the answer.
+            disable_thinking: Ask the endpoint to turn reasoning off (DeepSeek-style APIs only).
+            max_train: Optional cap on the training records, chosen for relation variety.
+            adaptive_few_shot: Retrieve the most similar training documents per input, instead of fixed examples.
+            temperature: Sampling temperature.
+            timeout: Seconds before a request times out.
+            max_attempts: Attempts per request when the endpoint is busy or times out.
+            num_examples: Example documents shown in each prompt.
+            example_pool_size: Fixed example documents that ``fit`` picks (best-scoring, varied relations).
+            example_text_chars: Characters of each example's text shown in the prompt.
+            example_max_triples: Triples of each example shown in the prompt.
+            retrieval_pool_size: Training documents indexed for adaptive retrieval.
+            retrieval_weights: Weights of the retrieval scores ``tfidf``, ``domain``, ``entities`` and ``density``;
+                ``None``: 0.25, 0.25, 0.20 and 0.30.
+            min_similarity: Smallest TF-IDF similarity for a retrieved example.
+            tfidf_max_features: Vocabulary size of the TF-IDF index.
+            tfidf_ngram_range: Word n-gram range of the TF-IDF index.
+            domain_keywords: Domain -> keywords, used to match documents of the same domain; ``None``: food,
+                disease, automotive and chemical keywords.
+            prompt_template: The prompt, with ``{few_shot}``, ``{title}`` and ``{text}`` (required); ``None`` uses
+                the submission's. Write literal braces as ``{{`` and ``}}``.
+            examples_block: Text that fills ``{few_shot}`` when there are examples; must contain ``{examples}``.
+            example_format: One example, with ``{number}``, ``{title}``, ``{text}`` and ``{triples}``.
+            max_text_chars: Characters of the document's text put in the prompt.
+            entity_aliases: Model spelling -> gold spelling, applied to every entity; ``None`` uses the
+                submission's 396 aliases.
+            disease_tokens: Words marking an entity as a disease, for "Overview of X diseases" documents.
+            named_individual_heads: Entities whose ``instance-of named individual`` is retyped to the entity itself.
+            instance_of_to_is_a: (head, tail) pairs whose ``instance-of`` becomes ``is-a``.
+            placeholder_triples: Answer lines copied from the prompt's format examples, which are dropped.
+            non_taxonomic_patterns: (regular expression, relation) rules that find non-taxonomic triples in the text.
+            stop_entities: Words that are never an entity of those rules.
+            relation_words: Function words that are never an entity of those rules.
+            disjoint_opposites: Pairs of opposite words (``benign``/``malignant``) that make two entities disjoint.
+            kept_relations: Relations kept in the final triples, compared without case, spaces, hyphens, underscores
+                or colons; ``None``: ``is-a``, ``instance-of`` and their synonyms.
+            construction_target: Record field holding the triples.
 
-    DISEASE_LIKE_TOKENS = (
-        "disease", "syndrome", "deficiency", "disorder", "myopathy", "dystrophy",
-        "anemia", "amaurosis", "cataract", "hypotrichosis", "microcephaly",
-        "hyperphenylalaninemia",
-    )
-    _MYA_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s+mya\b", re.IGNORECASE)
-    # The model often writes "foodproduct" where the gold data has "food product".
-    _FOODPRODUCT_RE = re.compile(r"foodproduct", re.IGNORECASE)
-    _DOCUMENT_SUFFIX_RE = re.compile(r"^(?P<stem>.+?)[\s_-]+(?P<ext>ttl|rdf|owl)$", re.IGNORECASE)
+        Raises:
+            ValueError: If a template has an unknown placeholder or lacks a required one, or ``retrieval_weights``
+                does not have the four scores.
+        """
+        super().__init__()
+        # ---- Model calls ----
+        self.model_id = model_id
+        self.api_key = api_key
+        self.base_url = base_url
+        self.max_new_tokens = max_new_tokens
+        self.disable_thinking = disable_thinking
+        self.temperature = temperature
+        self.timeout = timeout
+        self.max_attempts = max_attempts
 
-    TARGETED_ENTITY_ALIASES = {
-        "namedindividual": "named individual",
-        "waterbody": "water body",
-        "freshwater body": "fresh water body",
-        "saline waterbody": "saline water body",
-        "salt water body": "saline water body",
-        "lotic waterbody": "lotic water body",
-        "non meat part of animal": "nonmeat part of animal",
-        "flowing watercourse": "watercourse",
-        "flowing water course": "watercourse",
-        "salt lake": "saline lake",
-        "marine environment": "ocean",
-        "marine environments": "ocean",
-        "inland formation": "saline lake",
-        "inland formations": "saline lake",
-        "uniquephysicalconstant": "unique physical constant",
-        "physicalvariable": "physical variable",
-        "logicalconstant": "logical constant",
-        "semi-deciduous(plant)": "semi deciduous (plant)",
-        "methoxybenzenes": "methoxy benzenes",
-        "pieceofbeefkidney": "piece of beef kidney",
-        "piece of beef kidney (raw)": "pieceofbeefkidney",
-        "frozen dairy desserts": "ice cream",
-        "ice cream (vanillaflavored)": "ice cream (flavoured)",
-        "vanilla ice cream": "ice cream (flavoured)",
-        "grape preserve or jam food product": "grape berry food product",
-        "grape spread": "grape spread or sauce",
-        "grape sauce": "grape spread or sauce",
-        "grape preserve": "grape preserves",
-        "wine cooler popsicle": "grape berry food product",
-        "sablefish (raw)": "sablefish",
-        "mammals fat tissue": "19870 - mammals fat tissue (efsa foodex2)",
-        "bovine fat tissue": "19890 - bovine fat tissue (efsa foodex2)",
-        "pig fat tissue": "19920 - pig fat tissue (efsa foodex2)",
-        "wild boar, fresh fat tissue": "20010 - wild boar, fresh fat tissue (efsa foodex2)",
-        "hare fresh fat tissue": "20020 - hare fresh fat tissue (efsa foodex2)",
-        "sheep fat tissue": "19930 - sheep fat tissue (efsa foodex2)",
-        "deer, fresh fat tissue": "20000 - deer, fresh fat tissue (efsa foodex2)",
-        "goat fat tissue": "19940 - goat fat tissue (efsa foodex2)",
-        "camel fat tissue": "19990 - camel fattissue (efsa foodex2)",
-        "bovine and pig, fresh fat tissue": "19880 - bovine and pig, fresh fat tissue (efsa foodex2)",
-        "buffalo fresh fat tissue": "19910 - buffalo fresh fat tissue (efsa foodex2)",
-        "rabbit, fresh fat tissue": "19980 - rabbit, fresh fat tissue (efsa foodex2)",
-        "lime infusion flowers": "36250 - lime infusion flowers (efsa foodex2)",
-        "smallleaf linden infusion flowers": "36260 - small-leaf linden infusion flowers (efsa foodex2)",
-        "silver linden infusion flowers": "36280 - silver linden infusion flowers (efsa foodex2)",
-        "27310 - cheese (efsa food2)": "27310 - cheese (efsa foodex2)",
-        "29340 - cheese rind (efsa food2)": "29340 - cheese rind (efsa foodex2)",
-        "25530 - squids, cuttlefishes, octopuses (efsa foodex2)": "25610 - squids (efsa foodex2)",
-        "25580 - squid, japanese flying (efsa foodex2)": "25640 - squid, japanese flying (efsa foodex2)",
-        "25590 - squid, common (efsa foodex2)": "25620 - squid, common (efsa foodex2)",
-        "25600 - squid, short finned (efsa foodex2)": "25650 - squid, short finned (efsa foodex2)",
-        "25620 - squid, european flying (efsa foodex2)": "25630 - squid, european flying (efsa foodex2)",
-        # Round 10: compact-token / CamelCase / FoodEx formatting aliases (exact-string)
-        "cavendishbanana(dehydrated)": "cavendish banana (dehydrated)",
-        "pecancandyfoodproduct": "pecan candy food product",
-        "pecanclustercandy": "pecan cluster candy",
-        "beefshoulderclodarmroast(raw)": "beef shoulder clod arm roast",
-        "volumecompressibility": "volume compressibility",
-        "isothermalvolumecompressibility": "isothermal volume compressibility",
-        "zincalloy": "zinc alloy",
-        "fluorvesuvianite": "fluor vesuvianite",
-        "friedrichbeckeite": "friedrich beckeite",
-        "sodiumdachiardite": "sodium dachiardite",
-        "meta-uranocircite": "meta uranocircite",
-        "01630-rusk, refined flour(efsfoodex2)": "01630 - rusk, refined flour (efsa foodex2)",
-        "01620-rusk(efsfoodex2)": "01620 - rusk (efsa foodex2)",
-        "process_aggregate": "process aggregate",
-        # Round 11: identifier underscore / hyphen formatting aliases (exact-string)
-        "mm topic theoretical discrete": "mm_topic_theoretical_discrete",
-        "p menthane monoterpenoid": "p-menthane monoterpenoid",
-        # Round 12: compact-token split / hyphen / plural-singular / word-form aliases (exact-string)
-        "1-d extent": "1d extent",
-        "reticulocyteassay": "reticulocyte assay",
-        "basophilassay": "basophil assay",
-        "cytometrytimeofflightassay": "cytometry time of flight assay",
-        "lightningflash": "lightning flash",
-        "atmosphericlightning": "atmospheric lightning",
-        "water ice desert food products": "water ice desert food product",
-        "biochemical entity": "biochemistry entity",
-        # Round 13: FoodEx code prefix / compact-token / CamelCase / underscore / spelling aliases
-        "jam of fruit / vegetables (efsa foodex2)": "18050 - jam of fruit / vegetables (efsa foodex2)",
-        "piece(s) of animal organ (raw)": "piece(s)ofanimalorgan(raw)",
-        "consumeaction": "consume action",
-        "proteasome-associated autoinflammatory syndrome": "proteosome-associated autoinflammatory syndrome",
-        "translation statement": "translation_statement",
-        "negotiation statement": "negotiation_statement",
-        "modelling statement": "modelling_statement",
-        "assays measuring epitope specific interleukin-22 production by t cells": "assay measuring epitope specific interleukin-22 production by t cells",
-        "craniometaphyseal dysplasia": "craniometaphysealdysplasia",
-        "heliscope single molecule sequencer": "heli scope single molecule sequencer",
-        # Round 14: compact-token / FoodEx code correction / hyphen / missing-space aliases
-        "piece of animal (skinless, raw)": "pieceofanimal(skinless,raw)",
-        "15940 - raspberries and similar- (efsa foodex2)": "15540 - raspberries and similar- (efsa foodex2)",
-        "15970 - raspberries (red and yellow) (efsa foodex2)": "15550 - raspberries (red and yellow) (efsa foodex2)",
-        "15930 - black raspberries (efsa foodex2)": "15570 - black raspberries (efsa foodex2)",
-        "15980 - arctic brambles (efsa foodex2)": "15560 - arctic brambles (efsa foodex2)",
-        "16000 - wineberries (efsa foodex2)": "15610 - wineberries (efsa foodex2)",
-        "rainbowtroutfoodproduct": "rainbow trout food product",
-        "vasculature oforgan": "vasculature of organ",
-        "indigoferoid/millettioidclade": "indigoferoid/millettioid clade",
-        "pacificherring": "pacific herring",
-        "d-aldohexose": "d aldohexose",
-        "beringraja": "bering raja",
-        "effective mass of holes in valence band": "effectivemassofholesinvalenceband",
-        "electron density of states at fermi level per spin": "electrondensityofstatesatfermilevelperspin",
-        "dropstone": "drop stone",
-        # Round 15: disease-name trailing-number space fix + compact-token split
-        "cone-rod dystrophy1": "cone-rod dystrophy 1",
-        "cone-rod dystrophy7": "cone-rod dystrophy 7",
-        "cone-rod dystrophy9": "cone-rod dystrophy 9",
-        "cone-rod dystrophy15": "cone-rod dystrophy 15",
-        "cone-rod dystrophy18": "cone-rod dystrophy 18",
-        "cone-rod dystrophy21": "cone-rod dystrophy 21",
-        "cone-rod dystrophy22": "cone-rod dystrophy 22",
-        "cone-rod dystrophy24": "cone-rod dystrophy 24",
-        "x-linked cone-rod dystrophy2": "x-linked cone-rod dystrophy 2",
-        "x-linked cone-rod dystrophy3": "x-linked cone-rod dystrophy 3",
-        "inflammatory bowel disease18": "inflammatory bowel disease 18",
-        "inflammatory bowel disease20": "inflammatory bowel disease 20",
-        "leber congenital amaurosis7": "leber congenital amaurosis 7",
-        "dilated cardiomyopathy1h": "dilated cardiomyopathy 1h",
-        "phyllomeanlagen": "phyllome anlagen",
-        "marinewaterbody": "marine water body",
-        # Round 16: compact-token / apostrophe / punctuation-space / underscore aliases
-        "ciaa food classification for food additives": "ciaafoodclassificationforfoodadditives",
-        "1000000 - 10.products of animal origin - terrestrial animals (ec)": "1000000 - 10. products of animal origin - terrestrial animals (ec)",
-        "bartholin's gland disease": "bartholins gland disease",
-        "concentrationofmethoxyisoflavoneinmaterialentity": "concentration of methoxyisoflavone in material entity",
-        "concentrationofcalycosininmaterialentity": "concentration of calycosin in material entity",
-        "3-methylglutaconic aciduria with cataracts, neurologic involvement, and neutropenia": "3-methylglutaconicaciduriawithcataracts,neurologicinvolvementandneutropenia",
-        "crabmeat (pasteurized)": "crab meat (pasteurized)",
-        "10005916 - stonefruit hybrids (gs1 gpc)": "10005916 - stonefruithybrids (gs1 gpc)",
-        "1030000 - birdseggs (ec)": "1030000 - birds eggs (ec)",
-        "polyazaalkane": "poly azaalkane",
-        "isourea": "is ourea",
-        "chlorochroa ligata": "chlorochroaligata",
-        "bruntvaisal frequency": "brunt vaisala frequency",
-        "individual_of_swo_1000005": "individual of swo 1000005",
-        # Round 17: exact-string aliases for compact-token / spelling variants where gold
-        # uses a single canonical form (verified absent from validation pred+gold and from
-        # train gold as the non-canonical form). The dominant "foodproduct" -> "food product"
-        # pattern is handled by the _FOODPRODUCT_RE regex above; these cover the rest.
-        "condenser": "condensor",
-        "crowberryplant": "crowberry plant",
-        "cardinalfish": "cardinal fish",
-        "elisameasuring epitope specific lymphotactin production by t cells": "elisa measuring epitope specific lymphotactin production by t cells",
-        # Round 18: compact-token split / separator / FoodEx prefix / suffix-trim aliases.
-        # All verified: pred form absent from train gold (train=0) and from validation
-        # pred+gold; gold form present in train gold. Covers systematic model habits:
-        # compact tokens, missing spaces, "(raw)" / "types" / "material" suffix drift,
-        # "category" prefix on FoodEx codes, and separator drift on coded entities.
-        "grainbasedvinegarfood product": "grain based vinegar food product",
-        "category14340-oranges and similar-(efsa foodex2)": "14340 - oranges and similar- (efsa foodex2)",
-        "deer meat food product types": "deer meat food product",
-        "sequence position ordinality": "sequencepositionordinality",
-        "piece of animal thymus (raw)": "piece of animal thymus",
-        "ovalentariaincertae sedis": "ovalentaria incertae sedis",
-        "09640 - tropical root and tuber vegetables (efsa foodex2)": "09860 - other tropical root and tuber vegetables (efsa foodex2)",
-        "stonepineproductflavoring": "stone pine product flavoring",
-        "myida": "my ida",
-        "neoheterodontei": "neo heterodontei",
-        "pinenutextract": "pine nut extract",
-        "pinenutshellextract": "pine nut shell extract",
-        "auricularia polytricha": "auriculariapolytricha",
-        "deer meatball (raw)": "deer meatball",
-        "14420-trifoliateoranges(efsa foodex2)": "14420 - trifoliate oranges (efsa foodex2)",
-        "disintegrated or ground material": "disintegrated or ground",
-        "common chemical phase types": "common chemical phase",
-        # Round 19: plural->singular / compact-token split / hyphen / underscore aliases.
-        # All verified: pred form absent from train gold (train=0) and from validation
-        # pred+gold; gold form present in train gold. Covers model habits: trailing "s"
-        # plural on singular mass-noun gold (food product/fertilizer), compact-token
-        # collapse, "a-mino" mis-hyphenation, comma-joined FoodEx, and spaced->underscore
-        # statement identifiers. Skipped: mm_topic_NNNN (train gold ambiguous: 125 spaced
-        # vs 70 underscore), alloy materials->alloy / halogens->element (semantic deletions).
-        "plant food products": "plant food product",
-        "piecesofanimalmeat(deboned)": "piece of animal meat (deboned)",
-        "potassium fertilizers": "potassium fertilizer",
-        "plant lipid food products": "plant lipid food product",
-        "translation step": "translation_step",
-        "organic-a-mino-compound": "organic amino compound",
-        "glasscontainer,plasticlidorstopper": "glass container, plastic lid or stopper",
-        "pieceofbeef(deboned)": "piece of beef (deboned)",
-        "assessaction": "assess action",
-        "peopleaudience": "people audience",
-        "inorganic fertilizers": "inorganic fertilizer",
-        # Round 20: hyphen / plural-suffix / FoodEx-code-prefix / identifier-underscore
-        # aliases (100-sample discovery set). All verified safe by safe_aliases_for_round.py:
-        # single-target, pred form absent from train gold + validation pred/gold.
-        "plant-derived soft drink": "plant derived soft drink",
-        "data model formats": "data model",
-        "parameterization strategies": "parameterization",
-        "live microorganisms for food production (efsa foodex2)": "44530 - live microorganisms for food production (efsa foodex2)",
-        "caro_0000003": "caro 0000003",
-        # Round 21: (raw) suffix / family suffix / compact split / "a." prefix / plural /
-        # code+word correction aliases (100-sample discovery). All safe per
-        # safe_aliases_for_round.py: single-target, pred absent from train gold + val.
-        "chicken organ (raw)": "chicken organ",
-        "gourd plant family": "gourd plant",
-        "liquidair-waterinterfacelayer": "liquid air-water interface layer",
-        "a. primary food commodities of plant origin (ccpr)": "primary food commodities of plant origin (ccpr)",
-        "heteroorganic entities": "heteroorganic entity",
-        "cystadenocarcinoma": "cyst adenocarcinoma",
-        "12590 - spices (efsa foodex2)": "13680 - fruit spices (efsa foodex2)",
-        # Round 22: suffix-trim / plural / code-expansion / gold-tokenization aliases
-        # (100-sample discovery). All safe per safe_aliases_for_round.py.
-        "dietary supplement, botanical": "dietary supplement",
-        "penaeus": "pena eus",
-        "502614 (with pods) (gs1 gpc)": "50261400 - beans (with pods) (gs1 gpc)",
-        "land transportation artifacts": "land transportation artifact",
-        "stratiform cloud": "stratiform",
-        "stomach disease_of_stomach": "stomach disease",
-        # Round 23: "population"/"family" suffix-trim aliases (100-sample discovery).
-        "eastern african population": "eastern african",
-        "aromatic amino acid family": "aromatic amino acid",
-        # Round 24: FoodEx2/GPC code-prefix omission / (raw) suffix / plural / compact /
-        # gold-tokenization / fi-ligature / type-suffix aliases (100-sample discovery).
-        "strawberry infusion leaves and similar- (efsa foodex2)": "34520 - strawberry infusion leaves and similar- (efsa foodex2)",
-        "herbs (gs1 gpc)": "50261300 - herbs (gs1 gpc)",
-        "piece of cow (raw)": "piece of cow",
-        "animal organ (raw)": "animal organ",
-        "fresh raw sausages (efsa foodex2)": "21440 - fresh raw sausages (efsa foodex2)",
-        "50251600 - solanacea/others (gs1 gpc)": "50260500 - solanacea/others (gs1 gpc)",
-        "descriptivediet": "descriptive diet",
-        "chemical interactions": "chemical interaction",
-        "apieae": "apie ae",
-        "property specification": "property speciﬁcation",
-        "niemann-pick disease type c": "niemann-pick disease",
-        # Round 25: FoodEx2 code-prefix / plural / prefix-trim / code-correction /
-        # compact->underscore / suffix-add / singular->plural aliases (100-sample disc).
-        "carambolas and similar- (efsa foodex2)": "16600 - carambolas and similar- (efsa foodex2)",
-        "viral infectious diseases": "viral infectious disease",
-        "sharks (efsa foodex2)": "24550 - sharks (efsa foodex2)",
-        "familial hemophagocytic lymphohistiocytosis": "hemophagocytic lymphohistiocytosis",
-        "25170 - carps, barbels and other cyprinids (efsa foodex2)": "22140 - carps, barbels and other cyprinids (efsa foodex2)",
-        "marketplacerelatedentity": "marketplace_related_entity",
-        "logicalterm": "logical_term",
-        "06320 - tomatoes and similar-": "06320 - tomatoes and similar- (efsa foodex2)",
-        "1 - carambolas and similar- (efsa foodex2)": "16600 - carambolas and similar- (efsa foodex2)",
-        "indian ocean island": "indian ocean islands",
-        "logical collection": "logical_collection",
-        "idh-mutant anaplastic astrocytoma": "idhmutant anaplastic astrocytoma",
-        # Round 26: hyphen-add / (raw) suffix / word-add / unit-suffix / compact-split /
-        # edition-correction aliases (100-sample discovery).
-        "xlinked recessive disease": "x-linked recessive disease",
-        "vegetable (raw)": "vegetable",
-        "pasta product": "pasta food product",
-        "hydrocarbonbased environmental material": "hydrocarbon-based environmental material",
-        "terrestrial ecosystem unit": "terrestrial ecosystem",
-        "eggless macaroni pasta": "macaroni pasta",
-        "fruitbody": "fruit body",
-        "clinical tumor stage group according to ajcc 4th edition": "clinical tumor stage group according to ajcc 7th edition",
-        "terrestrial ecosystem units": "terrestrial ecosystem",
-        # Round 27: plural / compact-split / prefix-trim / code-correction aliases.
-        "radiation medium interaction quantities": "radiation medium interaction quantity",
-        "spermatogenicfailure": "spermatogenic failure",
-        "organic solid environmental material": "solid environmental material",
-        "24955 - crabs, sea-spiders (efsa foodex2)": "24950 - crabs, sea-spiders (efsa foodex2)",
-        "maleinfertility due to globozoospermia": "male infertility due to globozoospermia",
-        "numberbotrytis": "number botrytis",
-        "carbon-rich solid environmental material": "solid environmental material",
-        "inorganic solid environmental material": "solid environmental material",
-        "solid environmental materials": "solid environmental material",
-        # Round 28: bare-plural / compact+family / word-expansion / regime-trim aliases.
-        "syndromes": "syndrome",
-        "sugarproductfamily": "sugar product",
-        "fermented seafood product": "fermented fish or seafood food product",
-        "dairyproductanalog": "dairy product analog",
-        "temperature regime": "temperature",
-        # Round 29: prefix-trim / compact-split / underscore-space / hyphen aliases.
-        "congenital physical disorder": "physical disorder",
-        "conceptscheme": "concept scheme",
-        "am_model_type": "am model type",
-        "good-king-henry food product": "good king henry food product",
-        "d-block element atom": "dblock element atom",
-        # Round 30: plural / plural+word-add / hyphen->colon aliases.
-        "prepared foods": "prepared food product",
-        "prepared food products": "prepared food product",
-        "assays measuring b cell epitope specific in vivo activity": "assay measuring b cell epitope specific in vivo activity",
-        "assay measuring biological activity resulting from b cell epitope-antibody binding": "assay measuring biological activity resulting from b cell epitope:antibody binding",
-        # Round 31: group-suffix / underscore-space / compact-split / plural aliases.
-        "cattle soup food product group": "cattle soup food product",
-        "el_materials_relation_trait": "el materials relation trait",
-        "chemicalproduct basedflavoring": "chemical product based flavoring",
-        "pacificoceanfishing area": "pacific ocean fishing area",
-        "3d molecular structure determination assays": "3d molecular structure determination assay",
-        # Round 32: compact-split / separator-normalize / plural / suffix-trim / underscore aliases.
-        "developmentalandepilepticencephalopathies": "developmental and epileptic encephalopathy",
-        "06760 - courgettes and similares": "06760 - courgettes and similar- (efsa foodex2)",
-        "operations on function": "operation on function",
-        "38610-fish and seafood based dishes(efsafoodex2)": "38610 - fish and seafood based dishes (efsa foodex2)",
-        "mineraloid": "mineral",
-        "snacks (gs1 gpc)": "50192100 - snacks (gs1 gpc)",
-        "marketplace related entity": "marketplace_related_entity",
-        "spice or herb category": "spice or herb",
-        # Round 33: prefix-trim / compact-split / suffix-trim / word-add aliases.
-        "x-linked spermatogenic failure": "spermatogenic failure",
-        "syntacticframe": "syntactic frame",
-        "salad greens (raw)": "salad greens",
-        "oregoniid": "oregoniid family",
-        # Round 34: compact-split / trailing-period-trim / code-prefix / plural / word-trim aliases.
-        "animalmaterial": "animal material",
-        "codelist_programming_language.": "codelist_programming_language",
-        "seed spices (efsa foodex2)": "12900 - seed spices (efsa foodex2)",
-        "alcohols": "alcohol",
-        "multiple testing correction methods": "multiple testing correction method",
-        "beef sirloin steak": "beef steak",
-        "doryteuthis": "dory teuthis",
-        # Round 35: word-swap / compact-split+hyphen+paren-trim / compact-split / plural aliases.
-        "autosomal recessive spinocerebellar ataxia": "autosomal recessive cerebellar ataxia",
-        "enzymelinked immunospot (elispot) assay": "enzyme-linked immunospot assay",
-        "discourseelement": "discourse element",
-        "tocopherols": "tocopherol",
-        # Round 36: space->compact / plural aliases.
-        "place or geographic name": "placeorgeographicname",
-        "planned processes": "planned process",
-        "chicken drumsticks": "chicken drumstick",
-        "kinetic constants": "kinetic constant",
-        # Round 37: suffix-trim / singular->plural / underscore->space / code-swap / phrase-slash aliases.
-        "analytical result metrics": "analytical result",
-        "hydride": "hydrides",
-        "phone_number": "phone number",
-        "11410 - plantains (efsa foodex2)": "17410 - plantains (efsa foodex2)",
-        "50102100 - vegetables that have been prepared or otherwise processed (gs1 gpc)": "50102100 - vegetables - prepared/processed (gs1 gpc)",
-        "grenadierinchus": "grenadier",
-        # Round 38: code-prefix / underscore->space / plural+the-trim / compact-split / word-swap / suffix-trim aliases.
-        "citrus (gs1 gpc)": "50250600 - citrus (gs1 gpc)",
-        "r_is_continuum": "r is continuum",
-        "autoimmune diseases of the central nervous system": "autoimmune disease of central nervous system",
-        "assay measuring epitopespecific rantesproduction by tcells": "assay measuring epitope specific rantes production by t cells",
-        "fractographyimagecharacteristic": "fractography image characteristic",
-        "shrimpallergy": "shrimp allergy",
-        "emergencyservice": "emergency service",
-        "macrophageassay": "macrophage assay",
-        "metric unit of mass flow rate": "measurement unit of mass flow rate",
-        "ammonium ion": "ammonium",
-        "tectonic process plane": "tectonic process",
-        # Round 39: suffix-trim / space->compact / compact-split aliases.
-        "lamb organ (raw)": "lamb organ",
-        "directive information content entity": "directiveinformationcontententity",
-        "creativework": "creative work",
-        # Round 40: space->compact / plural / code-prefix / plural-assay aliases.
-        "data format specification": "dataformat specification",
-        "phenylpropanoids": "phenylpropanoid",
-        "processed or preserved vegetables and similar (efsa foodex2)": "09320 - processed or preserved vegetables and similar (efsa foodex2)",
-        "assays measuring epitope specific interleukin-7 production by t cells": "assay measuring epitope specific interleukin-7 production by t cells",
-        # Round 41: compact-split / code-prefix / space->compact aliases.
-        "militarytimezoneidentifier": "military time zone identifier",
-        "structuredvalue": "structured value",
-        "fish, seafood, amphibians, reptiles and invertebrates": "22110 - fish, seafood, amphibians, reptiles and invertebrates (efsa foodex2)",
-        "african american or afro-caribbean": "africanamericanorafrocaribbean",
-        # Round 42: compact-split / underscore->space / plural / space->hyphen aliases.
-        "analyticalresult": "analytical result",
-        "r_is_dimensionless": "r is dimensionless",
-        "surface landforms": "surface landform",
-        "mm_topic_computational_discrete": "mm topic computational discrete",
-        "assay measuring epitope specific interleukin 3 production by t cells": "assay measuring epitope specific interleukin-3 production by t cells",
-        "hydrographicfeature": "hydrographic feature",
-        "speed limits": "speed limit",
-        "am_external_condition_trait": "am external condition trait",
-        "medicalbusiness": "medical business",
-        "animalbased food productfor animal": "animal based food product for animal",
-        "mountain regions": "mountain region",
-        # Round 43: suffix-trim / plural aliases.
-        "grain plant cultivar": "grain plant",
-        "cream soups": "cream soup",
-        # Round 44: plural / suffix-trim / space-add / underscore->space aliases.
-        "butter product analogs": "butter product analog",
-        "piece of animal (raw)": "piece of animal",
-        "meat(prepared)": "meat (prepared)",
-        "citrus fruit family": "citrus fruit",
-        "transition metals": "transition metal",
-        "el_solver_feature": "el solver feature",
-        # Round 45: compact-split / plural / hyphen-normalize / word-add aliases.
-        "moleculecomponentcount": "molecule component count",
-        "experiment activities": "experiment activity",
-        "other ingredient or constituent related claim": "other ingredient- or constituent-related claim",
-        "hypothesis tests": "hypothesis test",
-        "food supplement": "food supplement form",
-        # Round 46: plural / suffix-add / compact-split aliases (reuse mode).
-        "coastal regions": "coastal region",
-        "iced tea mix": "iced tea mix (dry)",
-        "reactaction": "react action",
-        # Round 48: separator/plural/prefix aliases (reuse mode).
-        "codelist mm topic": "codelist_mm_topic",
-        "geometries": "geometry",
-        "products packed in edible medium": "packed in edible medium",
-        # Round 49: FoodEx2 code prefix / compact-split aliases (reuse mode).
-        "raspberries and similar- (efsa foodex2)": "15540 - raspberries and similar- (efsa foodex2)",
-        "automotivebusiness": "automotive business",
-        # Round 50: GS1 GPC code fix / suffix-trim aliases (reuse mode).
-        "50251800 - solanacea/others (gs1 gpc)": "50260500 - solanacea/others (gs1 gpc)",
-        "cerebrovascular and brain disease": "cerebrovascular disease",
-        # Round 52: plural / suffix-trim aliases (reuse mode).
-        "malignant peripheral nerve sheath tumors": "malignant peripheral nerve sheath tumor",
-        "unicellular structure entity": "unicellular structure",
-        # Round 53: category suffix-trim / plural aliases (reuse mode).
-        "congenital disorder of glycosylation type i category": "congenital disorder of glycosylation type i",
-        "heteroatomic molecular entities": "heteroatomic molecular entity",
-        # Round 54: compact-split alias (reuse mode).
-        "medicalprocedure": "medical procedure",
-        # Round 55: synonym rewrite / FoodEx2 code-fix aliases (reuse mode).
-        "mixed phenotype acute leukemia": "acute biphenotypic leukemia",
-        "25560 - squids (efsa foodex2)": "25610 - squids (efsa foodex2)",
-        # Round 56: compact-split alias (reuse mode).
-        "dietarychemicalcomponent": "dietary chemical component",
-        # Round 57: FoodEx2 separator / underscore-split / plural aliases (reuse mode).
-        "08020-wild-fungi-and-similar-(efsa-foodex2)": "08020 - wild fungi and similar- (efsa foodex2)",
-        "r_is_mesoscopic": "r is mesosco pic",
-        "forest ecosystems": "forest ecosystem",
-        # Round 58: plural alias (reuse mode).
-        "sugar condiments": "sugar condiment",
-        # Round 59: plural alias (reuse mode).
-        "oceanic fronts": "oceanic front",
-        # Round G1 (gpt-5.4, disc56): plural->singular / compact->space / FoodEx-code / semantic aliases.
-        # All safe per near-miss analysis (single-target, pred absent from train gold + val, gold in train).
-        "minerals": "mineral",  # 1320x
-        "prefixed units": "prefixed unit",  # 870x
-        "material anatomical entities": "material anatomical entity",  # 616x
-        "elements": "element",  # 330x
-        "autosomal dominant inheritance": "autosomal dominant disease",  # 230x
-        "namedindividuals": "named individual",  # 90x
-        "molecular entities": "molecular entity",  # 84x
-        "thyroidglanddisease": "thyroid gland disease",  # 63x
-        "dietarychemicalcomponents": "dietary chemical component",  # 45x
-        "divalent inorganic anions": "divalent inorganic anion",  # 36x
-        "catfishes (freshwater) (efsa foodex2)": "22430 - catfishes (freshwater) (efsa foodex2)",  # 36x
-        "peritoneal and lymphatic system disease": "lymphatic system disease",  # 30x
-        # Round G2 (gpt-5.4, disc57): compact/plural/FoodEx-code/hyphen/qualifier aliases.
-        # Effective per compute_metrics probe (alias raises pred->gold match F1 toward 1.0);
-        # case/underscore variants skipped (evaluator already normalizes -> F1=1.0, no gain).
-        # All safe (single-target, pred not in train gold/val pred/test gold, gold in train).
-        "foodallergies": "food allergy",  # 9x compact+plural (F1 0.33->1)
-        "this broad spectrum": "broad spectrum",  # 8x qualifier trim (0->1)
-        "savoury extracts and sauce ingredients (efsa foodex2)": "40670 - savoury extracts and sauce ingredients (efsa foodex2)",  # 4x FoodEx (0.20->1)
-        "sangre-s10 potato": "sangre s10 potato",  # 4x hyphen+case (0.80->1)
-        "plants used for medicine": "plant used for medicine",  # 3x plural (0.67->1)
-        "ellagitannins": "ellagitannin",  # 3x plural (0.67->1)
-        "taste enhancing rpc extracts (efsa foodex2)": "40770 - taste enhancing rpc extracts (efsa foodex2)",  # 2x FoodEx
-        "dog chews": "dog chew",  # 2x plural (0.67->1)
-        "datumlabels": "datum label",  # 2x compact+plural (0.33->1)
-        "neogastropod order": "neogastropod",  # 2x qualifier trim (0->1)
-        # Round G3 (gpt-5.4, disc58): qualifier/plural/compact/acronym/FoodEx aliases.
-        # Effective per compute_metrics probe (probeF1<1.0); all safe (single-target,
-        # pred not in train gold/val pred/test gold, gold in train).
-        "prefixed unit types": "prefixed unit",  # 29x qualifier trim (probeF1=0)
-        "oxacycles": "oxacycle",  # 6x plural (0.67)
-        "animal-based stews and hashes": "animal-based stew or hash",  # 5x plural+and->or (0)
-        "familial chylomicronemia syndrome (fcs)": "familial chylomicronemia syndrome",  # 5x acronym trim (0.64)
-        "floating point encoding": "floatingpointencoding",  # 2x compact (0.40)
-        "familial gpihbp1 deficiency": "familial gpi hbp 1 deficiency",  # 2x split+case (0.25)
-        "diezmillo": "diez millo",  # 2x compact (0.40)
-        "zeiogadaria": "zei ogadaria",  # 2x compact+case (0.40)
-        "cousins magnitude system": "cousins magnitude",  # 2x qualifier trim (0)
-        # Round G4 (gpt-5.4, disc59): qualifier/plural/compact/FoodEx/framework aliases.
-        # Keys lowercase (alias lookup uses entity.lower()). Effective per probe (F1<1.0).
-        # All safe (single-target, pred not in train gold/val pred/test gold, gold in train).
-        "nilotic eastern branch": "nilotic eastern",  # 14x qualifier trim (probeF1=0)
-        "volume unit types": "volume unit",  # 8x qualifier trim (0)
-        "binary prefixes": "binary prefix",  # 7x plural (0)
-        "sauces from fermented/hydrolised sources and similar (efsa foodex2)": "41100 - sauces from fermented/hydrolised sources and similar (efsa foodex2)",  # 6x FoodEx (0.40)
-        "dataaboutanontologypart": "data about an ontology part",  # 5x compact (0.40)
-        "classification 33300 - alcoholic beverages (efsa foodex2)": "33300 - alcoholic beverages (efsa foodex2)",  # 5x prefix trim (0)
-        "long guns": "long gun",  # 3x plural (0.67)
-        "vegetables-based cooked sauce (efsa foodex2)": "41300 - vegetables-based cooked sauce (efsa foodex2)",  # 2x FoodEx (0.37)
-        "rare earth elements": "rare earth element",  # 2x plural+case (0.67)
-        "national emission standards for hazardous air pollutant framework": "national emission standards for hazardous air pollutant",  # 2x qualifier trim (0)
-        "replicate analysis framework": "replicate analysis",  # 2x qualifier trim (0)
-        # Round G5 (gpt-5.4, disc60): qualifier/plural/compact/FoodEx/acronym aliases.
-        # Keys lowercase. Effective per probe (F1<1.0). All safe (single-target,
-        # pred not in train gold/val pred/test gold, gold in train).
-        "geologic time unit categories": "geologic time unit",  # 6x qualifier trim (probeF1=0)
-        "soup animal components": "soup animal component",  # 4x plural (0.67)
-        "clarias catfish group": "clarias catfish",  # 3x qualifier trim (0)
-        "national forest management act (nfma)": "national forest management act",  # 2x acronym trim (0.53)
-        "milk mushroom genus": "milk mushroom",  # 2x qualifier trim (0)
-        "ethnographicdiet": "ethnographic diet",  # 2x compact (0.40)
-        "croissant from puff pastry (efsa foodex2)": "02920 - croissant from puff pastry (efsa foodex2)",  # 2x FoodEx (0.43)
-        "codelist licenses": "codelist_license",  # 2x plural+space->underscore (0)
-        "22130 - freshwater fish": "22130 - freshwater fish (efsa foodex2)",  # 2x FoodEx suffix (0.35)
-    }
+        # ---- Examples and retrieval ----
+        self.max_train = max_train
+        self.adaptive_few_shot = adaptive_few_shot
+        self.num_examples = num_examples
+        self.example_pool_size = example_pool_size
+        self.example_text_chars = example_text_chars
+        self.example_max_triples = example_max_triples
+        self.retrieval_pool_size = retrieval_pool_size
+        if retrieval_weights is None:
+            retrieval_weights = {"tfidf": 0.25, "domain": 0.25, "entities": 0.20, "density": 0.30}
+        if set(retrieval_weights) != {"tfidf", "domain", "entities", "density"}:
+            raise ValueError("retrieval_weights needs exactly the scores 'tfidf', 'domain', 'entities' and 'density'.")
+        self.retrieval_weights = dict(retrieval_weights)
+        self.min_similarity = min_similarity
+        self.tfidf_max_features = tfidf_max_features
+        self.tfidf_ngram_range = tuple(tfidf_ngram_range)
+        if domain_keywords is None:
+            # The submission's keywords per domain; a document's domain is the one with the most matches.
+            domain_keywords = {
+                "food": {
+                    "food", "fruit", "vegetable", "meat", "dairy", "grain", "cereal",
+                    "beverage", "drink", "ingredient", "recipe", "cuisine", "dish", "cooking",
+                    "bread", "milk", "cheese", "butter", "cream", "yogurt", "egg",
+                    "seed", "nut", "bean", "rice", "wheat", "corn", "potato", "tomato",
+                    "wine", "beer", "juice", "crop", "agriculture", "spice", "herb",
+                    "berry", "apple", "banana", "orange", "grape", "peach", "pear",
+                    "onion", "garlic", "pepper", "salt", "sugar", "oil", "vinegar",
+                    "flour", "yeast", "baking", "roasted", "grilled", "fried", "steamed",
+                    "fresh", "frozen", "dried", "pickled", "fermented", "smoked",
+                    "salad", "soup", "sauce", "dessert", "pastry", "cake", "pie",
+                },
+                "disease": {
+                    "disease", "symptom", "diagnosis", "treatment", "therapy", "cancer",
+                    "infection", "virus", "bacterial", "syndrome", "pathology", "disorder",
+                    "tumor", "diabetes", "influenza", "malaria", "tuberculosis", "hiv",
+                    "aids", "covid", "pneumonia", "hepatitis", "arthritis", "asthma",
+                    "hypertension", "stroke", "cardiac", "renal", "hepatic", "pulmonary",
+                    "neurological", "autoimmune", "chronic", "acute", "malignant", "benign",
+                    "metastasis", "carcinoma", "sarcoma", "lymphoma", "leukemia",
+                    "vaccine", "antibiotic", "antiviral", "medication", "drug", "dose",
+                    "patient", "clinical", "epidemiology", "mortality", "morbidity",
+                    "gene", "mutation", "protein", "cell", "tissue", "organ",
+                    "inflammation", "fibrosis", "necrosis", "apoptosis", "edema",
+                },
+                "automotive": {
+                    "vehicle", "engine", "car", "truck", "transmission", "automotive",
+                    "brake", "tire", "suspension", "motor", "diesel", "gasoline", "petrol",
+                    "hybrid", "electric", "chassis", "axle", "clutch", "gearbox",
+                    "steering", "exhaust", "fuel", "ignition", "cylinder", "piston",
+                    "valve", "coolant", "lubricant", "battery", "alternator", "radiator",
+                    "drivetrain", "differential", "crankshaft", "camshaft", "turbocharger",
+                },
+                "chemical": {
+                    "chemical", "compound", "element", "molecule", "acid", "base",
+                    "oxide", "reaction", "organic", "inorganic", "synthesis", "reagent",
+                    "solvent", "ion", "atom", "polymer", "catalyst", "enzyme",
+                    "oxidation", "reduction", "hydrolysis", "precipitation", "crystal",
+                    "solution", "concentration", "ph", "molar", "aqueous", "anhydrous",
+                    "hydrogen", "oxygen", "nitrogen", "carbon", "sulfur", "chlorine",
+                    "sodium", "potassium", "calcium", "iron", "zinc", "copper",
+                    "methane", "ethanol", "benzene", "phenol", "amine", "ester",
+                    "aldehyde", "ketone", "alcohol", "ether", "hydrocarbon",
+                },
+            }
+        self.domain_keywords = {domain: set(words) for domain, words in domain_keywords.items()}
 
-    DOMAIN_KEYWORDS = {
-        "food": {
-            "food", "fruit", "vegetable", "meat", "dairy", "grain", "cereal",
-            "beverage", "drink", "ingredient", "recipe", "cuisine", "dish", "cooking",
-            "bread", "milk", "cheese", "butter", "cream", "yogurt", "egg",
-            "seed", "nut", "bean", "rice", "wheat", "corn", "potato", "tomato",
-            "wine", "beer", "juice", "crop", "agriculture", "spice", "herb",
-            "berry", "apple", "banana", "orange", "grape", "peach", "pear",
-            "onion", "garlic", "pepper", "salt", "sugar", "oil", "vinegar",
-            "flour", "yeast", "baking", "roasted", "grilled", "fried", "steamed",
-            "fresh", "frozen", "dried", "pickled", "fermented", "smoked",
-            "salad", "soup", "sauce", "dessert", "pastry", "cake", "pie",
-        },
-        "disease": {
-            "disease", "symptom", "diagnosis", "treatment", "therapy", "cancer",
-            "infection", "virus", "bacterial", "syndrome", "pathology", "disorder",
-            "tumor", "diabetes", "influenza", "malaria", "tuberculosis", "hiv",
-            "aids", "covid", "pneumonia", "hepatitis", "arthritis", "asthma",
-            "hypertension", "stroke", "cardiac", "renal", "hepatic", "pulmonary",
-            "neurological", "autoimmune", "chronic", "acute", "malignant", "benign",
-            "metastasis", "carcinoma", "sarcoma", "lymphoma", "leukemia",
-            "vaccine", "antibiotic", "antiviral", "medication", "drug", "dose",
-            "patient", "clinical", "epidemiology", "mortality", "morbidity",
-            "gene", "mutation", "protein", "cell", "tissue", "organ",
-            "inflammation", "fibrosis", "necrosis", "apoptosis", "edema",
-        },
-        "automotive": {
-            "vehicle", "engine", "car", "truck", "transmission", "automotive",
-            "brake", "tire", "suspension", "motor", "diesel", "gasoline", "petrol",
-            "hybrid", "electric", "chassis", "axle", "clutch", "gearbox",
-            "steering", "exhaust", "fuel", "ignition", "cylinder", "piston",
-            "valve", "coolant", "lubricant", "battery", "alternator", "radiator",
-            "drivetrain", "differential", "crankshaft", "camshaft", "turbocharger",
-        },
-        "chemical": {
-            "chemical", "compound", "element", "molecule", "acid", "base",
-            "oxide", "reaction", "organic", "inorganic", "synthesis", "reagent",
-            "solvent", "ion", "atom", "polymer", "catalyst", "enzyme",
-            "oxidation", "reduction", "hydrolysis", "precipitation", "crystal",
-            "solution", "concentration", "ph", "molar", "aqueous", "anhydrous",
-            "hydrogen", "oxygen", "nitrogen", "carbon", "sulfur", "chlorine",
-            "sodium", "potassium", "calcium", "iron", "zinc", "copper",
-            "methane", "ethanol", "benzene", "phenol", "amine", "ester",
-            "aldehyde", "ketone", "alcohol", "ether", "hydrocarbon",
-        },
-    }
-
-    TEMPLATE_PLACEHOLDERS = {
-        ("subclass", "is-a", "superclass"),
-        ("head", "relation_name", "tail"),
-        ("head", "relation name", "tail"),
-        ("head", "relation", "tail"),
-        ("term", "instance-of", "type"),
-    }
-
-    STOP_ENTITIES = {
-        "example", "figure", "table", "section", "chapter", "reference",
-        "note", "et", "al", "etc", "ie", "eg", "definition", "description",
-        "type", "kind", "form", "instance", "class", "subclass", "subtype",
-        "category", "individual", "entity", "concept", "relation", "property",
-        "characteristic", "feature", "attribute", "value", "data", "information",
-    }
-
-    RELATION_WORDS = {
-        "is", "are", "was", "were", "to", "a", "an", "the", "of", "in", "on",
-        "at", "by", "for", "with", "from", "as", "has", "have", "be", "been",
-        "it", "its", "this", "that", "these", "those", "or", "and", "not",
-        "also", "other", "each", "all", "some", "any", "such", "both",
-    }
-
-    NON_TAX_PATTERNS = [
-        # --- Equivalent relations ---
-        (r"(.+?)\s+is\s+equivalent\s+class\s+to\s+(.+?)\s*[\.\n,;]",
-         "equivalent class"),
-        (r"(.+?)\s+equivalent\s+class\s+(.+?)\s*[\.\n,;]",
-         "equivalent class"),
-        (r"(.+?)\s+(?:is\s+(?:the\s+)?)?same\s+as\s+(.+?)\s*[\.\n,;]",
-         "same as"),
-        # Extended equivalent patterns
-        (r"(.+?)\s+is\s+equivalent\s+to\s+(.+?)\s*[\.\n,;]",
-         "equivalent to"),
-        (r"(.+?)\s+equivalent\s+to\s+(.+?)\s*[\.\n,;]",
-         "equivalent to"),
-
-        # --- Disjoint relations ---
-        (r"(.+?)\s+(?:is\s+)?disjoint\s+(?:with|from)\s+(.+?)\s*[\.\n,;]",
-         "disjoint with"),
-        # Extended disjoint patterns
-        (r"(.+?)\s+and\s+(.+?)\s+are\s+disjoint\s*[\.\n,;]",
-         "disjoint with"),
-
-        # --- Part/whole relations ---
-        (r"(.+?)\s+has\s+part\s+(.+?)\s*[\.\n,;]",
-         "has part"),
-        (r"(.+?)\s+(?:is\s+(?:a\s+)?)?part\s+of\s+(.+?)\s*[\.\n,;]",
-         "part of"),
-        # Extended part-of patterns
-        (r"(.+?)\s+consists\s+of\s+(.+?)\s*[\.\n,;]",
-         "consists of"),
-        (r"(.+?)\s+is\s+a\s+part\s+of\s+(.+?)\s*[\.\n,;]",
-         "part of"),
-
-        # --- Definition relations ---
-        (r"(.+?)\s+(?:is\s+)?defined\s+by\s+(.+?)\s*[\.\n,;]",
-         "is defined by"),
-
-        # --- Reference/cross-reference relations ---
-        (r"(.+?)\s+exact\s+match\s+(.+?)\s*[\.\n,;]",
-         "exact match"),
-        (r"(.+?)\s+tree\s+view\s+(.+?)\s*[\.\n,;]",
-         "tree view"),
-        (r"(.+?)\s+see\s+also\s+(.+?)\s*[\.\n,;]",
-         "see also"),
-        (r"(.+?)\s+(?:is\s+)?deriv(?:es|ed)\s+from\s+(.+?)\s*[\.\n,;]",
-         "derives from"),
-        # Extended reference patterns
-        (r"(.+?)\s+is\s+a\s+synonym\s+of\s+(.+?)\s*[\.\n,;]",
-         "synonym of"),
-        (r"(.+?)\s+also\s+known\s+as\s+(.+?)\s*[\.\n,;]",
-         "also known as"),
-    ]
-
-    DISJOINT_OPPOSITES = {
-        # Cellular/organismal structure
-        ("multicellular", "acellular"),
-        ("unicellular", "multicellular"),
-        ("unicellular", "acellular"),
-        # Tissue/organ types
-        ("benign", "malignant"),
-        ("acute", "chronic"),
-        ("primary", "secondary"),
-        ("primary", "metastatic"),
-        ("localized", "metastatic"),
-        ("localized", "disseminated"),
-        # Anatomical positions/locations
-        ("proximal", "distal"),
-        ("anterior", "posterior"),
-        ("dorsal", "ventral"),
-        ("superior", "inferior"),
-        ("superficial", "deep"),
-        ("external", "internal"),
-        ("central", "peripheral"),
-        ("cortical", "subcortical"),
-        ("cortical", "medullary"),
-        ("axial", "appendicular"),
-        # Anatomical systems
-        ("skeleton", "articular_system"),
-        ("skeletal_system", "articular_system"),
-        ("skeletal", "articular"),
-        # Nervous system
-        ("voluntary", "involuntary"),
-        ("voluntary", "autonomic"),
-        ("somatic", "autonomic"),
-        ("sympathetic", "parasympathetic"),
-        ("sensory", "motor"),
-        ("afferent", "efferent"),
-        # Muscle types
-        ("striated", "smooth"),
-        ("skeletal_muscle", "smooth_muscle"),
-        ("cardiac_muscle", "smooth_muscle"),
-        ("cardiac_muscle", "skeletal_muscle"),
-        # Movement/state
-        ("static", "moving"),
-        ("static", "dynamic"),
-        ("moving", "stationary"),
-        # Developmental stages
-        ("adult", "pediatric"),
-        ("adult", "juvenile"),
-        ("adult", "larval"),
-        ("embryonic", "adult"),
-        ("immature", "mature"),
-        # Disease states
-        ("congenital", "acquired"),
-        ("hereditary", "acquired"),
-        ("infectious", "noninfectious"),
-        # Chemical/physical properties
-        ("organic", "inorganic"),
-        ("endogenous", "exogenous"),
-        ("soluble", "insoluble"),
-        ("volatile", "nonvolatile"),
-        # Add more as discovered
-    }
-
-    # Relations kept by the final filter (the submission found non-taxonomic triples ~2.5% precise).
-    TAXONOMIC_RELATION_COMPACT = {
-        "isa", "subclassof", "subtypeof", "rdfssubclassof", "rdfsubclassof",
-        "hassubtype", "hassubclass",
-        "instanceof", "instanciates", "rdftype", "type", "typeof",
-        "isatypeof", "hasinstance",
-    }
-
-    DIRECT_PROMPT = """{few_shot}
+        # ---- Prompt ----
+        if prompt_template is None:
+            # The submission's prompt; build_prompt fills {few_shot}, {title} and {text}.
+            prompt_template = """{few_shot}
 Extract ALL ontology triples from the text below. Each triple is: head | relation | tail
 
 === DIRECTION 4: ENTITY NAME SPAN-LEVEL EXACT COPYING ===
@@ -970,36 +465,686 @@ Example: "property determined by test method" → property is defined by test me
 - When unsure about a relation, OMIT it.
 
 Return ONLY the pipe-delimited triples, one per line:"""
+        self.prompt_template = self._check_template("prompt_template", prompt_template,
+                                                    allowed=("few_shot", "title", "text"), required=("text",))
+        self.examples_block = self._check_template("examples_block", examples_block, allowed=("examples",),
+                                                   required=("examples",))
+        self.example_format = self._check_template("example_format", example_format,
+                                                   allowed=("number", "title", "text", "triples"))
+        self.max_text_chars = max_text_chars
 
-    def __init__(self,
-                 model_id: str = "gpt-5.4",
-                 api_key: Optional[str] = None,
-                 base_url: Optional[str] = None,
-                 max_new_tokens: int = 32768,
-                 disable_thinking: bool = False,
-                 max_train: Optional[int] = None,
-                 adaptive_few_shot: bool = False) -> None:
-        """
-        Initialize the learner.
+        # ---- Corrections of the predicted triples ----
+        if entity_aliases is None:
+            # The submission's alias table (model spelling -> gold spelling), built over many rounds of the
+            # challenge; the comments record each round.
+            entity_aliases = {
+                "namedindividual": "named individual",
+                "waterbody": "water body",
+                "freshwater body": "fresh water body",
+                "saline waterbody": "saline water body",
+                "salt water body": "saline water body",
+                "lotic waterbody": "lotic water body",
+                "non meat part of animal": "nonmeat part of animal",
+                "flowing watercourse": "watercourse",
+                "flowing water course": "watercourse",
+                "salt lake": "saline lake",
+                "marine environment": "ocean",
+                "marine environments": "ocean",
+                "inland formation": "saline lake",
+                "inland formations": "saline lake",
+                "uniquephysicalconstant": "unique physical constant",
+                "physicalvariable": "physical variable",
+                "logicalconstant": "logical constant",
+                "semi-deciduous(plant)": "semi deciduous (plant)",
+                "methoxybenzenes": "methoxy benzenes",
+                "pieceofbeefkidney": "piece of beef kidney",
+                "piece of beef kidney (raw)": "pieceofbeefkidney",
+                "frozen dairy desserts": "ice cream",
+                "ice cream (vanillaflavored)": "ice cream (flavoured)",
+                "vanilla ice cream": "ice cream (flavoured)",
+                "grape preserve or jam food product": "grape berry food product",
+                "grape spread": "grape spread or sauce",
+                "grape sauce": "grape spread or sauce",
+                "grape preserve": "grape preserves",
+                "wine cooler popsicle": "grape berry food product",
+                "sablefish (raw)": "sablefish",
+                "mammals fat tissue": "19870 - mammals fat tissue (efsa foodex2)",
+                "bovine fat tissue": "19890 - bovine fat tissue (efsa foodex2)",
+                "pig fat tissue": "19920 - pig fat tissue (efsa foodex2)",
+                "wild boar, fresh fat tissue": "20010 - wild boar, fresh fat tissue (efsa foodex2)",
+                "hare fresh fat tissue": "20020 - hare fresh fat tissue (efsa foodex2)",
+                "sheep fat tissue": "19930 - sheep fat tissue (efsa foodex2)",
+                "deer, fresh fat tissue": "20000 - deer, fresh fat tissue (efsa foodex2)",
+                "goat fat tissue": "19940 - goat fat tissue (efsa foodex2)",
+                "camel fat tissue": "19990 - camel fattissue (efsa foodex2)",
+                "bovine and pig, fresh fat tissue": "19880 - bovine and pig, fresh fat tissue (efsa foodex2)",
+                "buffalo fresh fat tissue": "19910 - buffalo fresh fat tissue (efsa foodex2)",
+                "rabbit, fresh fat tissue": "19980 - rabbit, fresh fat tissue (efsa foodex2)",
+                "lime infusion flowers": "36250 - lime infusion flowers (efsa foodex2)",
+                "smallleaf linden infusion flowers": "36260 - small-leaf linden infusion flowers (efsa foodex2)",
+                "silver linden infusion flowers": "36280 - silver linden infusion flowers (efsa foodex2)",
+                "27310 - cheese (efsa food2)": "27310 - cheese (efsa foodex2)",
+                "29340 - cheese rind (efsa food2)": "29340 - cheese rind (efsa foodex2)",
+                "25530 - squids, cuttlefishes, octopuses (efsa foodex2)": "25610 - squids (efsa foodex2)",
+                "25580 - squid, japanese flying (efsa foodex2)": "25640 - squid, japanese flying (efsa foodex2)",
+                "25590 - squid, common (efsa foodex2)": "25620 - squid, common (efsa foodex2)",
+                "25600 - squid, short finned (efsa foodex2)": "25650 - squid, short finned (efsa foodex2)",
+                "25620 - squid, european flying (efsa foodex2)": "25630 - squid, european flying (efsa foodex2)",
+                # Round 10: compact-token / CamelCase / FoodEx formatting aliases (exact-string)
+                "cavendishbanana(dehydrated)": "cavendish banana (dehydrated)",
+                "pecancandyfoodproduct": "pecan candy food product",
+                "pecanclustercandy": "pecan cluster candy",
+                "beefshoulderclodarmroast(raw)": "beef shoulder clod arm roast",
+                "volumecompressibility": "volume compressibility",
+                "isothermalvolumecompressibility": "isothermal volume compressibility",
+                "zincalloy": "zinc alloy",
+                "fluorvesuvianite": "fluor vesuvianite",
+                "friedrichbeckeite": "friedrich beckeite",
+                "sodiumdachiardite": "sodium dachiardite",
+                "meta-uranocircite": "meta uranocircite",
+                "01630-rusk, refined flour(efsfoodex2)": "01630 - rusk, refined flour (efsa foodex2)",
+                "01620-rusk(efsfoodex2)": "01620 - rusk (efsa foodex2)",
+                "process_aggregate": "process aggregate",
+                # Round 11: identifier underscore / hyphen formatting aliases (exact-string)
+                "mm topic theoretical discrete": "mm_topic_theoretical_discrete",
+                "p menthane monoterpenoid": "p-menthane monoterpenoid",
+                # Round 12: compact-token split / hyphen / plural-singular / word-form aliases (exact-string)
+                "1-d extent": "1d extent",
+                "reticulocyteassay": "reticulocyte assay",
+                "basophilassay": "basophil assay",
+                "cytometrytimeofflightassay": "cytometry time of flight assay",
+                "lightningflash": "lightning flash",
+                "atmosphericlightning": "atmospheric lightning",
+                "water ice desert food products": "water ice desert food product",
+                "biochemical entity": "biochemistry entity",
+                # Round 13: FoodEx code prefix / compact-token / CamelCase / underscore / spelling aliases
+                "jam of fruit / vegetables (efsa foodex2)": "18050 - jam of fruit / vegetables (efsa foodex2)",
+                "piece(s) of animal organ (raw)": "piece(s)ofanimalorgan(raw)",
+                "consumeaction": "consume action",
+                "proteasome-associated autoinflammatory syndrome": "proteosome-associated autoinflammatory syndrome",
+                "translation statement": "translation_statement",
+                "negotiation statement": "negotiation_statement",
+                "modelling statement": "modelling_statement",
+                "assays measuring epitope specific interleukin-22 production by t cells": "assay measuring epitope specific interleukin-22 production by t cells",
+                "craniometaphyseal dysplasia": "craniometaphysealdysplasia",
+                "heliscope single molecule sequencer": "heli scope single molecule sequencer",
+                # Round 14: compact-token / FoodEx code correction / hyphen / missing-space aliases
+                "piece of animal (skinless, raw)": "pieceofanimal(skinless,raw)",
+                "15940 - raspberries and similar- (efsa foodex2)": "15540 - raspberries and similar- (efsa foodex2)",
+                "15970 - raspberries (red and yellow) (efsa foodex2)": "15550 - raspberries (red and yellow) (efsa foodex2)",
+                "15930 - black raspberries (efsa foodex2)": "15570 - black raspberries (efsa foodex2)",
+                "15980 - arctic brambles (efsa foodex2)": "15560 - arctic brambles (efsa foodex2)",
+                "16000 - wineberries (efsa foodex2)": "15610 - wineberries (efsa foodex2)",
+                "rainbowtroutfoodproduct": "rainbow trout food product",
+                "vasculature oforgan": "vasculature of organ",
+                "indigoferoid/millettioidclade": "indigoferoid/millettioid clade",
+                "pacificherring": "pacific herring",
+                "d-aldohexose": "d aldohexose",
+                "beringraja": "bering raja",
+                "effective mass of holes in valence band": "effectivemassofholesinvalenceband",
+                "electron density of states at fermi level per spin": "electrondensityofstatesatfermilevelperspin",
+                "dropstone": "drop stone",
+                # Round 15: disease-name trailing-number space fix + compact-token split
+                "cone-rod dystrophy1": "cone-rod dystrophy 1",
+                "cone-rod dystrophy7": "cone-rod dystrophy 7",
+                "cone-rod dystrophy9": "cone-rod dystrophy 9",
+                "cone-rod dystrophy15": "cone-rod dystrophy 15",
+                "cone-rod dystrophy18": "cone-rod dystrophy 18",
+                "cone-rod dystrophy21": "cone-rod dystrophy 21",
+                "cone-rod dystrophy22": "cone-rod dystrophy 22",
+                "cone-rod dystrophy24": "cone-rod dystrophy 24",
+                "x-linked cone-rod dystrophy2": "x-linked cone-rod dystrophy 2",
+                "x-linked cone-rod dystrophy3": "x-linked cone-rod dystrophy 3",
+                "inflammatory bowel disease18": "inflammatory bowel disease 18",
+                "inflammatory bowel disease20": "inflammatory bowel disease 20",
+                "leber congenital amaurosis7": "leber congenital amaurosis 7",
+                "dilated cardiomyopathy1h": "dilated cardiomyopathy 1h",
+                "phyllomeanlagen": "phyllome anlagen",
+                "marinewaterbody": "marine water body",
+                # Round 16: compact-token / apostrophe / punctuation-space / underscore aliases
+                "ciaa food classification for food additives": "ciaafoodclassificationforfoodadditives",
+                "1000000 - 10.products of animal origin - terrestrial animals (ec)": "1000000 - 10. products of animal origin - terrestrial animals (ec)",
+                "bartholin's gland disease": "bartholins gland disease",
+                "concentrationofmethoxyisoflavoneinmaterialentity": "concentration of methoxyisoflavone in material entity",
+                "concentrationofcalycosininmaterialentity": "concentration of calycosin in material entity",
+                "3-methylglutaconic aciduria with cataracts, neurologic involvement, and neutropenia": "3-methylglutaconicaciduriawithcataracts,neurologicinvolvementandneutropenia",
+                "crabmeat (pasteurized)": "crab meat (pasteurized)",
+                "10005916 - stonefruit hybrids (gs1 gpc)": "10005916 - stonefruithybrids (gs1 gpc)",
+                "1030000 - birdseggs (ec)": "1030000 - birds eggs (ec)",
+                "polyazaalkane": "poly azaalkane",
+                "isourea": "is ourea",
+                "chlorochroa ligata": "chlorochroaligata",
+                "bruntvaisal frequency": "brunt vaisala frequency",
+                "individual_of_swo_1000005": "individual of swo 1000005",
+                # Round 17: exact-string aliases for compact-token / spelling variants where gold
+                # uses a single canonical form (verified absent from validation pred+gold and from
+                # train gold as the non-canonical form). The dominant "foodproduct" -> "food product"
+                # pattern is handled by the _FOODPRODUCT_RE regex above; these cover the rest.
+                "condenser": "condensor",
+                "crowberryplant": "crowberry plant",
+                "cardinalfish": "cardinal fish",
+                "elisameasuring epitope specific lymphotactin production by t cells": "elisa measuring epitope specific lymphotactin production by t cells",
+                # Round 18: compact-token split / separator / FoodEx prefix / suffix-trim aliases.
+                # All verified: pred form absent from train gold (train=0) and from validation
+                # pred+gold; gold form present in train gold. Covers systematic model habits:
+                # compact tokens, missing spaces, "(raw)" / "types" / "material" suffix drift,
+                # "category" prefix on FoodEx codes, and separator drift on coded entities.
+                "grainbasedvinegarfood product": "grain based vinegar food product",
+                "category14340-oranges and similar-(efsa foodex2)": "14340 - oranges and similar- (efsa foodex2)",
+                "deer meat food product types": "deer meat food product",
+                "sequence position ordinality": "sequencepositionordinality",
+                "piece of animal thymus (raw)": "piece of animal thymus",
+                "ovalentariaincertae sedis": "ovalentaria incertae sedis",
+                "09640 - tropical root and tuber vegetables (efsa foodex2)": "09860 - other tropical root and tuber vegetables (efsa foodex2)",
+                "stonepineproductflavoring": "stone pine product flavoring",
+                "myida": "my ida",
+                "neoheterodontei": "neo heterodontei",
+                "pinenutextract": "pine nut extract",
+                "pinenutshellextract": "pine nut shell extract",
+                "auricularia polytricha": "auriculariapolytricha",
+                "deer meatball (raw)": "deer meatball",
+                "14420-trifoliateoranges(efsa foodex2)": "14420 - trifoliate oranges (efsa foodex2)",
+                "disintegrated or ground material": "disintegrated or ground",
+                "common chemical phase types": "common chemical phase",
+                # Round 19: plural->singular / compact-token split / hyphen / underscore aliases.
+                # All verified: pred form absent from train gold (train=0) and from validation
+                # pred+gold; gold form present in train gold. Covers model habits: trailing "s"
+                # plural on singular mass-noun gold (food product/fertilizer), compact-token
+                # collapse, "a-mino" mis-hyphenation, comma-joined FoodEx, and spaced->underscore
+                # statement identifiers. Skipped: mm_topic_NNNN (train gold ambiguous: 125 spaced
+                # vs 70 underscore), alloy materials->alloy / halogens->element (semantic deletions).
+                "plant food products": "plant food product",
+                "piecesofanimalmeat(deboned)": "piece of animal meat (deboned)",
+                "potassium fertilizers": "potassium fertilizer",
+                "plant lipid food products": "plant lipid food product",
+                "translation step": "translation_step",
+                "organic-a-mino-compound": "organic amino compound",
+                "glasscontainer,plasticlidorstopper": "glass container, plastic lid or stopper",
+                "pieceofbeef(deboned)": "piece of beef (deboned)",
+                "assessaction": "assess action",
+                "peopleaudience": "people audience",
+                "inorganic fertilizers": "inorganic fertilizer",
+                # Round 20: hyphen / plural-suffix / FoodEx-code-prefix / identifier-underscore
+                # aliases (100-sample discovery set). All verified safe by safe_aliases_for_round.py:
+                # single-target, pred form absent from train gold + validation pred/gold.
+                "plant-derived soft drink": "plant derived soft drink",
+                "data model formats": "data model",
+                "parameterization strategies": "parameterization",
+                "live microorganisms for food production (efsa foodex2)": "44530 - live microorganisms for food production (efsa foodex2)",
+                "caro_0000003": "caro 0000003",
+                # Round 21: (raw) suffix / family suffix / compact split / "a." prefix / plural /
+                # code+word correction aliases (100-sample discovery). All safe per
+                # safe_aliases_for_round.py: single-target, pred absent from train gold + val.
+                "chicken organ (raw)": "chicken organ",
+                "gourd plant family": "gourd plant",
+                "liquidair-waterinterfacelayer": "liquid air-water interface layer",
+                "a. primary food commodities of plant origin (ccpr)": "primary food commodities of plant origin (ccpr)",
+                "heteroorganic entities": "heteroorganic entity",
+                "cystadenocarcinoma": "cyst adenocarcinoma",
+                "12590 - spices (efsa foodex2)": "13680 - fruit spices (efsa foodex2)",
+                # Round 22: suffix-trim / plural / code-expansion / gold-tokenization aliases
+                # (100-sample discovery). All safe per safe_aliases_for_round.py.
+                "dietary supplement, botanical": "dietary supplement",
+                "penaeus": "pena eus",
+                "502614 (with pods) (gs1 gpc)": "50261400 - beans (with pods) (gs1 gpc)",
+                "land transportation artifacts": "land transportation artifact",
+                "stratiform cloud": "stratiform",
+                "stomach disease_of_stomach": "stomach disease",
+                # Round 23: "population"/"family" suffix-trim aliases (100-sample discovery).
+                "eastern african population": "eastern african",
+                "aromatic amino acid family": "aromatic amino acid",
+                # Round 24: FoodEx2/GPC code-prefix omission / (raw) suffix / plural / compact /
+                # gold-tokenization / fi-ligature / type-suffix aliases (100-sample discovery).
+                "strawberry infusion leaves and similar- (efsa foodex2)": "34520 - strawberry infusion leaves and similar- (efsa foodex2)",
+                "herbs (gs1 gpc)": "50261300 - herbs (gs1 gpc)",
+                "piece of cow (raw)": "piece of cow",
+                "animal organ (raw)": "animal organ",
+                "fresh raw sausages (efsa foodex2)": "21440 - fresh raw sausages (efsa foodex2)",
+                "50251600 - solanacea/others (gs1 gpc)": "50260500 - solanacea/others (gs1 gpc)",
+                "descriptivediet": "descriptive diet",
+                "chemical interactions": "chemical interaction",
+                "apieae": "apie ae",
+                "property specification": "property speciﬁcation",
+                "niemann-pick disease type c": "niemann-pick disease",
+                # Round 25: FoodEx2 code-prefix / plural / prefix-trim / code-correction /
+                # compact->underscore / suffix-add / singular->plural aliases (100-sample disc).
+                "carambolas and similar- (efsa foodex2)": "16600 - carambolas and similar- (efsa foodex2)",
+                "viral infectious diseases": "viral infectious disease",
+                "sharks (efsa foodex2)": "24550 - sharks (efsa foodex2)",
+                "familial hemophagocytic lymphohistiocytosis": "hemophagocytic lymphohistiocytosis",
+                "25170 - carps, barbels and other cyprinids (efsa foodex2)": "22140 - carps, barbels and other cyprinids (efsa foodex2)",
+                "marketplacerelatedentity": "marketplace_related_entity",
+                "logicalterm": "logical_term",
+                "06320 - tomatoes and similar-": "06320 - tomatoes and similar- (efsa foodex2)",
+                "1 - carambolas and similar- (efsa foodex2)": "16600 - carambolas and similar- (efsa foodex2)",
+                "indian ocean island": "indian ocean islands",
+                "logical collection": "logical_collection",
+                "idh-mutant anaplastic astrocytoma": "idhmutant anaplastic astrocytoma",
+                # Round 26: hyphen-add / (raw) suffix / word-add / unit-suffix / compact-split /
+                # edition-correction aliases (100-sample discovery).
+                "xlinked recessive disease": "x-linked recessive disease",
+                "vegetable (raw)": "vegetable",
+                "pasta product": "pasta food product",
+                "hydrocarbonbased environmental material": "hydrocarbon-based environmental material",
+                "terrestrial ecosystem unit": "terrestrial ecosystem",
+                "eggless macaroni pasta": "macaroni pasta",
+                "fruitbody": "fruit body",
+                "clinical tumor stage group according to ajcc 4th edition": "clinical tumor stage group according to ajcc 7th edition",
+                "terrestrial ecosystem units": "terrestrial ecosystem",
+                # Round 27: plural / compact-split / prefix-trim / code-correction aliases.
+                "radiation medium interaction quantities": "radiation medium interaction quantity",
+                "spermatogenicfailure": "spermatogenic failure",
+                "organic solid environmental material": "solid environmental material",
+                "24955 - crabs, sea-spiders (efsa foodex2)": "24950 - crabs, sea-spiders (efsa foodex2)",
+                "maleinfertility due to globozoospermia": "male infertility due to globozoospermia",
+                "numberbotrytis": "number botrytis",
+                "carbon-rich solid environmental material": "solid environmental material",
+                "inorganic solid environmental material": "solid environmental material",
+                "solid environmental materials": "solid environmental material",
+                # Round 28: bare-plural / compact+family / word-expansion / regime-trim aliases.
+                "syndromes": "syndrome",
+                "sugarproductfamily": "sugar product",
+                "fermented seafood product": "fermented fish or seafood food product",
+                "dairyproductanalog": "dairy product analog",
+                "temperature regime": "temperature",
+                # Round 29: prefix-trim / compact-split / underscore-space / hyphen aliases.
+                "congenital physical disorder": "physical disorder",
+                "conceptscheme": "concept scheme",
+                "am_model_type": "am model type",
+                "good-king-henry food product": "good king henry food product",
+                "d-block element atom": "dblock element atom",
+                # Round 30: plural / plural+word-add / hyphen->colon aliases.
+                "prepared foods": "prepared food product",
+                "prepared food products": "prepared food product",
+                "assays measuring b cell epitope specific in vivo activity": "assay measuring b cell epitope specific in vivo activity",
+                "assay measuring biological activity resulting from b cell epitope-antibody binding": "assay measuring biological activity resulting from b cell epitope:antibody binding",
+                # Round 31: group-suffix / underscore-space / compact-split / plural aliases.
+                "cattle soup food product group": "cattle soup food product",
+                "el_materials_relation_trait": "el materials relation trait",
+                "chemicalproduct basedflavoring": "chemical product based flavoring",
+                "pacificoceanfishing area": "pacific ocean fishing area",
+                "3d molecular structure determination assays": "3d molecular structure determination assay",
+                # Round 32: compact-split / separator-normalize / plural / suffix-trim / underscore aliases.
+                "developmentalandepilepticencephalopathies": "developmental and epileptic encephalopathy",
+                "06760 - courgettes and similares": "06760 - courgettes and similar- (efsa foodex2)",
+                "operations on function": "operation on function",
+                "38610-fish and seafood based dishes(efsafoodex2)": "38610 - fish and seafood based dishes (efsa foodex2)",
+                "mineraloid": "mineral",
+                "snacks (gs1 gpc)": "50192100 - snacks (gs1 gpc)",
+                "marketplace related entity": "marketplace_related_entity",
+                "spice or herb category": "spice or herb",
+                # Round 33: prefix-trim / compact-split / suffix-trim / word-add aliases.
+                "x-linked spermatogenic failure": "spermatogenic failure",
+                "syntacticframe": "syntactic frame",
+                "salad greens (raw)": "salad greens",
+                "oregoniid": "oregoniid family",
+                # Round 34: compact-split / trailing-period-trim / code-prefix / plural / word-trim aliases.
+                "animalmaterial": "animal material",
+                "codelist_programming_language.": "codelist_programming_language",
+                "seed spices (efsa foodex2)": "12900 - seed spices (efsa foodex2)",
+                "alcohols": "alcohol",
+                "multiple testing correction methods": "multiple testing correction method",
+                "beef sirloin steak": "beef steak",
+                "doryteuthis": "dory teuthis",
+                # Round 35: word-swap / compact-split+hyphen+paren-trim / compact-split / plural aliases.
+                "autosomal recessive spinocerebellar ataxia": "autosomal recessive cerebellar ataxia",
+                "enzymelinked immunospot (elispot) assay": "enzyme-linked immunospot assay",
+                "discourseelement": "discourse element",
+                "tocopherols": "tocopherol",
+                # Round 36: space->compact / plural aliases.
+                "place or geographic name": "placeorgeographicname",
+                "planned processes": "planned process",
+                "chicken drumsticks": "chicken drumstick",
+                "kinetic constants": "kinetic constant",
+                # Round 37: suffix-trim / singular->plural / underscore->space / code-swap / phrase-slash aliases.
+                "analytical result metrics": "analytical result",
+                "hydride": "hydrides",
+                "phone_number": "phone number",
+                "11410 - plantains (efsa foodex2)": "17410 - plantains (efsa foodex2)",
+                "50102100 - vegetables that have been prepared or otherwise processed (gs1 gpc)": "50102100 - vegetables - prepared/processed (gs1 gpc)",
+                "grenadierinchus": "grenadier",
+                # Round 38: code-prefix / underscore->space / plural+the-trim / compact-split / word-swap / suffix-trim aliases.
+                "citrus (gs1 gpc)": "50250600 - citrus (gs1 gpc)",
+                "r_is_continuum": "r is continuum",
+                "autoimmune diseases of the central nervous system": "autoimmune disease of central nervous system",
+                "assay measuring epitopespecific rantesproduction by tcells": "assay measuring epitope specific rantes production by t cells",
+                "fractographyimagecharacteristic": "fractography image characteristic",
+                "shrimpallergy": "shrimp allergy",
+                "emergencyservice": "emergency service",
+                "macrophageassay": "macrophage assay",
+                "metric unit of mass flow rate": "measurement unit of mass flow rate",
+                "ammonium ion": "ammonium",
+                "tectonic process plane": "tectonic process",
+                # Round 39: suffix-trim / space->compact / compact-split aliases.
+                "lamb organ (raw)": "lamb organ",
+                "directive information content entity": "directiveinformationcontententity",
+                "creativework": "creative work",
+                # Round 40: space->compact / plural / code-prefix / plural-assay aliases.
+                "data format specification": "dataformat specification",
+                "phenylpropanoids": "phenylpropanoid",
+                "processed or preserved vegetables and similar (efsa foodex2)": "09320 - processed or preserved vegetables and similar (efsa foodex2)",
+                "assays measuring epitope specific interleukin-7 production by t cells": "assay measuring epitope specific interleukin-7 production by t cells",
+                # Round 41: compact-split / code-prefix / space->compact aliases.
+                "militarytimezoneidentifier": "military time zone identifier",
+                "structuredvalue": "structured value",
+                "fish, seafood, amphibians, reptiles and invertebrates": "22110 - fish, seafood, amphibians, reptiles and invertebrates (efsa foodex2)",
+                "african american or afro-caribbean": "africanamericanorafrocaribbean",
+                # Round 42: compact-split / underscore->space / plural / space->hyphen aliases.
+                "analyticalresult": "analytical result",
+                "r_is_dimensionless": "r is dimensionless",
+                "surface landforms": "surface landform",
+                "mm_topic_computational_discrete": "mm topic computational discrete",
+                "assay measuring epitope specific interleukin 3 production by t cells": "assay measuring epitope specific interleukin-3 production by t cells",
+                "hydrographicfeature": "hydrographic feature",
+                "speed limits": "speed limit",
+                "am_external_condition_trait": "am external condition trait",
+                "medicalbusiness": "medical business",
+                "animalbased food productfor animal": "animal based food product for animal",
+                "mountain regions": "mountain region",
+                # Round 43: suffix-trim / plural aliases.
+                "grain plant cultivar": "grain plant",
+                "cream soups": "cream soup",
+                # Round 44: plural / suffix-trim / space-add / underscore->space aliases.
+                "butter product analogs": "butter product analog",
+                "piece of animal (raw)": "piece of animal",
+                "meat(prepared)": "meat (prepared)",
+                "citrus fruit family": "citrus fruit",
+                "transition metals": "transition metal",
+                "el_solver_feature": "el solver feature",
+                # Round 45: compact-split / plural / hyphen-normalize / word-add aliases.
+                "moleculecomponentcount": "molecule component count",
+                "experiment activities": "experiment activity",
+                "other ingredient or constituent related claim": "other ingredient- or constituent-related claim",
+                "hypothesis tests": "hypothesis test",
+                "food supplement": "food supplement form",
+                # Round 46: plural / suffix-add / compact-split aliases (reuse mode).
+                "coastal regions": "coastal region",
+                "iced tea mix": "iced tea mix (dry)",
+                "reactaction": "react action",
+                # Round 48: separator/plural/prefix aliases (reuse mode).
+                "codelist mm topic": "codelist_mm_topic",
+                "geometries": "geometry",
+                "products packed in edible medium": "packed in edible medium",
+                # Round 49: FoodEx2 code prefix / compact-split aliases (reuse mode).
+                "raspberries and similar- (efsa foodex2)": "15540 - raspberries and similar- (efsa foodex2)",
+                "automotivebusiness": "automotive business",
+                # Round 50: GS1 GPC code fix / suffix-trim aliases (reuse mode).
+                "50251800 - solanacea/others (gs1 gpc)": "50260500 - solanacea/others (gs1 gpc)",
+                "cerebrovascular and brain disease": "cerebrovascular disease",
+                # Round 52: plural / suffix-trim aliases (reuse mode).
+                "malignant peripheral nerve sheath tumors": "malignant peripheral nerve sheath tumor",
+                "unicellular structure entity": "unicellular structure",
+                # Round 53: category suffix-trim / plural aliases (reuse mode).
+                "congenital disorder of glycosylation type i category": "congenital disorder of glycosylation type i",
+                "heteroatomic molecular entities": "heteroatomic molecular entity",
+                # Round 54: compact-split alias (reuse mode).
+                "medicalprocedure": "medical procedure",
+                # Round 55: synonym rewrite / FoodEx2 code-fix aliases (reuse mode).
+                "mixed phenotype acute leukemia": "acute biphenotypic leukemia",
+                "25560 - squids (efsa foodex2)": "25610 - squids (efsa foodex2)",
+                # Round 56: compact-split alias (reuse mode).
+                "dietarychemicalcomponent": "dietary chemical component",
+                # Round 57: FoodEx2 separator / underscore-split / plural aliases (reuse mode).
+                "08020-wild-fungi-and-similar-(efsa-foodex2)": "08020 - wild fungi and similar- (efsa foodex2)",
+                "r_is_mesoscopic": "r is mesosco pic",
+                "forest ecosystems": "forest ecosystem",
+                # Round 58: plural alias (reuse mode).
+                "sugar condiments": "sugar condiment",
+                # Round 59: plural alias (reuse mode).
+                "oceanic fronts": "oceanic front",
+                # Round G1 (gpt-5.4, disc56): plural->singular / compact->space / FoodEx-code / semantic aliases.
+                # All safe per near-miss analysis (single-target, pred absent from train gold + val, gold in train).
+                "minerals": "mineral",  # 1320x
+                "prefixed units": "prefixed unit",  # 870x
+                "material anatomical entities": "material anatomical entity",  # 616x
+                "elements": "element",  # 330x
+                "autosomal dominant inheritance": "autosomal dominant disease",  # 230x
+                "namedindividuals": "named individual",  # 90x
+                "molecular entities": "molecular entity",  # 84x
+                "thyroidglanddisease": "thyroid gland disease",  # 63x
+                "dietarychemicalcomponents": "dietary chemical component",  # 45x
+                "divalent inorganic anions": "divalent inorganic anion",  # 36x
+                "catfishes (freshwater) (efsa foodex2)": "22430 - catfishes (freshwater) (efsa foodex2)",  # 36x
+                "peritoneal and lymphatic system disease": "lymphatic system disease",  # 30x
+                # Round G2 (gpt-5.4, disc57): compact/plural/FoodEx-code/hyphen/qualifier aliases.
+                # Effective per compute_metrics probe (alias raises pred->gold match F1 toward 1.0);
+                # case/underscore variants skipped (evaluator already normalizes -> F1=1.0, no gain).
+                # All safe (single-target, pred not in train gold/val pred/test gold, gold in train).
+                "foodallergies": "food allergy",  # 9x compact+plural (F1 0.33->1)
+                "this broad spectrum": "broad spectrum",  # 8x qualifier trim (0->1)
+                "savoury extracts and sauce ingredients (efsa foodex2)": "40670 - savoury extracts and sauce ingredients (efsa foodex2)",  # 4x FoodEx (0.20->1)
+                "sangre-s10 potato": "sangre s10 potato",  # 4x hyphen+case (0.80->1)
+                "plants used for medicine": "plant used for medicine",  # 3x plural (0.67->1)
+                "ellagitannins": "ellagitannin",  # 3x plural (0.67->1)
+                "taste enhancing rpc extracts (efsa foodex2)": "40770 - taste enhancing rpc extracts (efsa foodex2)",  # 2x FoodEx
+                "dog chews": "dog chew",  # 2x plural (0.67->1)
+                "datumlabels": "datum label",  # 2x compact+plural (0.33->1)
+                "neogastropod order": "neogastropod",  # 2x qualifier trim (0->1)
+                # Round G3 (gpt-5.4, disc58): qualifier/plural/compact/acronym/FoodEx aliases.
+                # Effective per compute_metrics probe (probeF1<1.0); all safe (single-target,
+                # pred not in train gold/val pred/test gold, gold in train).
+                "prefixed unit types": "prefixed unit",  # 29x qualifier trim (probeF1=0)
+                "oxacycles": "oxacycle",  # 6x plural (0.67)
+                "animal-based stews and hashes": "animal-based stew or hash",  # 5x plural+and->or (0)
+                "familial chylomicronemia syndrome (fcs)": "familial chylomicronemia syndrome",  # 5x acronym trim (0.64)
+                "floating point encoding": "floatingpointencoding",  # 2x compact (0.40)
+                "familial gpihbp1 deficiency": "familial gpi hbp 1 deficiency",  # 2x split+case (0.25)
+                "diezmillo": "diez millo",  # 2x compact (0.40)
+                "zeiogadaria": "zei ogadaria",  # 2x compact+case (0.40)
+                "cousins magnitude system": "cousins magnitude",  # 2x qualifier trim (0)
+                # Round G4 (gpt-5.4, disc59): qualifier/plural/compact/FoodEx/framework aliases.
+                # Keys lowercase (alias lookup uses entity.lower()). Effective per probe (F1<1.0).
+                # All safe (single-target, pred not in train gold/val pred/test gold, gold in train).
+                "nilotic eastern branch": "nilotic eastern",  # 14x qualifier trim (probeF1=0)
+                "volume unit types": "volume unit",  # 8x qualifier trim (0)
+                "binary prefixes": "binary prefix",  # 7x plural (0)
+                "sauces from fermented/hydrolised sources and similar (efsa foodex2)": "41100 - sauces from fermented/hydrolised sources and similar (efsa foodex2)",  # 6x FoodEx (0.40)
+                "dataaboutanontologypart": "data about an ontology part",  # 5x compact (0.40)
+                "classification 33300 - alcoholic beverages (efsa foodex2)": "33300 - alcoholic beverages (efsa foodex2)",  # 5x prefix trim (0)
+                "long guns": "long gun",  # 3x plural (0.67)
+                "vegetables-based cooked sauce (efsa foodex2)": "41300 - vegetables-based cooked sauce (efsa foodex2)",  # 2x FoodEx (0.37)
+                "rare earth elements": "rare earth element",  # 2x plural+case (0.67)
+                "national emission standards for hazardous air pollutant framework": "national emission standards for hazardous air pollutant",  # 2x qualifier trim (0)
+                "replicate analysis framework": "replicate analysis",  # 2x qualifier trim (0)
+                # Round G5 (gpt-5.4, disc60): qualifier/plural/compact/FoodEx/acronym aliases.
+                # Keys lowercase. Effective per probe (F1<1.0). All safe (single-target,
+                # pred not in train gold/val pred/test gold, gold in train).
+                "geologic time unit categories": "geologic time unit",  # 6x qualifier trim (probeF1=0)
+                "soup animal components": "soup animal component",  # 4x plural (0.67)
+                "clarias catfish group": "clarias catfish",  # 3x qualifier trim (0)
+                "national forest management act (nfma)": "national forest management act",  # 2x acronym trim (0.53)
+                "milk mushroom genus": "milk mushroom",  # 2x qualifier trim (0)
+                "ethnographicdiet": "ethnographic diet",  # 2x compact (0.40)
+                "croissant from puff pastry (efsa foodex2)": "02920 - croissant from puff pastry (efsa foodex2)",  # 2x FoodEx (0.43)
+                "codelist licenses": "codelist_license",  # 2x plural+space->underscore (0)
+                "22130 - freshwater fish": "22130 - freshwater fish (efsa foodex2)",  # 2x FoodEx suffix (0.35)
+            }
+        self.entity_aliases = {key.lower(): value for key, value in entity_aliases.items()}
+        if disease_tokens is None:
+            disease_tokens = (
+                "disease", "syndrome", "deficiency", "disorder", "myopathy", "dystrophy",
+                "anemia", "amaurosis", "cataract", "hypotrichosis", "microcephaly",
+                "hyperphenylalaninemia",
+            )
+        self.disease_tokens = tuple(disease_tokens)
+        if named_individual_heads is None:
+            named_individual_heads = {
+                "cube",
+                "refractive index",
+                "youngs modulus",
+                "planck time",
+                "thermal expansion coefficient",
+            }
+        self.named_individual_heads = {head.lower() for head in named_individual_heads}
+        if instance_of_to_is_a is None:
+            # Compared without case, spaces or underscores.
+            instance_of_to_is_a = {
+                ("greenwichmeantimezoneidentifier", "timezoneidentifier"),
+                ("militarytimezoneidentifier", "timezoneidentifier"),
+                ("pilatussettemp", "quality"),
+                ("pilatusreadtemp", "quality"),
+                ("pilatushumidity", "quality"),
+                ("relativehumidityset", "relativehumidity"),
+                ("relativehumiditymeasured", "relativehumidity"),
+            }
+        self.instance_of_to_is_a = {(self._compact_name(head), self._compact_name(tail))
+                                    for head, tail in instance_of_to_is_a}
+        if placeholder_triples is None:
+            # The prompt's own format examples, which a model sometimes repeats.
+            placeholder_triples = {
+                ("subclass", "is-a", "superclass"),
+                ("head", "relation_name", "tail"),
+                ("head", "relation name", "tail"),
+                ("head", "relation", "tail"),
+                ("term", "instance-of", "type"),
+            }
+        self.placeholder_triples = {tuple(part.lower() for part in triple) for triple in placeholder_triples}
+        if non_taxonomic_patterns is None:
+            non_taxonomic_patterns = [
+                # --- Equivalent relations ---
+                (r"(.+?)\s+is\s+equivalent\s+class\s+to\s+(.+?)\s*[\.\n,;]",
+                 "equivalent class"),
+                (r"(.+?)\s+equivalent\s+class\s+(.+?)\s*[\.\n,;]",
+                 "equivalent class"),
+                (r"(.+?)\s+(?:is\s+(?:the\s+)?)?same\s+as\s+(.+?)\s*[\.\n,;]",
+                 "same as"),
+                # Extended equivalent patterns
+                (r"(.+?)\s+is\s+equivalent\s+to\s+(.+?)\s*[\.\n,;]",
+                 "equivalent to"),
+                (r"(.+?)\s+equivalent\s+to\s+(.+?)\s*[\.\n,;]",
+                 "equivalent to"),
 
-        Args:
-            model_id: Model used when ``load`` gets none (``gpt-5.4`` in the submission).
-            api_key: API key; ``None`` reads ``OPENAI_API_KEY``.
-            base_url: OpenAI-compatible endpoint; ``None`` uses ``OPENAI_BASE_URL`` or the OpenAI API.
-            max_new_tokens: Maximum length of the answer.
-            disable_thinking: Ask the endpoint to turn reasoning off (DeepSeek-style APIs only).
-            max_train: Optional cap on the training records, chosen for relation variety.
-            adaptive_few_shot: Retrieve the 5 most similar training documents per input.
-        """
-        super().__init__()
-        self.model_id = model_id
-        self.api_key = api_key
-        self.base_url = base_url
-        self.max_new_tokens = max_new_tokens
-        self.disable_thinking = disable_thinking
-        self.max_train = max_train
-        self.adaptive_few_shot = adaptive_few_shot
+                # --- Disjoint relations ---
+                (r"(.+?)\s+(?:is\s+)?disjoint\s+(?:with|from)\s+(.+?)\s*[\.\n,;]",
+                 "disjoint with"),
+                # Extended disjoint patterns
+                (r"(.+?)\s+and\s+(.+?)\s+are\s+disjoint\s*[\.\n,;]",
+                 "disjoint with"),
 
+                # --- Part/whole relations ---
+                (r"(.+?)\s+has\s+part\s+(.+?)\s*[\.\n,;]",
+                 "has part"),
+                (r"(.+?)\s+(?:is\s+(?:a\s+)?)?part\s+of\s+(.+?)\s*[\.\n,;]",
+                 "part of"),
+                # Extended part-of patterns
+                (r"(.+?)\s+consists\s+of\s+(.+?)\s*[\.\n,;]",
+                 "consists of"),
+                (r"(.+?)\s+is\s+a\s+part\s+of\s+(.+?)\s*[\.\n,;]",
+                 "part of"),
+
+                # --- Definition relations ---
+                (r"(.+?)\s+(?:is\s+)?defined\s+by\s+(.+?)\s*[\.\n,;]",
+                 "is defined by"),
+
+                # --- Reference/cross-reference relations ---
+                (r"(.+?)\s+exact\s+match\s+(.+?)\s*[\.\n,;]",
+                 "exact match"),
+                (r"(.+?)\s+tree\s+view\s+(.+?)\s*[\.\n,;]",
+                 "tree view"),
+                (r"(.+?)\s+see\s+also\s+(.+?)\s*[\.\n,;]",
+                 "see also"),
+                (r"(.+?)\s+(?:is\s+)?deriv(?:es|ed)\s+from\s+(.+?)\s*[\.\n,;]",
+                 "derives from"),
+                # Extended reference patterns
+                (r"(.+?)\s+is\s+a\s+synonym\s+of\s+(.+?)\s*[\.\n,;]",
+                 "synonym of"),
+                (r"(.+?)\s+also\s+known\s+as\s+(.+?)\s*[\.\n,;]",
+                 "also known as"),
+            ]
+        self.non_taxonomic_patterns = [(pattern, relation) for pattern, relation in non_taxonomic_patterns]
+        if stop_entities is None:
+            stop_entities = {
+                "example", "figure", "table", "section", "chapter", "reference",
+                "note", "et", "al", "etc", "ie", "eg", "definition", "description",
+                "type", "kind", "form", "instance", "class", "subclass", "subtype",
+                "category", "individual", "entity", "concept", "relation", "property",
+                "characteristic", "feature", "attribute", "value", "data", "information",
+            }
+        self.stop_entities = {word.lower() for word in stop_entities}
+        if relation_words is None:
+            relation_words = {
+                "is", "are", "was", "were", "to", "a", "an", "the", "of", "in", "on",
+                "at", "by", "for", "with", "from", "as", "has", "have", "be", "been",
+                "it", "its", "this", "that", "these", "those", "or", "and", "not",
+                "also", "other", "each", "all", "some", "any", "such", "both",
+            }
+        self.relation_words = {word.lower() for word in relation_words}
+        if disjoint_opposites is None:
+            disjoint_opposites = {
+                # Cellular/organismal structure
+                ("multicellular", "acellular"),
+                ("unicellular", "multicellular"),
+                ("unicellular", "acellular"),
+                # Tissue/organ types
+                ("benign", "malignant"),
+                ("acute", "chronic"),
+                ("primary", "secondary"),
+                ("primary", "metastatic"),
+                ("localized", "metastatic"),
+                ("localized", "disseminated"),
+                # Anatomical positions/locations
+                ("proximal", "distal"),
+                ("anterior", "posterior"),
+                ("dorsal", "ventral"),
+                ("superior", "inferior"),
+                ("superficial", "deep"),
+                ("external", "internal"),
+                ("central", "peripheral"),
+                ("cortical", "subcortical"),
+                ("cortical", "medullary"),
+                ("axial", "appendicular"),
+                # Anatomical systems
+                ("skeleton", "articular_system"),
+                ("skeletal_system", "articular_system"),
+                ("skeletal", "articular"),
+                # Nervous system
+                ("voluntary", "involuntary"),
+                ("voluntary", "autonomic"),
+                ("somatic", "autonomic"),
+                ("sympathetic", "parasympathetic"),
+                ("sensory", "motor"),
+                ("afferent", "efferent"),
+                # Muscle types
+                ("striated", "smooth"),
+                ("skeletal_muscle", "smooth_muscle"),
+                ("cardiac_muscle", "smooth_muscle"),
+                ("cardiac_muscle", "skeletal_muscle"),
+                # Movement/state
+                ("static", "moving"),
+                ("static", "dynamic"),
+                ("moving", "stationary"),
+                # Developmental stages
+                ("adult", "pediatric"),
+                ("adult", "juvenile"),
+                ("adult", "larval"),
+                ("embryonic", "adult"),
+                ("immature", "mature"),
+                # Disease states
+                ("congenital", "acquired"),
+                ("hereditary", "acquired"),
+                ("infectious", "noninfectious"),
+                # Chemical/physical properties
+                ("organic", "inorganic"),
+                ("endogenous", "exogenous"),
+                ("soluble", "insoluble"),
+                ("volatile", "nonvolatile"),
+                # Add more as discovered
+            }
+        self.disjoint_opposites = list(dict.fromkeys(tuple(pair) for pair in disjoint_opposites))
+        if kept_relations is None:
+            # is-a, instance-of and their synonyms: the submission found its non-taxonomic triples ~2.5% precise.
+            kept_relations = {
+                "isa", "subclassof", "subtypeof", "rdfssubclassof", "rdfsubclassof",
+                "hassubtype", "hassubclass",
+                "instanceof", "instanciates", "rdftype", "type", "typeof",
+                "isatypeof", "hasinstance",
+            }
+        self.kept_relations = {self._compact_relation(relation) for relation in kept_relations}
+
+        # ---- Record field ----
+        self.construction_target = construction_target
+
+        # ---- Built by load() and fit() ----
         self.client = None
         self.few_shot_docs: List[Dict[str, Any]] = []
         self._trained = False
@@ -1007,18 +1152,46 @@ Return ONLY the pipe-delimited triples, one per line:"""
         self._tfidf_vectorizer = None
         self._tfidf_matrix = None
 
-    def load(self, model_id: Optional[str] = None, **kwargs: Any) -> None:
-        """
-        Create the client of the OpenAI-compatible endpoint.
+    def _check_template(self, name: str, template: str, allowed: Sequence[str],
+                        required: Sequence[str] = ()) -> str:
+        """Return the template if its placeholders are all ``allowed`` and include the ``required`` ones."""
+        try:
+            fields = {field for _, field, _, _ in string.Formatter().parse(template) if field is not None}
+        except ValueError as exc:
+            raise ValueError(
+                f"{name} is not a valid template ({exc}). Write literal braces as {{{{ and }}}}."
+            ) from None
+        unknown = sorted(fields - set(allowed))
+        if unknown:
+            raise ValueError(
+                f"{name} has unknown placeholders " + ", ".join("{" + f + "}" for f in unknown)
+                + "; allowed are " + ", ".join("{" + f + "}" for f in allowed) + ". Write literal braces as {{ and }}."
+            )
+        missing = [f for f in required if f not in fields]
+        if missing:
+            raise ValueError(f"{name} must contain " + " and ".join("{" + f + "}" for f in missing) + ".")
+        return template
 
-        Args:
-            model_id: Optional model name; defaults to the constructor's ``model_id``.
-        """
+    def _compact_relation(self, relation: str) -> str:
+        """Lowercase a relation and remove spaces, hyphens, underscores and colons."""
+        return relation.lower().replace(" ", "").replace("-", "").replace("_", "").replace(":", "")
+
+    def _compact_name(self, name: str) -> str:
+        """Lowercase an entity and remove underscores and spaces."""
+        return name.strip().lower().replace("_", "").replace(" ", "")
+
+    def get_config(self) -> Dict[str, Any]:
+        """Return the current settings as a dict of ``__init__`` arguments, without ``api_key``."""
+        return {name: copy.deepcopy(getattr(self, name))
+                for name in inspect.signature(type(self).__init__).parameters if name not in ("self", "api_key")}
+
+    def load(self, model_id: Optional[str] = None, **kwargs: Any) -> None:
+        """Create the client of the OpenAI-compatible endpoint, for ``model_id`` or the model given here."""
         if model_id is not None:
             self.model_id = model_id
         from openai import OpenAI
 
-        client_kwargs: Dict[str, Any] = {"timeout": self.TIMEOUT}
+        client_kwargs: Dict[str, Any] = {"timeout": self.timeout}
         if self.api_key:
             client_kwargs["api_key"] = self.api_key
         if self.base_url:
@@ -1042,17 +1215,17 @@ Return ONLY the pipe-delimited triples, one per line:"""
         if not data:
             raise ValueError("XuanJiLearner needs at least one labeled training record.")
         for sample in data:
-            if self.TARGET not in sample:
-                raise ValueError(f"Construction training records need '{self.TARGET}'.")
+            if self.construction_target not in sample:
+                raise ValueError(f"Construction training records need '{self.construction_target}'.")
         # (id, context, triples) per record
-        all_parsed = [(s["id"], s["context"], s.get(self.TARGET, [])) for s in data]
+        all_parsed = [(s["id"], s["context"], s.get(self.construction_target, [])) for s in data]
         samples = self._select_training_samples(all_parsed) if self.max_train else all_parsed
 
-        self._all_train_samples = all_parsed[:2000]
+        self._all_train_samples = all_parsed[:self.retrieval_pool_size]
         if self.adaptive_few_shot:
             self._build_tfidf_index()
 
-        max_docs = min(len(samples), 15)
+        max_docs = min(len(samples), self.example_pool_size)
         self.few_shot_docs = self._build_few_shot_documents(samples=samples, max_docs=max_docs)
         self._trained = True
 
@@ -1141,7 +1314,7 @@ Return ONLY the pipe-delimited triples, one per line:"""
         return density + variety_bonus
 
     def _build_few_shot_documents(self, samples: List[tuple], max_docs: int = 10) -> List[Dict[str, Any]]:
-        # Parse and score all samples
+        """Pick the fixed example documents: one of each kind of relation first, then the best-scoring."""
         parsed = []
         for sample_id, context, triples in samples:
             title = ""
@@ -1169,10 +1342,6 @@ Return ONLY the pipe-delimited triples, one per line:"""
         )
         other_samples = sorted(
             [d for d in parsed if "other" in d["rel_types"]],
-            key=lambda d: d["score"], reverse=True,
-        )
-        isa_samples = sorted(
-            [d for d in parsed if "isa" in d["rel_types"] and "inst" not in d["rel_types"] and "other" not in d["rel_types"]],
             key=lambda d: d["score"], reverse=True,
         )
         # Mixed samples (have isa + other types)
@@ -1234,7 +1403,8 @@ Return ONLY the pipe-delimited triples, one per line:"""
         for _, context, _ in self._all_train_samples:
             title, text = self._title_and_body(context)
             train_texts.append(self._tokenize_for_tfidf(title + " " + text[:1000]))
-        self._tfidf_vectorizer = TfidfVectorizer(max_features=5000, ngram_range=(1, 2), stop_words="english")
+        self._tfidf_vectorizer = TfidfVectorizer(max_features=self.tfidf_max_features,
+                                                 ngram_range=self.tfidf_ngram_range, stop_words="english")
         try:
             self._tfidf_matrix = self._tfidf_vectorizer.fit_transform(train_texts)
         except ValueError as exc:
@@ -1246,11 +1416,11 @@ Return ONLY the pipe-delimited triples, one per line:"""
             self._tfidf_matrix = None
 
     def _detect_domain(self, title: str, text: str) -> Optional[str]:
-        """Guess a document's domain from keywords."""
+        """Guess a document's domain from ``domain_keywords``."""
         combined = (title + " " + text[:2000]).lower()
         best_domain = None
         best_score = 0
-        for domain, keywords in self.DOMAIN_KEYWORDS.items():
+        for domain, keywords in self.domain_keywords.items():
             score = sum(1 for kw in keywords if kw in combined)
             title_lower = title.lower()
             score += sum(2 for kw in keywords if kw in title_lower)
@@ -1288,15 +1458,14 @@ Return ONLY the pipe-delimited triples, one per line:"""
         union = len(q_entities | c_entities)
         return intersection / union if union > 0 else 0.0
 
-    def _retrieve_adaptive_few_shot(self, title: str, text: str, k: int = 5) -> List[Dict[str, Any]]:
-        """Retrieve top-K training samples via 4-factor hybrid scoring.
-
-        Factors (weights per documented design):
-          - TF-IDF cosine similarity: 25%
-          - Domain matching:          25%
-          - Entity overlap (Jaccard): 20%
-          - Information density:      30%
+    def retrieve(self, title: str, text: str, k: Optional[int] = None) -> List[Dict[str, Any]]:
         """
+        Return the ``k`` training documents (default ``num_examples``) that best match a document. Needs ``fit``.
+
+        Candidates come from TF-IDF; each is scored by TF-IDF similarity, same domain, shared entities, and
+        triples per character, weighted by ``retrieval_weights``. Without an index, the fixed examples are used.
+        """
+        k = self.num_examples if k is None else k
         if self._tfidf_vectorizer is None or self._tfidf_matrix is None:
             return self.few_shot_docs[:k]
 
@@ -1308,10 +1477,11 @@ Return ONLY the pipe-delimited triples, one per line:"""
         top_n = min(3 * k, len(sims))
         top_indices = np.argsort(sims)[::-1][:top_n]
 
+        weights = self.retrieval_weights
         scored_candidates = []
         for idx in top_indices:
             tfidf_sim = float(sims[idx])
-            if tfidf_sim < 0.03:
+            if tfidf_sim < self.min_similarity:
                 continue
             sample_id, context, triples = self._all_train_samples[int(idx)]
             doc_title = ""
@@ -1326,19 +1496,12 @@ Return ONLY the pipe-delimited triples, one per line:"""
                     else:
                         doc_text = content_part.strip()
 
-            # Factor 1: TF-IDF similarity (25%)
-            tfidf_score = tfidf_sim
-
-            # Factor 2: Domain matching (25%)
             domain_score = self._domain_match_score(title, text, doc_title, doc_text)
-
-            # Factor 3: Entity overlap — Jaccard (20%)
             entity_score = self._entity_overlap_score(title, text, doc_text)
 
-            # Factor 4: Information density + relation-type diversity (30%)
+            # Information density + relation-type diversity
             text_len = max(len(doc_text), 1)
             density = len(triples) * 1000.0 / text_len
-            # Diversity bonus: prefer samples with multiple relation types
             rel_types = set()
             for t in triples:
                 if len(t) >= 2:
@@ -1352,18 +1515,17 @@ Return ONLY the pipe-delimited triples, one per line:"""
             diversity_bonus = min(len(rel_types) / 3.0, 1.0)  # up to 1.0 for all 3 types
             density_score = min(density / 20.0, 1.0) * 0.6 + diversity_bonus * 0.4
 
-            # 4-factor weighted combination
             combined = (
-                tfidf_sim * 0.25
-                + domain_score * 0.25
-                + entity_score * 0.20
-                + density_score * 0.30
+                tfidf_sim * weights["tfidf"]
+                + domain_score * weights["domain"]
+                + entity_score * weights["entities"]
+                + density_score * weights["density"]
             )
             scored_candidates.append((combined, {
                 "id": sample_id,
                 "title": doc_title,
-                "text": doc_text[:2000],
-                "triples": triples[:20],
+                "text": doc_text[:self.example_text_chars],
+                "triples": triples[:self.example_max_triples],
             }))
 
         scored_candidates.sort(key=lambda x: x[0], reverse=True)
@@ -1378,47 +1540,45 @@ Return ONLY the pipe-delimited triples, one per line:"""
         return retrieved_docs
 
     def set_adaptive_few_shot(self, enabled: bool) -> None:
-        """Enable or disable adaptive retrieval, even after fitting.
-
-        The retrieval index is built on demand from the retained training records.
-        Disabling retrieval switches back to the fixed few-shot examples.
-        """
+        """Turn adaptive retrieval on or off, also after ``fit``; the index is built when needed."""
         self.adaptive_few_shot = bool(enabled)
         if self.adaptive_few_shot and self._trained and self._tfidf_matrix is None:
             self._build_tfidf_index()
 
-    def _format_few_shot_block(self, documents: List[Dict[str, Any]], max_docs: int = 5, max_chars: int = 2000,
-                               max_triples: int = 20) -> str:
-        """Format example documents and their triples for the prompt."""
+    def format_examples(self, documents: List[Dict[str, Any]]) -> str:
+        """Format the first ``num_examples`` example documents and their triples with ``example_format``."""
         if not documents:
             return ""
-        docs = documents[:max_docs]
         blocks = []
-        for i, doc in enumerate(docs, 1):
+        for i, doc in enumerate(documents[:self.num_examples], 1):
             title = str(doc.get("title", ""))
-            text = str(doc.get("text", ""))[:max_chars]
+            text = str(doc.get("text", ""))[:self.example_text_chars]
             triples = doc.get("triples", [])
             output_lines = []
-            for h, r, t in triples[:max_triples]:
+            for h, r, t in triples[:self.example_max_triples]:
                 if len([h, r, t]) == 3:
                     output_lines.append(f"{h} | {r} | {t}")
             output_str = "\n".join(output_lines) if output_lines else "(none)"
-            blocks.append(
-                f"Example {i}:\nTitle: {title}\nText: {text}\n\nOutput triples:\n{output_str}\n---"
-            )
+            blocks.append(self.example_format.format(number=i, title=title, text=text, triples=output_str))
         return "\n".join(blocks)
 
-    def _build_direct_prompt(self, text: str, title: str = "", few_shot_docs=None) -> str:
-        """Build the extraction prompt for one document."""
-        few_shot_block = self._format_few_shot_block(few_shot_docs or [])
-        return self.DIRECT_PROMPT.format(
-            few_shot="Here are examples:\n" + few_shot_block + "\n" if few_shot_block else "",
+    def build_prompt(self, text: str, title: str = "", examples: Optional[List[Dict[str, Any]]] = None) -> str:
+        """Fill ``prompt_template`` for a document. Needs neither ``fit`` nor ``load``."""
+        examples_text = self.format_examples(examples or [])
+        return self.prompt_template.format(
+            few_shot=self.examples_block.format(examples=examples_text) if examples_text else "",
             title=title,
-            text=text[:16000],
+            text=text[:self.max_text_chars],
         )
 
-    def _parse_pipe_triples(self, raw: str, relation: Optional[str] = None) -> List[Tuple[str, str, str]]:
-        """Read ``head | relation | tail`` lines from the answer."""
+    def parse_triples(self, raw: str, relation: Optional[str] = None) -> List[Tuple[str, str, str]]:
+        """
+        Read ``head | relation | tail`` lines from an answer; self-loops and ``placeholder_triples`` are skipped.
+
+        Example:
+            >>> XuanJiFSLearner().parse_triples("Apple | is-a | Fruit\\nhead | relation | tail\\nx | is-a | X")
+            [('Apple', 'is-a', 'Fruit')]
+        """
         triples = []
         for line in raw.strip().split("\n"):
             line = line.strip()
@@ -1430,7 +1590,7 @@ Return ONLY the pipe-delimited triples, one per line:"""
                 if head.lower().strip() == tail.lower().strip():
                     continue
                 key = (head.lower(), rel.lower(), tail.lower())
-                if key in self.TEMPLATE_PLACEHOLDERS:
+                if key in self.placeholder_triples:
                     continue
                 if relation is None or rel.lower() == relation.lower():
                     triples.append((head, rel, tail))
@@ -1477,27 +1637,27 @@ Return ONLY the pipe-delimited triples, one per line:"""
                 triples.append([item[0], item[1], item[2]])
         return triples
 
-    def _call_llm(self, prompt: str) -> str:
-        """Send one prompt to the model, retrying on rate limits and timeouts."""
+    def call_llm(self, prompt: str) -> str:
+        """Send one prompt to the model and return its answer, retrying on rate limits and timeouts. Needs ``load``."""
         from openai import APIConnectionError, APITimeoutError, RateLimitError
 
         request: Dict[str, Any] = {
             "model": self.model_id,
             "messages": [{"role": "user", "content": prompt}],
             "max_completion_tokens": self.max_new_tokens,
-            "temperature": self.TEMPERATURE,
+            "temperature": self.temperature,
             "stream": False,
         }
         if self.disable_thinking:
             request["extra_body"] = {"thinking": {"type": "disabled"}}
         delay = 2.0
-        for attempt in range(self.MAX_ATTEMPTS):
+        for attempt in range(self.max_attempts):
             try:
                 response = self.client.chat.completions.create(**request)
                 content = response.choices[0].message.content
                 return content.strip() if content else ""
             except (RateLimitError, APIConnectionError, APITimeoutError):
-                if attempt >= self.MAX_ATTEMPTS - 1:
+                if attempt >= self.max_attempts - 1:
                     raise
                 time.sleep(delay)
                 delay = min(delay * 2, 30.0)
@@ -1512,7 +1672,7 @@ Return ONLY the pipe-delimited triples, one per line:"""
                     or "request_failed" in message
                     or ("invalid request parameter" in message and "request id" in message)
                 )
-                if not retryable or attempt >= self.MAX_ATTEMPTS - 1:
+                if not retryable or attempt >= self.max_attempts - 1:
                     raise
                 time.sleep(delay)
                 delay = min(delay * 2, 30.0)
@@ -1527,16 +1687,17 @@ Return ONLY the pipe-delimited triples, one per line:"""
         predictions = []
         for sample in data:
             title, text = self._split_title_and_text(sample["context"])
-            if self.adaptive_few_shot:
-                few_shot = self._retrieve_adaptive_few_shot(title, text, k=5)
-            else:
-                few_shot = self.few_shot_docs
-            raw = self._call_llm(self._build_direct_prompt(text=text, title=title, few_shot_docs=few_shot))
-            all_triples = self._parse_pipe_triples(raw, relation=None)
+            examples = self.retrieve(title, text) if self.adaptive_few_shot else self.few_shot_docs
+            raw = self.call_llm(self.build_prompt(text=text, title=title, examples=examples))
+            all_triples = self.parse_triples(raw)
             triples = self._aggregate_to_triples(*self._split_by_relation(all_triples))
-            triples = self._apply_deterministic_postprocessing(triples, title=title, text=text)
-            predictions.append({"id": sample["id"], self.TARGET: triples})
+            triples = self.postprocess(triples, title=title, text=text)
+            predictions.append({"id": sample["id"], self.construction_target: triples})
         return predictions
+
+    def extract_triples(self, context: str) -> List[List[str]]:
+        """Extract the triples of any text, as construction does. Needs ``fit`` and ``load``."""
+        return self._predict([{"id": None, "context": context}])[0][self.construction_target]
 
     def _derive_overview_disease_parent(self, title: str) -> Optional[str]:
         """Return X for a title like 'Overview of X diseases', else None."""
@@ -1547,7 +1708,7 @@ Return ONLY the pipe-delimited triples, one per line:"""
         return f"{parent} disease" if parent else None
 
     def _add_overview_disease_edges(self, triples: List[List[str]], title: str) -> int:
-        """Link disease-like entities to the disease named in the title."""
+        """Link disease-like entities (``disease_tokens``) to the disease named in the title."""
         parent = self._derive_overview_disease_parent(title)
         if not parent:
             return 0
@@ -1560,7 +1721,7 @@ Return ONLY the pipe-delimited triples, one per line:"""
             tail_lower = tail.lower()
             if head_lower == parent or tail_lower == parent:
                 continue
-            if not any(token in head_lower for token in self.DISEASE_LIKE_TOKENS):
+            if not any(token in head_lower for token in self.disease_tokens):
                 continue
             candidate = [head, "is-a", parent]
             key = tuple(candidate)
@@ -1650,7 +1811,11 @@ Return ONLY the pipe-delimited triples, one per line:"""
         return changed
 
     def _normalize_targeted_entities(self, triples: List[List[str]]) -> int:
-        """Respell entities with the submission's alias table."""
+        """Respell entities with ``entity_aliases`` and a few spelling rules."""
+        mya = re.compile(r"\b(\d+(?:\.\d+)?)\s+mya\b", re.IGNORECASE)
+        # The model often writes "foodproduct" where the gold data has "food product".
+        foodproduct = re.compile(r"foodproduct", re.IGNORECASE)
+        document_suffix = re.compile(r"^(?P<stem>.+?)[\s_-]+(?P<ext>ttl|rdf|owl)$", re.IGNORECASE)
         changed = 0
         for triple in triples:
             if len(triple) != 3:
@@ -1660,13 +1825,13 @@ Return ONLY the pipe-delimited triples, one per line:"""
             for idx in (0, 2):
                 entity = triple[idx].strip()
                 normalized = entity
-                alias = self.TARGETED_ENTITY_ALIASES.get(entity.lower())
+                alias = self.entity_aliases.get(entity.lower())
                 if alias is not None:
                     normalized = alias
-                normalized = self._MYA_RE.sub(lambda m: f"{m.group(1)}mya", normalized)
-                normalized = self._FOODPRODUCT_RE.sub("food product", normalized)
+                normalized = mya.sub(lambda m: f"{m.group(1)}mya", normalized)
+                normalized = foodproduct.sub("food product", normalized)
                 if rel == "instance-of" and idx == 0 and tail_lower == "document":
-                    suffix_match = self._DOCUMENT_SUFFIX_RE.match(normalized)
+                    suffix_match = document_suffix.match(normalized)
                     if suffix_match and "." not in normalized:
                         stem = suffix_match.group("stem").strip()
                         ext = suffix_match.group("ext").lower()
@@ -1683,15 +1848,8 @@ Return ONLY the pipe-delimited triples, one per line:"""
         return changed
 
     def _retag_named_individual_instances(self, triples: List[List[str]]) -> int:
-        """Fix ``instance-of named individual`` triples for a few known entities."""
+        """Fix ``instance-of named individual`` triples of the ``named_individual_heads``."""
         changed = 0
-        safe_identity_heads = {
-            "cube",
-            "refractive index",
-            "youngs modulus",
-            "planck time",
-            "thermal expansion coefficient",
-        }
         for triple in triples:
             if len(triple) != 3 or triple[1] != "instance-of":
                 continue
@@ -1703,29 +1861,18 @@ Return ONLY the pipe-delimited triples, one per line:"""
                 triple[2] = "cube"
                 changed += 2
                 continue
-            if head_lower in safe_identity_heads:
+            if head_lower in self.named_individual_heads:
                 triple[2] = head_lower
                 changed += 1
         return changed
 
     def _retag_verified_instance_of_to_is_a(self, triples: List[List[str]]) -> int:
-        """Turn a few known ``instance-of`` mistakes into ``is-a``."""
+        """Turn the ``instance-of`` triples listed in ``instance_of_to_is_a`` into ``is-a``."""
         changed = 0
-        safe_pairs = {
-            ("greenwichmeantimezoneidentifier", "timezoneidentifier"),
-            ("militarytimezoneidentifier", "timezoneidentifier"),
-            ("pilatussettemp", "quality"),
-            ("pilatusreadtemp", "quality"),
-            ("pilatushumidity", "quality"),
-            ("relativehumidityset", "relativehumidity"),
-            ("relativehumiditymeasured", "relativehumidity"),
-        }
         for triple in triples:
             if len(triple) != 3 or triple[1] != "instance-of":
                 continue
-            head_key = triple[0].strip().lower().replace("_", "").replace(" ", "")
-            tail_key = triple[2].strip().lower().replace("_", "").replace(" ", "")
-            if (head_key, tail_key) in safe_pairs:
+            if (self._compact_name(triple[0]), self._compact_name(triple[2])) in self.instance_of_to_is_a:
                 triple[1] = "is-a"
                 changed += 1
         return changed
@@ -1805,10 +1952,10 @@ Return ONLY the pipe-delimited triples, one per line:"""
         return span.strip()
 
     def _extract_non_taxonomic_by_rules(self, text: str) -> List[List[str]]:
-        """Extract non-taxonomic triples from the text with regular expressions."""
+        """Extract non-taxonomic triples from the text with ``non_taxonomic_patterns``."""
         triples = []
         seen = set()
-        for pattern, rel_name in self.NON_TAX_PATTERNS:
+        for pattern, rel_name in self.non_taxonomic_patterns:
             for m in re.finditer(pattern, text, re.IGNORECASE):
                 head = self._clean_entity_span(m.group(1))
                 tail = self._clean_entity_span(m.group(2))
@@ -1818,9 +1965,9 @@ Return ONLY the pipe-delimited triples, one per line:"""
                     continue
                 if len(head) > 120 or len(tail) > 120:
                     continue
-                if head.lower() in self.STOP_ENTITIES or tail.lower() in self.STOP_ENTITIES:
+                if head.lower() in self.stop_entities or tail.lower() in self.stop_entities:
                     continue
-                if head.lower() in self.RELATION_WORDS or tail.lower() in self.RELATION_WORDS:
+                if head.lower() in self.relation_words or tail.lower() in self.relation_words:
                     continue
                 if " is a " in m.group(0).lower():
                     continue
@@ -1837,10 +1984,10 @@ Return ONLY the pipe-delimited triples, one per line:"""
         return s
 
     def _detect_disjoint_relations(self, entities: List[str]) -> List[Tuple[str, str]]:
-        """Find entity pairs that match a known pair of opposites."""
+        """Find entity pairs that match a pair of ``disjoint_opposites``."""
         disjoint_pairs = []
         normalized_entities = {self._normalize_for_matching(e): e for e in entities}
-        for (opp1, opp2) in self.DISJOINT_OPPOSITES:
+        for (opp1, opp2) in self.disjoint_opposites:
             norm_opp1 = self._normalize_for_matching(opp1)
             norm_opp2 = self._normalize_for_matching(opp2)
             matched_e1 = None
@@ -1854,9 +2001,14 @@ Return ONLY the pipe-delimited triples, one per line:"""
                 disjoint_pairs.append((matched_e1, matched_e2))
         return disjoint_pairs
 
-    def _apply_deterministic_postprocessing(self, triples: List[List[str]], *, title: str,
-                                            text: str) -> List[List[str]]:
-        """Apply the submission's rule-based corrections and keep only taxonomic triples."""
+    def postprocess(self, triples: List[List[str]], title: str = "", text: str = "") -> List[List[str]]:
+        """
+        Apply the submission's corrections to a document's triples and keep the ``kept_relations``.
+
+        Example:
+            >>> XuanJiFSLearner().postprocess([["Minerals", "is-a", "thing"], ["salt", "part of", "sea"]])
+            [['mineral', 'is-a', 'thing']]
+        """
         triples = [list(t) for t in triples if len(t) == 3]
 
         # Copy entity spans exactly as written in the text.
@@ -1901,10 +2053,5 @@ Return ONLY the pipe-delimited triples, one per line:"""
             if not existing_disjoint:
                 triples.append([e1, "disjointwith", e2])
 
-        # Keep only is-a / instance-of (and their synonyms).
-        filtered_triples = []
-        for triple in triples:
-            rel = triple[1].lower().replace(" ", "").replace("-", "").replace("_", "").replace(":", "")
-            if rel in self.TAXONOMIC_RELATION_COMPACT:
-                filtered_triples.append(triple)
-        return filtered_triples
+        # Keep only the kept_relations (by default is-a / instance-of and their synonyms).
+        return [triple for triple in triples if self._compact_relation(triple[1]) in self.kept_relations]

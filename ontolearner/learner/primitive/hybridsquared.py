@@ -13,11 +13,14 @@
 # limitations under the License.
 
 import ast
+import copy
 import gc
+import inspect
 import json
 import re
+import string
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from tqdm import tqdm
 
@@ -27,556 +30,7 @@ Triple = List[str]
 
 
 class _HybridAISquaredLearner(PrimitiveOntologyLearner):
-    """Shared prompts, model loading, generation, parsing and cleaning of the HybridAI-Squared learners."""
-
-    TARGET = "extended-primitive-ontology-triples"
-    INITIAL_KEY = "initial-primitive-ontology-triples"
-
-    TEMPLATES = {
-        "direct_predict": """Analyze the provided **TITLE** and **CONTENT** to identify relations from **RELATIONS** among the given **TERMS** and **TYPES**. Follow the steps below explicitly:
-
-**INSTRUCTIONS**
-
-1. **List Terms and Types**
-   - Enumerate all provided **TERMS** and **TYPES**. Either list may be empty.
-
-2. **Identify Relations**
-   - Review the list of provided **RELATIONS**. For each relation:
-     - Write a brief, one-line description.
-     - Specify its domain and range (e.g., TERM–TERM, TERM–TYPE, TYPE–TYPE, etc.).
-   - For each **TERM** and **TYPE**:
-     - Identify possible new relations using only the provided **RELATIONS**.
-     - Do not create new **TERMS** or **TYPES**.
-     - There may be multiple applicable relations, or none, for each item.
-     - Not all relation types may be relevant to the **TITLE** and **CONTENT**.
-
-3. **Generate Output**
-   - Present only the newly identified relations as a valid Python list, following the **OUTPUT STRUCTURE**.
-
-**TERMS**
-{terms}
-
-**TYPES**
-{types}
-
-**RELATIONS**
-["is-a", "instance-of", "is defined by", "equivalent class", "disjoint with",, "type", "tree view", "exact match", "part_of", "database_cross_reference",, "has part", "same as", "develops_from", "see also", "is_conjugate_acid_of",, "is_conjugate_base_of", "disjoint-with", "is-defined-by", "regulates",, "range", "broader", "is tautomer of", "overlaps", "equivalent-class",, "ro_0002229", "has quality", "holds", "has name", "has prepared surface",, "close match", "is about", "derives from", "term replaced by", "domain",, "ro_0002220"]
-
-**OUTPUT STRUCTURE**
-[
-    ["subject", "relation", "object"],
-    ["subject", "relation", "object"],
-    ["subject", "relation", "object"],
-]
-
-**TITLE**
-{title}
-
-**CONTENT**
-{content}
-
-Respond only with the Python list of new relations as specified.
-""",
-        "per_relation_is-a": """Analyze the provided **TITLE** and **CONTENT** to identify 'is-a' relations among the given **TYPES**. Follow the steps below explicitly:
-
-**INSTRUCTIONS**
-
-1. **List Types**
-   - Enumerate all provided **TYPES**. The list may be empty.
-
-2. **Identify 'is-a' Relations**
-   - Identify 'is-a' relations only between different **TYPES** from the provided list. An 'is-a' relation designates one **TYPE** as a subclass of another **TYPE**. Do not identify any 'is-a' relations if the list contains zero or one **TYPE**.
-   - Do not create new **TYPES**.
-   - There may be multiple applicable 'is-a' relations, or none, relevant to the **TITLE** and **CONTENT**.
-
-3. **Generate Output**
-   - Present only the newly identified 'is-a' relations as a valid Python list, following the **OUTPUT STRUCTURE**.
-
-**TYPES**
-{types}
-
-**OUTPUT STRUCTURE**
-[
-    ["subject", "is-a", "object"],
-    ["subject", "is-a", "object"],
-    ["subject", "is-a", "object"],
-]
-
-**TITLE**
-{title}
-
-**CONTENT**
-{content}
-
-Respond only with the Python list of new relations as specified.
-""",
-        "per_relation_instance-of": """Analyze the provided **TITLE** and **CONTENT** to identify 'instance-of' relations among the given **TERMS** and **TYPES**. Follow the steps below explicitly:
-
-**INSTRUCTIONS**
-
-1. **List Terms and Types**
-   - Enumerate all provided **TERMS** and **TYPES**. Either list may be empty.
-
-2. **Identify 'instance-of' Relations**
-   - An 'instance-of' relation may only be established if the subject is a **TERM** from the provided **TERMS** list and the object is a **TYPE** from the provided **TYPES** list. The 'instance-of' relation designates a **TERM** as an instance of the specified **TYPE**. If the **TERMS** list is empty, do not create any new 'instance-of' relations.
-   - For each **TERM** and **TYPE**:
-     - Identify possible new 'instance-of' relations.
-     - Do not create new **TERMS** or **TYPES**.
-     - There may be multiple applicable 'instance-of' relations, or none, relevant to the **TITLE** and **CONTENT**.
-
-3. **Generate Output**
-   - Present only the newly identified relations as a valid Python list, following the **OUTPUT STRUCTURE**.
-
-**TERMS**
-{terms}
-
-**TYPES**
-{types}
-
-**OUTPUT STRUCTURE**
-[
-    ["subject", "instance-of", "object"],
-    ["subject", "instance-of", "object"],
-    ["subject", "instance-of", "object"],
-]
-
-**TITLE**
-{title}
-
-**CONTENT**
-{content}
-
-Respond only with the Python list of new relations as specified.
-""",
-        "per_relation_is_defined_by": """Analyze the provided **TITLE** and **CONTENT** to identify 'is defined by' relations among the given **TERMS** and **TYPES**. Follow the steps below explicitly:
-
-**INSTRUCTIONS**
-
-1. **List Terms and Types**
-   - Enumerate all provided **TERMS** and **TYPES**. Either list may be empty.
-
-2. **Identify 'is defined by' Relations**S
-   - An 'is defined by' relation links a **TERM** or a **TYPE** from the provided list of **TERMS** and **TYPES** to another **TERM** or **TYPE** that provides its definition.
-   - For each **TERM** and **TYPE**:
-     - Identify possible new 'is defined by' relations.
-     - Do not create new **TERMS** or **TYPES**.
-     - There may be multiple applicable 'is defined by' relations, or none, relevant to the **TITLE** and **CONTENT**.
-
-3. **Generate Output**
-   - Present only the newly identified relations as a valid Python list, following the **OUTPUT STRUCTURE**.
-
-**TERMS**
-{terms}
-
-**TYPES**
-{types}
-
-**OUTPUT STRUCTURE**
-[
-    ["subject", "is defined by", "object"],
-    ["subject", "is defined by", "object"],
-    ["subject", "is defined by", "object"],
-]
-
-**TITLE**
-{title}
-
-**CONTENT**
-{content}
-
-Respond only with the Python list of new relations as specified.
-""",
-        "per_relation_equivalent_class": """Annalyze the provided **TITLE** and **CONTENT** to identify 'equivalent class' relations among the given **TYPES**. Follow the steps below explicitly:
-
-**INSTRUCTIONS**
-
-1. **List Types**
-   - Enumerate all provided **TYPES**. The list may be empty.
-
-2. **Identify 'equivalent class' Relations**
-   - Identify 'equivalent class' relations only between different **TYPES** from the provided list. An 'equivalent class' relation designates two **TYPES** to have the same class extension i.e the same set of individuals. Do not identify any 'equivalent class' relations if the list contains zero or one **TYPE**.
-   - Do not create new **TYPES**.
-   - There may be multiple applicable 'equivalent class' relations, or none, relevant to the **TITLE** and **CONTENT**.
-
-3. **Generate Output**
-   - Present only the newly identified 'equivalent class' relations as a valid Python list, following the **OUTPUT STRUCTURE**.
-
-**TYPES**
-{types}
-
-**OUTPUT STRUCTURE**
-[
-    ["subject", "equivalent class", "object"],
-    ["subject", "equivalent class", "object"],
-    ["subject", "equivalent class", "object"],
-]
-
-**TITLE**
-{title}
-
-**CONTENT**
-{content}
-
-Respond only with the Python list of new relations as specified.
-""",
-        "per_relation_disjoint_with": """Analyze the provided **TITLE** and **CONTENT** to identify 'disjoint with' relations among the given **TYPES**. Follow the steps below explicitly:
-
-**INSTRUCTIONS**
-
-1. **List Types**
-   - Enumerate all provided **TYPES**. The list may be empty.
-
-2. **Identify 'disjoint with' Relations**
-   - Identify 'disjoint with' relations only between different **TYPES** from the provided list. A 'disjoint with' relation asserts that two **TYPES** have no individuals in common. Do not identify any 'disjoint with' relations if the list contains zero or one **TYPE**.
-   - Do not create new **TYPES**.
-   - There may be multiple applicable 'disjoint with' relations, or none, relevant to the **TITLE** and **CONTENT**.
-
-3. **Generate Output**
-   - Present only the newly identified 'disjoint with' relations as a valid Python list, following the **OUTPUT STRUCTURE**.
-
-**TYPES**
-{types}
-
-**OUTPUT STRUCTURE**
-[
-    ["subject", "disjoint with", "object"],
-    ["subject", "disjoint with", "object"],
-    ["subject", "disjoint with", "object"],
-]
-
-**TITLE**
-{title}
-
-**CONTENT**
-{content}
-
-Respond only with the Python list of new relations as specified.
-""",
-        "per_relation_type": """Analyze the provided **TITLE** and **CONTENT** to identify 'type' relations among the given **TERMS** and **TYPES**. Follow the steps below explicitly:
-
-**INSTRUCTIONS**
-
-1. **List Terms and Types**
-   - Enumerate all provided **TERMS** and **TYPES**. Either list may be empty.
-
-2. **Identify 'type' Relations**
-   - A 'type' relation may only be established between a **TERM** or a **TYPE** from the provided **TERMS** and **TYPES** lists and, a **TYPE** from the provided **TYPES** list. The 'type' relation designates a **TERM** or a **TYPE** as an instance of the specified **TYPE**. Do not identify any 'type' relations if the list contains zero or one **TYPE**.
-   - For each **TERM** and **TYPE**:
-     - Identify possible new 'type' relations.
-     - Do not create new **TERMS** or **TYPES**.
-     - There may be multiple applicable 'type' relations, or none, relevant to the **TITLE** and **CONTENT**.
-
-3. **Generate Output**
-   - Present only the newly identified relations as a valid Python list, following the **OUTPUT STRUCTURE**.
-
-**TERMS**
-{terms}
-
-**TYPES**
-{types}
-
-**OUTPUT STRUCTURE**
-[
-    ["subject", "type", "object"],
-    ["subject", "type", "object"],
-    ["subject", "type", "object"],
-]
-
-**TITLE**
-{title}
-
-**CONTENT**
-{content}
-
-Respond only with the Python list of new relations as specified.
-""",
-        "per_relation_rest": """Analyze the provided **TITLE** and **CONTENT** to identify relations from **RELATIONS** among the given **TERMS** and **TYPES**. Follow the steps below explicitly:
-
-**INSTRUCTIONS**
-
-1. **List Terms and Types**
-   - Enumerate all provided **TERMS** and **TYPES**. Either list may be empty.
-
-2. **Identify Relations**
-   - Review the list of provided **RELATIONS**. For each relation:
-     - Write a brief, one-line description.
-     - Specify its domain and range (e.g., TERM–TERM, TERM–TYPE, TYPE–TYPE, etc.).
-   - For each **TERM** and **TYPE**:
-     - Identify possible new relations using only the provided **RELATIONS**.
-     - Do not create new **TERMS** or **TYPES**.
-     - There may be multiple applicable relations, or none, for each item.
-     - Not all relation types may be relevant to the **TITLE** and **CONTENT**.
-
-3. **Generate Output**
-   - Present only the newly identified relations as a valid Python list, following the **OUTPUT STRUCTURE**.
-
-**TERMS**
-{terms}
-
-**TYPES**
-{types}
-
-**RELATIONS**
-["tree view", "exact match", "part_of", "database_cross_reference",, "has part", "same as", "develops_from", "see also", "is_conjugate_acid_of",, "is_conjugate_base_of", "disjoint-with", "is-defined-by", "regulates",, "range", "broader", "is tautomer of", "overlaps", "equivalent-class",, "ro_0002229", "has quality", "holds", "has name", "has prepared surface",, "close match", "is about", "derives from", "term replaced by", "domain",, "ro_0002220"]
-
-**OUTPUT STRUCTURE**
-[
-    ["subject", "relation", "object"],
-    ["subject", "relation", "object"],
-    ["subject", "relation", "object"],
-]
-
-**TITLE**
-{title}
-
-**CONTENT**
-{content}
-
-Respond only with the Python list of new relations as specified.
-""",
-        "per_relation_rest_all": """Analyze the provided **TITLE** and **CONTENT** to identify relations from **RELATIONS** among the given **TERMS** and **TYPES**. Follow the steps below explicitly:
-
-**INSTRUCTIONS**
-
-1. **List Terms and Types**
-   - Enumerate all provided **TERMS** and **TYPES**. Either list may be empty.
-
-2. **Identify Relations**
-   - Review the list of provided **RELATIONS**. For each relation:
-     - Write a brief, one-line description.
-     - Specify its domain and range (e.g., TERM–TERM, TERM–TYPE, TYPE–TYPE, etc.).
-   - For each **TERM** and **TYPE**:
-     - Identify possible new relations using only the provided **RELATIONS**.
-     - Do not create new **TERMS** or **TYPES**.
-     - There may be multiple applicable relations, or none, for each item.
-     - Not all relation types may be relevant to the **TITLE** and **CONTENT**.
-
-3. **Generate Output**
-   - Present only the newly identified relations as a valid Python list, following the **OUTPUT STRUCTURE**.
-
-**TERMS**
-{terms}
-
-**TYPES**
-{types}
-
-**RELATIONS**
-["is defined by", "equivalent class", "disjoint with", "type", "tree view", "exact match", "part_of", "database_cross_reference",, "has part", "same as", "develops_from", "see also", "is_conjugate_acid_of",, "is_conjugate_base_of", "disjoint-with", "is-defined-by", "regulates",, "range", "broader", "is tautomer of", "overlaps", "equivalent-class",, "ro_0002229", "has quality", "holds", "has name", "has prepared surface",, "close match", "is about", "derives from", "term replaced by", "domain",, "ro_0002220"]
-
-**OUTPUT STRUCTURE**
-[
-    ["subject", "relation", "object"],
-    ["subject", "relation", "object"],
-    ["subject", "relation", "object"],
-]
-
-**TITLE**
-{title}
-
-**CONTENT**
-{content}
-
-Respond only with the Python list of new relations as specified.
-""",
-        "per_relation_chain_is-a": """Analyze the provided **TITLE** and **CONTENT** to identify 'is-a' relations among the given **TYPES**. Follow the steps below explicitly:
-
-**INSTRUCTIONS**
-
-1. **List Types**
-   - Enumerate all provided **TYPES**. The list may be empty.
-
-2. **Identify 'is-a' Relations**
-   - Identify 'is-a' relations only between different **TYPES** from the provided list. An 'is-a' relation designates one **TYPE** as a subclass of another **TYPE**. Do not identify any 'is-a' relations if the list contains zero or one **TYPE**.
-   - Do not create new **TYPES**.
-   - Exclude any relations already listed in **EXISTING TRIPLES**.
-   - There may be multiple applicable 'is-a' relations, or none, relevant to the **TITLE** and **CONTENT**.
-
-3. **Generate Output**
-   - Present only the newly identified 'is-a' relations as a valid Python list, following the **OUTPUT STRUCTURE**.
-
-**TYPES**
-{types}
-
-**OUTPUT STRUCTURE**
-[
-    ["subject", "is-a", "object"],
-    ["subject", "is-a", "object"],
-    ["subject", "is-a", "object"],
-]
-
-**EXISTING_TRIPLES**
-{existing_triples}
-
-**TITLE**
-{title}
-
-**CONTENT**
-{content}
-
-Respond only with the Python list of new relations as specified.
-""",
-        "per_relation_chain_instance-of": """Analyze the provided **TITLE** and **CONTENT** to identify 'instance-of' relations among the given **TERMS** and **TYPES**. Follow the steps below explicitly:
-
-**INSTRUCTIONS**
-
-1. **List Terms and Types**
-   - Enumerate all provided **TERMS** and **TYPES**. Either list may be empty.
-
-2. **Identify 'instance-of' Relations**
-   - An 'instance-of' relation may only be established if the subject is a **TERM** from the provided **TERMS** list and the object is a **TYPE** from the provided **TYPES** list. The 'instance-of' relation designates a **TERM** as an instance of the specified **TYPE**. If the **TERMS** list is empty, do not create any new 'instance-of' relations.
-   - For each **TERM** and **TYPE**:
-     - Identify possible new 'instance-of' relations.
-     - Do not create new **TERMS** or **TYPES**.
-     - Exclude any relations already listed in **EXISTING TRIPLES**.
-     - There may be multiple applicable 'instance-of' relations, or none, relevant to the **TITLE** and **CONTENT**.
-
-3. **Generate Output**
-   - Present only the newly identified relations as a valid Python list, following the **OUTPUT STRUCTURE**.
-
-**TERMS**
-{terms}
-
-**TYPES**
-{types}
-
-**OUTPUT STRUCTURE**
-[
-    ["subject", "instance-of", "object"],
-    ["subject", "instance-of", "object"],
-    ["subject", "instance-of", "object"],
-]
-
-**EXISTING TRIPLES**
-{existing_triples}
-
-**TITLE**
-{title}
-
-**CONTENT**
-{content}
-
-Respond only with the Python list of new relations as specified.
-""",
-        "per_relation_chain_rest_all": """Analyze the provided **TITLE** and **CONTENT** to identify relations from **RELATIONS** among the given **TERMS** and **TYPES**. Follow the steps below explicitly:
-
-**INSTRUCTIONS**
-
-1. **List Terms and Types**
-   - Enumerate all provided **TERMS** and **TYPES**. Either list may be empty.
-
-2. **Identify Relations**
-   - Review the list of provided **RELATIONS**. For each relation:
-     - Write a brief, one-line description.
-     - Specify its domain and range (e.g., TERM–TERM, TERM–TYPE, TYPE–TYPE, etc.).
-   - For each **TERM** and **TYPE**:
-     - Identify possible new relations using only the provided **RELATIONS**.
-     - Do not create new **TERMS** or **TYPES**.
-     - Exclude any relations already listed in **EXISTING TRIPLES**.
-     - There may be multiple applicable relations, or none, for each item.
-     - Not all relation types may be relevant to the **TITLE** and **CONTENT**.
-
-3. **Generate Output**
-   - Present only the newly identified relations as a valid Python list, following the **OUTPUT STRUCTURE**.
-
-**TERMS**
-{terms}
-
-**TYPES**
-{types}
-
-**RELATIONS**
-["is defined by", "equivalent class", "disjoint with",, "type", "tree view", "exact match", "part_of", "database_cross_reference",, "has part", "same as", "develops_from", "see also", "is_conjugate_acid_of",, "is_conjugate_base_of", "disjoint-with", "is-defined-by", "regulates",, "range", "broader", "is tautomer of", "overlaps", "equivalent-class",, "ro_0002229", "has quality", "holds", "has name", "has prepared surface",, "close match", "is about", "derives from", "term replaced by", "domain",, "ro_0002220"]
-
-**OUTPUT STRUCTURE**
-[
-    ["subject", "relation", "object"],
-    ["subject", "relation", "object"],
-    ["subject", "relation", "object"],
-]
-
-**EXISTING TRIPLES**
-{existing_triples}
-
-**TITLE**
-{title}
-
-**CONTENT**
-{content}
-
-Respond only with the Python list of new relations as specified.
-""",
-        "finetune_system": """Analyze the provided **TITLE** and **CONTENT** to identify relations from **RELATIONS** among the given **TERMS** and **TYPES**. Follow the steps below explicitly:
-
-**INSTRUCTIONS**
-
-1. **List Terms and Types**
-   - Enumerate all provided **TERMS** and **TYPES**. Either list may be empty.
-
-2. **Identify Relations**
-   - Review the list of provided **RELATIONS**. For each relation:
-     - Write a brief, one-line description.
-     - Specify its domain and range (e.g., TERM–TERM, TERM–TYPE, TYPE–TYPE, etc.).
-   - For each **TERM** and **TYPE**:
-     - Identify possible new relations using only the provided **RELATIONS**.
-     - Do not create new **TERMS** or **TYPES**.
-     - Exclude any relations already listed in **EXISTING TRIPLES**.
-     - There may be multiple applicable relations, or none, for each item.
-     - Not all relation types may be relevant to the **TITLE** and **CONTENT**.
-
-3. **Generate Output**
-   - Present only the newly identified relations as a valid Python list, following the **OUTPUT STRUCTURE**.
-
-**OUTPUT STRUCTURE**
-[
-    ["subject", "relation", "object"],
-    ["subject", "relation", "object"],
-    ["subject", "relation", "object"],
-]
-""",
-        "finetune_input": """**TERMS**
-{terms}
-
-**TYPES**
-{types}
-
-**RELATIONS**
-["is-a", "instance-of", "is defined by", "equivalent class", "disjoint with",, "type", "tree view", "exact match", "part_of", "database_cross_reference",, "has part", "same as", "develops_from", "see also", "is_conjugate_acid_of",, "is_conjugate_base_of", "disjoint-with", "is-defined-by", "regulates",, "range", "broader", "is tautomer of", "overlaps", "equivalent-class",, "ro_0002229", "has quality", "holds", "has name", "has prepared surface",, "close match", "is about", "derives from", "term replaced by", "domain",, "ro_0002220"]
-
-**EXISTING TRIPLES**
-{existing_triples}
-
-**TITLE**
-{title}
-
-**CONTENT**
-{content}
-""",
-    }
-
-    # Relation categories of the per-relation and chained prompts.
-    PER_RELATION_CATEGORIES = {
-        3: ["is-a", "instance-of", "rest_all"],
-        7: ["is-a", "instance-of", "is_defined_by", "equivalent_class", "disjoint_with", "type", "rest"],
-    }
-    CHAIN_CATEGORIES = ["is-a", "instance-of", "rest_all"]
-
-    # A relation (key) makes the listed relations redundant for the same pair.
-    RELATION_PRECEDENCE = {
-        "is-a": [
-            "is defined by",
-            "is-defined-by",
-            "type",
-            "equivalent class",
-            "equivalent-class",
-            "broader",
-        ],
-        "instance-of": [
-            "broader",
-        ],
-    }
-    SELF_RELATION_EXCLUDED = ["is defined by", "is-defined-by"]
-    AVAILABLE_FILTERS = ("duplicates", "existing_triples", "self_relation", "relation_precedence")
-    DEFAULT_FILTERS = ("existing_triples", "relation_precedence")
+    """Shared parts of the HybridAI-Squared learners: prompts, model loading, generation, parsing and cleaning."""
 
     def __init__(
         self,
@@ -588,11 +42,19 @@ Respond only with the Python list of new relations as specified.
         top_k: Optional[int] = None,
         enable_thinking: bool = True,
         load_in_4bit: bool = False,
-        filters: Sequence[str] = DEFAULT_FILTERS,
+        *,
+        # Cleaning of the predicted triples
+        filter_duplicates: bool = False,
+        filter_existing_triples: bool = True,
+        filter_self_relations: bool = False,
+        filter_relation_precedence: bool = True,
+        relation_precedence: Optional[Dict[str, Sequence[str]]] = None,
+        excluded_relations: Sequence[str] = ("is defined by", "is-defined-by"),
+        # Record fields
+        expansion_target: str = "extended-primitive-ontology-triples",
+        initial_key: str = "initial-primitive-ontology-triples",
     ) -> None:
         """
-        Initialize the learner.
-
         Args:
             model_id: Hugging Face model identifier or local path.
             device: Device for inference (``"cuda"`` or ``"cpu"``).
@@ -602,12 +64,18 @@ Respond only with the Python list of new relations as specified.
             top_k: Optional top-k sampling threshold.
             enable_thinking: Let Qwen3 reason before answering.
             load_in_4bit: Load the model in 4-bit (CUDA only).
-            filters: Cleaning steps applied to the predicted triples.
+            filter_duplicates: Remove repeated triples.
+            filter_existing_triples: Remove triples that the seed ontology already has.
+            filter_self_relations: Remove triples from an entity to itself, and triples with a relation in
+                ``excluded_relations``.
+            filter_relation_precedence: Remove relations made redundant by a stronger one on the same pair.
+            relation_precedence: Relation -> relations it makes redundant on the same pair; ``None`` uses the
+                submission's (``is-a`` over ``type``, ``broader`` and others; ``instance-of`` over ``broader``).
+            excluded_relations: Relations that ``filter_self_relations`` always removes.
+            expansion_target: Record field holding the triples to add.
+            initial_key: Record field holding the seed triples.
         """
         super().__init__()
-        unknown = set(filters) - set(self.AVAILABLE_FILTERS)
-        if unknown:
-            raise ValueError(f"Unknown filters {sorted(unknown)}; options are {list(self.AVAILABLE_FILTERS)}.")
         self.model_id = model_id
         self.device = device
         self.max_new_tokens = max_new_tokens
@@ -616,19 +84,66 @@ Respond only with the Python list of new relations as specified.
         self.top_k = top_k
         self.enable_thinking = enable_thinking
         self.load_in_4bit = load_in_4bit
-        self.filters = tuple(filters)
+
+        self.filter_duplicates = filter_duplicates
+        self.filter_existing_triples = filter_existing_triples
+        self.filter_self_relations = filter_self_relations
+        self.filter_relation_precedence = filter_relation_precedence
+        if relation_precedence is None:
+            # A relation (key) makes the listed relations redundant for the same subject and object.
+            relation_precedence = {
+                "is-a": ["is defined by", "is-defined-by", "type", "equivalent class", "equivalent-class", "broader"],
+                "instance-of": ["broader"],
+            }
+        self.relation_precedence = {relation: list(dropped) for relation, dropped in relation_precedence.items()}
+        self.excluded_relations = list(excluded_relations)
+
+        self.expansion_target = expansion_target
+        self.initial_key = initial_key
+        self.prompt_templates: Dict[str, str] = {}  # set by each learner from its default prompts
 
         self.tokenizer = None
         self.model = None
         self._loaded_model_id: Optional[str] = None
 
-    def load(self, model_id: Optional[str] = None, **kwargs: Any) -> None:
-        """
-        Load the language model and tokenizer.
+    def _check_template(self, name: str, template: str) -> str:
+        """Return the template if it uses only the placeholders that ``build_prompt`` fills."""
+        try:
+            fields = {field for _, field, _, _ in string.Formatter().parse(template) if field is not None}
+        except ValueError as exc:
+            raise ValueError(
+                f"Prompt template '{name}' is not a valid template ({exc}). Write literal braces as {{{{ and }}}}."
+            ) from None
+        allowed = list(self._prompt_values({"context": ""}))
+        unknown = sorted(fields - set(allowed))
+        if unknown:
+            raise ValueError(
+                f"Prompt template '{name}' has unknown placeholders " + ", ".join("{" + f + "}" for f in unknown)
+                + "; allowed are " + ", ".join("{" + f + "}" for f in allowed) + "."
+            )
+        return template
 
-        Args:
-            model_id: Optional Hugging Face model identifier or local path.
-        """
+    def _set_prompt_templates(self, prompt_templates: Optional[Dict[str, str]], defaults: Dict[str, str],
+                              allow_new: bool = False) -> None:
+        """Use the default prompts, each replaced by the prompt of the same name in ``prompt_templates``."""
+        unknown = sorted(set(prompt_templates or {}) - set(defaults))
+        if unknown and not allow_new:
+            raise ValueError(f"Unknown prompt templates {unknown}; {type(self).__name__} uses {sorted(defaults)}.")
+        self.prompt_templates = dict(defaults)
+        for name, text in (prompt_templates or {}).items():
+            self.prompt_templates[name] = self._check_template(name, text)
+
+    def get_config(self) -> Dict[str, Any]:
+        """Return the current settings as a dict of ``__init__`` arguments."""
+        config = {}
+        for name in inspect.signature(type(self).__init__).parameters:
+            if name != "self":
+                value = getattr(self, name)
+                config[name] = str(value) if isinstance(value, Path) else copy.deepcopy(value)
+        return config
+
+    def load(self, model_id: Optional[str] = None, **kwargs: Any) -> None:
+        """Load the language model and tokenizer: ``model_id``, or the model given here."""
         if model_id is not None:
             self.model_id = model_id
         if self.model is not None and self._loaded_model_id == self.model_id:
@@ -700,16 +215,20 @@ Respond only with the Python list of new relations as specified.
         content = content.replace(" Content: \n", "").strip()
         return title, content
 
-    def _fill(self, template_key: str, sample: Dict[str, Any], existing_triples: Any = None) -> str:
-        """Fill a prompt template with a record's terms, types, existing triples, title and content."""
+    def _prompt_values(self, sample: Dict[str, Any], existing_triples: Any = None) -> Dict[str, Any]:
+        """Return the value of each placeholder for a record; these are the placeholders a template may use."""
         title, content = self._title_and_content(sample["context"])
-        return self.TEMPLATES[template_key].format(
-            terms=sample.get("terms", []),
-            types=sample.get("types", []),
-            existing_triples=existing_triples if existing_triples is not None else sample.get(self.INITIAL_KEY, []),
-            title=title,
-            content=content,
-        )
+        return {
+            "terms": sample.get("terms", []),
+            "types": sample.get("types", []),
+            "existing_triples": existing_triples if existing_triples is not None else sample.get(self.initial_key, []),
+            "title": title,
+            "content": content,
+        }
+
+    def build_prompt(self, sample: Dict[str, Any], template_key: str, existing_triples: Any = None) -> str:
+        """Fill a template with a record's terms, types, seed triples (or ``existing_triples``), title and content."""
+        return self.prompt_templates[template_key].format(**self._prompt_values(sample, existing_triples))
 
     def _chat_prompt(self, messages: List[Dict[str, str]]) -> str:
         """Format messages with the chat template, with Qwen3 reasoning if enabled."""
@@ -719,8 +238,8 @@ Respond only with the Python list of new relations as specified.
         except TypeError:
             return self.tokenizer.apply_chat_template(messages, **kwargs)
 
-    def _generate(self, conversations: List[List[Dict[str, str]]], include_prompt: bool = False) -> List[str]:
-        """Generate one answer per conversation, one conversation at a time."""
+    def generate(self, conversations: List[List[Dict[str, str]]], include_prompt: bool = False) -> List[str]:
+        """Generate one answer per conversation (a list of chat messages). Needs ``load``."""
         import torch
 
         if self.model is None or self.tokenizer is None:
@@ -747,7 +266,7 @@ Respond only with the Python list of new relations as specified.
             responses.append(self.tokenizer.decode(output[prompt_length:], skip_special_tokens=True))
         return responses
 
-    def _parse_response(self, response: str) -> Tuple[str, Any]:
+    def _split_zero_shot_answer(self, response: str) -> Tuple[str, Any]:
         """Split a zero-shot answer into its reasoning and its list of triples."""
         response = response.replace("```", "")
         parts = response.rsplit("</think>", 1)
@@ -794,7 +313,7 @@ Respond only with the Python list of new relations as specified.
                 prediction = []
         return reasoning, prediction
 
-    def _parse_finetune_response(self, response: str) -> Tuple[str, Any]:
+    def _split_finetuned_answer(self, response: str) -> Tuple[str, Any]:
         """Read the list of triples from a fine-tuned model's decoded prompt and answer."""
         response = response.replace("```", "")
         parts = response.rsplit("\nassistant", 1)
@@ -828,16 +347,23 @@ Respond only with the Python list of new relations as specified.
         return [[str(item) for item in row] for row in prediction
                 if isinstance(row, (list, tuple)) and len(row) == 3]
 
-    def _parse(self, response: str, finetuned: bool = False) -> Any:
-        """Parse an answer into the predicted triples, before cleaning."""
+    def parse_response(self, response: str, finetuned: bool = False) -> Any:
+        """
+        Read the predicted triples from a model answer, before cleaning.
+
+        Example:
+            >>> learner = HybridAISquaredZSLearner("Qwen/Qwen3-0.6B")
+            >>> learner.parse_response('<think>Agents.</think>[["person", "is-a", "agent"]]')
+            [['person', 'is-a', 'agent']]
+        """
         if finetuned:
-            return self._parse_finetune_response(response)[1]
+            return self._split_finetuned_answer(response)[1]
         if not self.enable_thinking and "</think>" not in response:
             # Without reasoning the answer has no </think>; add it so the answer is not discarded.
             response = "</think>" + response
-        return self._parse_response(response)[1]
+        return self._split_zero_shot_answer(response)[1]
 
-    def _drop_duplicates(self, triples: List[Triple]) -> List[Triple]:
+    def drop_duplicates(self, triples: List[Triple]) -> List[Triple]:
         """Remove duplicate triples, keeping the order."""
         unique, seen = [], set()
         for triple in triples:
@@ -846,51 +372,59 @@ Respond only with the Python list of new relations as specified.
                 unique.append(triple)
         return unique
 
-    def _drop_existing_triples(self, triples: List[Triple], existing: List[Any]) -> List[Triple]:
+    def drop_existing_triples(self, triples: List[Triple], existing: List[Any]) -> List[Triple]:
+        """Drop triples that are already in the seed ontology."""
         # Compare as lists, as the submission did with triples loaded from JSON.
-        """Drop triples that are already in the initial ontology."""
         existing = [list(t) if isinstance(t, tuple) else t for t in existing]
         return [t for t in triples if t not in existing]
 
-    def _drop_self_relation(self, triples: List[Triple]) -> List[Triple]:
-        """Drop ``is defined by`` triples and triples from an entity to itself."""
-        return [t for t in triples if t[1] not in self.SELF_RELATION_EXCLUDED and t[0] != t[-1]]
+    def drop_self_relations(self, triples: List[Triple]) -> List[Triple]:
+        """Drop triples from an entity to itself, and triples with a relation in ``excluded_relations``."""
+        return [t for t in triples if t[1] not in self.excluded_relations and t[0] != t[-1]]
 
-    def _drop_relation_precedence(self, triples: List[Triple]) -> List[Triple]:
-        """Drop ``type``, ``broader`` etc. where ``is-a`` or ``instance-of`` already links the same pair."""
+    def drop_relation_precedence(self, triples: List[Triple]) -> List[Triple]:
+        """Drop triples made redundant by a stronger relation on the same pair (see ``relation_precedence``)."""
         # Loop over a copy: removing from the list being looped over would skip the next triple.
         for subj, reln, obj in list(triples):
-            for drop_relation in self.RELATION_PRECEDENCE.get(reln, []):
+            for drop_relation in self.relation_precedence.get(reln, []):
                 if subj == obj and reln in ["is defined by", "is-defined-by"]:
                     continue
                 if [subj, drop_relation, obj] in triples:
                     triples.remove([subj, drop_relation, obj])
         return triples
 
-    def _clean(self, prediction: Any, existing: List[Any]) -> List[Triple]:
-        """Apply the selected cleaning steps to the predicted triples."""
+    def clean(self, prediction: Any, existing: List[Any]) -> List[Triple]:
+        """
+        Apply the cleaning steps that are switched on (``filter_*``); ``existing`` holds the record's seed triples.
+
+        Example:
+            >>> learner = HybridAISquaredZSLearner("Qwen/Qwen3-0.6B")
+            >>> learner.clean([["person", "is-a", "agent"], ["person", "type", "agent"], ["car", "is-a", "vehicle"]],
+            ...               existing=[["car", "is-a", "vehicle"]])
+            [['person', 'is-a', 'agent']]
+        """
         triples = self._as_triples(prediction)
-        if "duplicates" in self.filters:
-            triples = self._drop_duplicates(triples)
-        if "existing_triples" in self.filters:
-            triples = self._drop_existing_triples(triples, existing)
-        if "self_relation" in self.filters:
-            triples = self._drop_self_relation(triples)
-        if "relation_precedence" in self.filters:
-            triples = self._drop_relation_precedence(triples)
+        if self.filter_duplicates:
+            triples = self.drop_duplicates(triples)
+        if self.filter_existing_triples:
+            triples = self.drop_existing_triples(triples, existing)
+        if self.filter_self_relations:
+            triples = self.drop_self_relations(triples)
+        if self.filter_relation_precedence:
+            triples = self.drop_relation_precedence(triples)
         return triples
 
     def _finalise(self, sample: Dict[str, Any], cleaned: List[Triple]) -> Dict[str, Any]:
         """Return a record's prediction in the OntoLearner format."""
-        return {"id": sample["id"], self.TARGET: cleaned}
+        return {"id": sample["id"], self.expansion_target: cleaned}
 
 
 class HybridAISquaredZSLearner(_HybridAISquaredLearner):
     """
-    Zero-shot learner: one prompt per record predicts all new triples.
+    Zero-shot learner: one prompt per record predicts all new triples (0.7357 in the submission).
 
-    The model sees the record's terms, types, title and text and the allowed relations; triples already in the
-    initial ontology are removed afterwards. Score reported by the submission: 0.7357.
+    The model sees the record's terms, types, title and text and the allowed relations; the answer is then
+    cleaned with the ``filter_*`` steps. ``get_config()`` returns the current settings.
     """
 
     def __init__(
@@ -901,84 +435,637 @@ class HybridAISquaredZSLearner(_HybridAISquaredLearner):
         temperature: float = 0.1,
         enable_thinking: bool = True,
         load_in_4bit: bool = False,
-        filters: Sequence[str] = _HybridAISquaredLearner.DEFAULT_FILTERS,
+        *,
+        # Sampling
+        top_p: Optional[float] = None,
+        top_k: Optional[int] = None,
+        # Cleaning of the predicted triples
+        filter_duplicates: bool = False,
+        filter_existing_triples: bool = True,
+        filter_self_relations: bool = False,
+        filter_relation_precedence: bool = True,
+        relation_precedence: Optional[Dict[str, Sequence[str]]] = None,
+        excluded_relations: Sequence[str] = ("is defined by", "is-defined-by"),
+        # Prompt
+        prompt_templates: Optional[Dict[str, str]] = None,
+        # Record fields
+        expansion_target: str = "extended-primitive-ontology-triples",
+        initial_key: str = "initial-primitive-ontology-triples",
     ) -> None:
         """
-        Initialize the learner.
-
         Args:
-            model_id: Hugging Face model identifier or local path, e.g. ``Qwen/Qwen3-0.6B`` for a quick CPU run
-                (the submission used ``Qwen/Qwen3-30B-A3B``).
+            model_id: Hugging Face model or local path, e.g. ``Qwen/Qwen3-0.6B`` on CPU (submission:
+                ``Qwen/Qwen3-30B-A3B``).
             device: Device for inference (``"cuda"`` or ``"cpu"``).
             max_new_tokens: Maximum number of generated tokens, reasoning included.
-            temperature: Sampling temperature.
+            temperature: Sampling temperature; 0 decodes greedily.
             enable_thinking: Let Qwen3 reason before answering.
             load_in_4bit: Load the model in 4-bit (CUDA only).
-            filters: Cleaning steps applied to the predicted triples.
+            top_p: Optional nucleus sampling threshold.
+            top_k: Optional top-k sampling threshold.
+            filter_duplicates: Remove repeated triples.
+            filter_existing_triples: Remove triples that the seed ontology already has.
+            filter_self_relations: Remove triples from an entity to itself, and triples with a relation in
+                ``excluded_relations``.
+            filter_relation_precedence: Remove relations made redundant by a stronger one on the same pair.
+            relation_precedence: Relation -> relations it makes redundant on the same pair; ``None`` uses the
+                submission's (``is-a`` over ``type``, ``broader`` and others; ``instance-of`` over ``broader``).
+            excluded_relations: Relations that ``filter_self_relations`` always removes.
+            prompt_templates: Prompt to replace, by name: ``{"direct_predict": text}``; see
+                ``learner.prompt_templates``.
+            expansion_target: Record field holding the triples to add.
+            initial_key: Record field holding the seed triples.
         """
         super().__init__(model_id=model_id, device=device, max_new_tokens=max_new_tokens, temperature=temperature,
-                         enable_thinking=enable_thinking, load_in_4bit=load_in_4bit, filters=filters)
+                         top_p=top_p, top_k=top_k, enable_thinking=enable_thinking, load_in_4bit=load_in_4bit,
+                         filter_duplicates=filter_duplicates, filter_existing_triples=filter_existing_triples,
+                         filter_self_relations=filter_self_relations,
+                         filter_relation_precedence=filter_relation_precedence,
+                         relation_precedence=relation_precedence, excluded_relations=excluded_relations,
+                         expansion_target=expansion_target, initial_key=initial_key)
+
+        # ---- Prompts: the submission's; prompt_templates={name: text} replaces one ----
+        self._set_prompt_templates(prompt_templates, defaults={
+            "direct_predict": """Analyze the provided **TITLE** and **CONTENT** to identify relations from **RELATIONS** among the given **TERMS** and **TYPES**. Follow the steps below explicitly:
+
+**INSTRUCTIONS**
+
+1. **List Terms and Types**
+   - Enumerate all provided **TERMS** and **TYPES**. Either list may be empty.
+
+2. **Identify Relations**
+   - Review the list of provided **RELATIONS**. For each relation:
+     - Write a brief, one-line description.
+     - Specify its domain and range (e.g., TERM–TERM, TERM–TYPE, TYPE–TYPE, etc.).
+   - For each **TERM** and **TYPE**:
+     - Identify possible new relations using only the provided **RELATIONS**.
+     - Do not create new **TERMS** or **TYPES**.
+     - There may be multiple applicable relations, or none, for each item.
+     - Not all relation types may be relevant to the **TITLE** and **CONTENT**.
+
+3. **Generate Output**
+   - Present only the newly identified relations as a valid Python list, following the **OUTPUT STRUCTURE**.
+
+**TERMS**
+{terms}
+
+**TYPES**
+{types}
+
+**RELATIONS**
+["is-a", "instance-of", "is defined by", "equivalent class", "disjoint with",, "type", "tree view", "exact match", "part_of", "database_cross_reference",, "has part", "same as", "develops_from", "see also", "is_conjugate_acid_of",, "is_conjugate_base_of", "disjoint-with", "is-defined-by", "regulates",, "range", "broader", "is tautomer of", "overlaps", "equivalent-class",, "ro_0002229", "has quality", "holds", "has name", "has prepared surface",, "close match", "is about", "derives from", "term replaced by", "domain",, "ro_0002220"]
+
+**OUTPUT STRUCTURE**
+[
+    ["subject", "relation", "object"],
+    ["subject", "relation", "object"],
+    ["subject", "relation", "object"],
+]
+
+**TITLE**
+{title}
+
+**CONTENT**
+{content}
+
+Respond only with the Python list of new relations as specified.
+""",
+        })
 
     def _predict(self, data: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Predict all new triples of each record with one prompt."""
-        conversations = [[{"role": "user", "content": self._fill("direct_predict", sample)}] for sample in data]
-        responses = self._generate(conversations)
+        conversations = [[{"role": "user", "content": self.build_prompt(sample, "direct_predict")}] for sample in data]
+        responses = self.generate(conversations)
         return [
-            self._finalise(sample, self._clean(self._parse(response), sample.get(self.INITIAL_KEY, [])))
+            self._finalise(sample, self.clean(self.parse_response(response), sample.get(self.initial_key, [])))
             for sample, response in zip(data, responses)
         ]
 
 
 class HybridAISquaredPerRelationLearner(_HybridAISquaredLearner):
     """
-    Zero-shot learner with one prompt per relation category.
+    Zero-shot learner with one prompt per relation category (0.7113 in the submission, 3 categories).
 
-    With 3 categories the prompts ask for ``is-a``, ``instance-of`` and the other relations; with 7, five
-    relations get their own prompt. The predictions are combined, then cleaned. With ``chain=True`` each
-    prompt also sees the earlier prompts' predictions. Score reported by the submission: 0.7113 (3 categories).
+    The predictions of all prompts are combined, then cleaned. With ``chain=True``, each prompt also sees the
+    earlier prompts' predictions. ``get_config()`` returns the current settings.
     """
 
     def __init__(
         self,
         model_id: str,
-        categories: int = 3,
+        categories: Union[int, Sequence[str]] = 3,
         chain: bool = False,
         device: str = "cuda",
         max_new_tokens: Optional[int] = None,
         temperature: float = 0.1,
         enable_thinking: bool = True,
         load_in_4bit: bool = False,
-        filters: Sequence[str] = _HybridAISquaredLearner.DEFAULT_FILTERS,
         clean_combined: bool = True,
+        *,
+        # Sampling
+        top_p: Optional[float] = None,
+        top_k: Optional[int] = None,
+        # Cleaning of the predicted triples
+        filter_duplicates: bool = False,
+        filter_existing_triples: bool = True,
+        filter_self_relations: bool = False,
+        filter_relation_precedence: bool = True,
+        relation_precedence: Optional[Dict[str, Sequence[str]]] = None,
+        excluded_relations: Sequence[str] = ("is defined by", "is-defined-by"),
+        # Prompts
+        prompt_templates: Optional[Dict[str, str]] = None,
+        # Record fields
+        expansion_target: str = "extended-primitive-ontology-triples",
+        initial_key: str = "initial-primitive-ontology-triples",
     ) -> None:
         """
-        Initialize the learner.
-
         Args:
-            model_id: Hugging Face model identifier or local path, e.g. ``Qwen/Qwen3-0.6B`` for a quick CPU run
-                (the submission used ``Qwen/Qwen3-30B-A3B``).
-            categories: Number of relation categories, 3 or 7.
-            chain: Chain the three category prompts.
+            model_id: Hugging Face model or local path, e.g. ``Qwen/Qwen3-0.6B`` on CPU (submission:
+                ``Qwen/Qwen3-30B-A3B``).
+            categories: 3 (``is-a``, ``instance-of``, the rest), 7 (five relations on their own, then the rest), or
+                a list of category names, each with a ``per_relation_<name>`` prompt.
+            chain: Chain the prompts; each then uses its ``per_relation_chain_<name>`` prompt.
             device: Device for inference (``"cuda"`` or ``"cpu"``).
-            max_new_tokens: Maximum number of generated tokens per prompt (20000, or 25000 when chained).
-            temperature: Sampling temperature.
+            max_new_tokens: Maximum number of generated tokens per prompt; ``None``: 20000, or 25000 when chained.
+            temperature: Sampling temperature; 0 decodes greedily.
             enable_thinking: Let Qwen3 reason before answering.
             load_in_4bit: Load the model in 4-bit (CUDA only).
-            filters: Cleaning steps applied to the predicted triples.
             clean_combined: Clean the combined predictions; ``False`` cleans each category's predictions.
+            top_p: Optional nucleus sampling threshold.
+            top_k: Optional top-k sampling threshold.
+            filter_duplicates: Remove repeated triples.
+            filter_existing_triples: Remove triples that the seed ontology already has.
+            filter_self_relations: Remove triples from an entity to itself, and triples with a relation in
+                ``excluded_relations``.
+            filter_relation_precedence: Remove relations made redundant by a stronger one on the same pair.
+            relation_precedence: Relation -> relations it makes redundant on the same pair; ``None`` uses the
+                submission's (``is-a`` over ``type``, ``broader`` and others; ``instance-of`` over ``broader``).
+            excluded_relations: Relations that ``filter_self_relations`` always removes.
+            prompt_templates: Prompts to replace or add, by name (``per_relation_<category>``); see
+                ``learner.prompt_templates``.
+            expansion_target: Record field holding the triples to add.
+            initial_key: Record field holding the seed triples.
         """
-        if categories not in self.PER_RELATION_CATEGORIES:
-            raise ValueError(f"categories must be one of {sorted(self.PER_RELATION_CATEGORIES)}.")
-        if chain and categories != 3:
-            raise ValueError("Chained prompting is defined for the three-category setup only.")
+        if isinstance(categories, int):
+            if categories not in (3, 7):
+                raise ValueError("categories must be 3, 7 or a list of category names.")
+            if chain and categories != 3:
+                raise ValueError("Chained prompting is defined for the three-category setup only.")
+            # The submission's categories: 3 prompts, or 7 with five relations on their own.
+            category_names = {
+                3: ["is-a", "instance-of", "rest_all"],
+                7: ["is-a", "instance-of", "is_defined_by", "equivalent_class", "disjoint_with", "type", "rest"],
+            }[categories]
+        else:
+            category_names = list(categories)
         if max_new_tokens is None:
             max_new_tokens = 25000 if chain else 20000
         super().__init__(model_id=model_id, device=device, max_new_tokens=max_new_tokens, temperature=temperature,
-                         enable_thinking=enable_thinking, load_in_4bit=load_in_4bit, filters=filters)
-        self.categories = categories
+                         top_p=top_p, top_k=top_k, enable_thinking=enable_thinking, load_in_4bit=load_in_4bit,
+                         filter_duplicates=filter_duplicates, filter_existing_triples=filter_existing_triples,
+                         filter_self_relations=filter_self_relations,
+                         filter_relation_precedence=filter_relation_precedence,
+                         relation_precedence=relation_precedence, excluded_relations=excluded_relations,
+                         expansion_target=expansion_target, initial_key=initial_key)
+        self.categories = categories if isinstance(categories, int) else list(categories)
         self.chain = chain
         self.clean_combined = clean_combined
-        self.category_names = self.CHAIN_CATEGORIES if chain else self.PER_RELATION_CATEGORIES[categories]
+        self.category_names = category_names
+
+        # ---- Prompts: the submission's, one per category; prompt_templates={name: text} replaces or adds one ----
+        self._set_prompt_templates(prompt_templates, allow_new=True, defaults={
+            "per_relation_is-a": """Analyze the provided **TITLE** and **CONTENT** to identify 'is-a' relations among the given **TYPES**. Follow the steps below explicitly:
+
+**INSTRUCTIONS**
+
+1. **List Types**
+   - Enumerate all provided **TYPES**. The list may be empty.
+
+2. **Identify 'is-a' Relations**
+   - Identify 'is-a' relations only between different **TYPES** from the provided list. An 'is-a' relation designates one **TYPE** as a subclass of another **TYPE**. Do not identify any 'is-a' relations if the list contains zero or one **TYPE**.
+   - Do not create new **TYPES**.
+   - There may be multiple applicable 'is-a' relations, or none, relevant to the **TITLE** and **CONTENT**.
+
+3. **Generate Output**
+   - Present only the newly identified 'is-a' relations as a valid Python list, following the **OUTPUT STRUCTURE**.
+
+**TYPES**
+{types}
+
+**OUTPUT STRUCTURE**
+[
+    ["subject", "is-a", "object"],
+    ["subject", "is-a", "object"],
+    ["subject", "is-a", "object"],
+]
+
+**TITLE**
+{title}
+
+**CONTENT**
+{content}
+
+Respond only with the Python list of new relations as specified.
+""",
+            "per_relation_instance-of": """Analyze the provided **TITLE** and **CONTENT** to identify 'instance-of' relations among the given **TERMS** and **TYPES**. Follow the steps below explicitly:
+
+**INSTRUCTIONS**
+
+1. **List Terms and Types**
+   - Enumerate all provided **TERMS** and **TYPES**. Either list may be empty.
+
+2. **Identify 'instance-of' Relations**
+   - An 'instance-of' relation may only be established if the subject is a **TERM** from the provided **TERMS** list and the object is a **TYPE** from the provided **TYPES** list. The 'instance-of' relation designates a **TERM** as an instance of the specified **TYPE**. If the **TERMS** list is empty, do not create any new 'instance-of' relations.
+   - For each **TERM** and **TYPE**:
+     - Identify possible new 'instance-of' relations.
+     - Do not create new **TERMS** or **TYPES**.
+     - There may be multiple applicable 'instance-of' relations, or none, relevant to the **TITLE** and **CONTENT**.
+
+3. **Generate Output**
+   - Present only the newly identified relations as a valid Python list, following the **OUTPUT STRUCTURE**.
+
+**TERMS**
+{terms}
+
+**TYPES**
+{types}
+
+**OUTPUT STRUCTURE**
+[
+    ["subject", "instance-of", "object"],
+    ["subject", "instance-of", "object"],
+    ["subject", "instance-of", "object"],
+]
+
+**TITLE**
+{title}
+
+**CONTENT**
+{content}
+
+Respond only with the Python list of new relations as specified.
+""",
+            "per_relation_is_defined_by": """Analyze the provided **TITLE** and **CONTENT** to identify 'is defined by' relations among the given **TERMS** and **TYPES**. Follow the steps below explicitly:
+
+**INSTRUCTIONS**
+
+1. **List Terms and Types**
+   - Enumerate all provided **TERMS** and **TYPES**. Either list may be empty.
+
+2. **Identify 'is defined by' Relations**S
+   - An 'is defined by' relation links a **TERM** or a **TYPE** from the provided list of **TERMS** and **TYPES** to another **TERM** or **TYPE** that provides its definition.
+   - For each **TERM** and **TYPE**:
+     - Identify possible new 'is defined by' relations.
+     - Do not create new **TERMS** or **TYPES**.
+     - There may be multiple applicable 'is defined by' relations, or none, relevant to the **TITLE** and **CONTENT**.
+
+3. **Generate Output**
+   - Present only the newly identified relations as a valid Python list, following the **OUTPUT STRUCTURE**.
+
+**TERMS**
+{terms}
+
+**TYPES**
+{types}
+
+**OUTPUT STRUCTURE**
+[
+    ["subject", "is defined by", "object"],
+    ["subject", "is defined by", "object"],
+    ["subject", "is defined by", "object"],
+]
+
+**TITLE**
+{title}
+
+**CONTENT**
+{content}
+
+Respond only with the Python list of new relations as specified.
+""",
+            "per_relation_equivalent_class": """Annalyze the provided **TITLE** and **CONTENT** to identify 'equivalent class' relations among the given **TYPES**. Follow the steps below explicitly:
+
+**INSTRUCTIONS**
+
+1. **List Types**
+   - Enumerate all provided **TYPES**. The list may be empty.
+
+2. **Identify 'equivalent class' Relations**
+   - Identify 'equivalent class' relations only between different **TYPES** from the provided list. An 'equivalent class' relation designates two **TYPES** to have the same class extension i.e the same set of individuals. Do not identify any 'equivalent class' relations if the list contains zero or one **TYPE**.
+   - Do not create new **TYPES**.
+   - There may be multiple applicable 'equivalent class' relations, or none, relevant to the **TITLE** and **CONTENT**.
+
+3. **Generate Output**
+   - Present only the newly identified 'equivalent class' relations as a valid Python list, following the **OUTPUT STRUCTURE**.
+
+**TYPES**
+{types}
+
+**OUTPUT STRUCTURE**
+[
+    ["subject", "equivalent class", "object"],
+    ["subject", "equivalent class", "object"],
+    ["subject", "equivalent class", "object"],
+]
+
+**TITLE**
+{title}
+
+**CONTENT**
+{content}
+
+Respond only with the Python list of new relations as specified.
+""",
+            "per_relation_disjoint_with": """Analyze the provided **TITLE** and **CONTENT** to identify 'disjoint with' relations among the given **TYPES**. Follow the steps below explicitly:
+
+**INSTRUCTIONS**
+
+1. **List Types**
+   - Enumerate all provided **TYPES**. The list may be empty.
+
+2. **Identify 'disjoint with' Relations**
+   - Identify 'disjoint with' relations only between different **TYPES** from the provided list. A 'disjoint with' relation asserts that two **TYPES** have no individuals in common. Do not identify any 'disjoint with' relations if the list contains zero or one **TYPE**.
+   - Do not create new **TYPES**.
+   - There may be multiple applicable 'disjoint with' relations, or none, relevant to the **TITLE** and **CONTENT**.
+
+3. **Generate Output**
+   - Present only the newly identified 'disjoint with' relations as a valid Python list, following the **OUTPUT STRUCTURE**.
+
+**TYPES**
+{types}
+
+**OUTPUT STRUCTURE**
+[
+    ["subject", "disjoint with", "object"],
+    ["subject", "disjoint with", "object"],
+    ["subject", "disjoint with", "object"],
+]
+
+**TITLE**
+{title}
+
+**CONTENT**
+{content}
+
+Respond only with the Python list of new relations as specified.
+""",
+            "per_relation_type": """Analyze the provided **TITLE** and **CONTENT** to identify 'type' relations among the given **TERMS** and **TYPES**. Follow the steps below explicitly:
+
+**INSTRUCTIONS**
+
+1. **List Terms and Types**
+   - Enumerate all provided **TERMS** and **TYPES**. Either list may be empty.
+
+2. **Identify 'type' Relations**
+   - A 'type' relation may only be established between a **TERM** or a **TYPE** from the provided **TERMS** and **TYPES** lists and, a **TYPE** from the provided **TYPES** list. The 'type' relation designates a **TERM** or a **TYPE** as an instance of the specified **TYPE**. Do not identify any 'type' relations if the list contains zero or one **TYPE**.
+   - For each **TERM** and **TYPE**:
+     - Identify possible new 'type' relations.
+     - Do not create new **TERMS** or **TYPES**.
+     - There may be multiple applicable 'type' relations, or none, relevant to the **TITLE** and **CONTENT**.
+
+3. **Generate Output**
+   - Present only the newly identified relations as a valid Python list, following the **OUTPUT STRUCTURE**.
+
+**TERMS**
+{terms}
+
+**TYPES**
+{types}
+
+**OUTPUT STRUCTURE**
+[
+    ["subject", "type", "object"],
+    ["subject", "type", "object"],
+    ["subject", "type", "object"],
+]
+
+**TITLE**
+{title}
+
+**CONTENT**
+{content}
+
+Respond only with the Python list of new relations as specified.
+""",
+            "per_relation_rest": """Analyze the provided **TITLE** and **CONTENT** to identify relations from **RELATIONS** among the given **TERMS** and **TYPES**. Follow the steps below explicitly:
+
+**INSTRUCTIONS**
+
+1. **List Terms and Types**
+   - Enumerate all provided **TERMS** and **TYPES**. Either list may be empty.
+
+2. **Identify Relations**
+   - Review the list of provided **RELATIONS**. For each relation:
+     - Write a brief, one-line description.
+     - Specify its domain and range (e.g., TERM–TERM, TERM–TYPE, TYPE–TYPE, etc.).
+   - For each **TERM** and **TYPE**:
+     - Identify possible new relations using only the provided **RELATIONS**.
+     - Do not create new **TERMS** or **TYPES**.
+     - There may be multiple applicable relations, or none, for each item.
+     - Not all relation types may be relevant to the **TITLE** and **CONTENT**.
+
+3. **Generate Output**
+   - Present only the newly identified relations as a valid Python list, following the **OUTPUT STRUCTURE**.
+
+**TERMS**
+{terms}
+
+**TYPES**
+{types}
+
+**RELATIONS**
+["tree view", "exact match", "part_of", "database_cross_reference",, "has part", "same as", "develops_from", "see also", "is_conjugate_acid_of",, "is_conjugate_base_of", "disjoint-with", "is-defined-by", "regulates",, "range", "broader", "is tautomer of", "overlaps", "equivalent-class",, "ro_0002229", "has quality", "holds", "has name", "has prepared surface",, "close match", "is about", "derives from", "term replaced by", "domain",, "ro_0002220"]
+
+**OUTPUT STRUCTURE**
+[
+    ["subject", "relation", "object"],
+    ["subject", "relation", "object"],
+    ["subject", "relation", "object"],
+]
+
+**TITLE**
+{title}
+
+**CONTENT**
+{content}
+
+Respond only with the Python list of new relations as specified.
+""",
+            "per_relation_rest_all": """Analyze the provided **TITLE** and **CONTENT** to identify relations from **RELATIONS** among the given **TERMS** and **TYPES**. Follow the steps below explicitly:
+
+**INSTRUCTIONS**
+
+1. **List Terms and Types**
+   - Enumerate all provided **TERMS** and **TYPES**. Either list may be empty.
+
+2. **Identify Relations**
+   - Review the list of provided **RELATIONS**. For each relation:
+     - Write a brief, one-line description.
+     - Specify its domain and range (e.g., TERM–TERM, TERM–TYPE, TYPE–TYPE, etc.).
+   - For each **TERM** and **TYPE**:
+     - Identify possible new relations using only the provided **RELATIONS**.
+     - Do not create new **TERMS** or **TYPES**.
+     - There may be multiple applicable relations, or none, for each item.
+     - Not all relation types may be relevant to the **TITLE** and **CONTENT**.
+
+3. **Generate Output**
+   - Present only the newly identified relations as a valid Python list, following the **OUTPUT STRUCTURE**.
+
+**TERMS**
+{terms}
+
+**TYPES**
+{types}
+
+**RELATIONS**
+["is defined by", "equivalent class", "disjoint with", "type", "tree view", "exact match", "part_of", "database_cross_reference",, "has part", "same as", "develops_from", "see also", "is_conjugate_acid_of",, "is_conjugate_base_of", "disjoint-with", "is-defined-by", "regulates",, "range", "broader", "is tautomer of", "overlaps", "equivalent-class",, "ro_0002229", "has quality", "holds", "has name", "has prepared surface",, "close match", "is about", "derives from", "term replaced by", "domain",, "ro_0002220"]
+
+**OUTPUT STRUCTURE**
+[
+    ["subject", "relation", "object"],
+    ["subject", "relation", "object"],
+    ["subject", "relation", "object"],
+]
+
+**TITLE**
+{title}
+
+**CONTENT**
+{content}
+
+Respond only with the Python list of new relations as specified.
+""",
+            "per_relation_chain_is-a": """Analyze the provided **TITLE** and **CONTENT** to identify 'is-a' relations among the given **TYPES**. Follow the steps below explicitly:
+
+**INSTRUCTIONS**
+
+1. **List Types**
+   - Enumerate all provided **TYPES**. The list may be empty.
+
+2. **Identify 'is-a' Relations**
+   - Identify 'is-a' relations only between different **TYPES** from the provided list. An 'is-a' relation designates one **TYPE** as a subclass of another **TYPE**. Do not identify any 'is-a' relations if the list contains zero or one **TYPE**.
+   - Do not create new **TYPES**.
+   - Exclude any relations already listed in **EXISTING TRIPLES**.
+   - There may be multiple applicable 'is-a' relations, or none, relevant to the **TITLE** and **CONTENT**.
+
+3. **Generate Output**
+   - Present only the newly identified 'is-a' relations as a valid Python list, following the **OUTPUT STRUCTURE**.
+
+**TYPES**
+{types}
+
+**OUTPUT STRUCTURE**
+[
+    ["subject", "is-a", "object"],
+    ["subject", "is-a", "object"],
+    ["subject", "is-a", "object"],
+]
+
+**EXISTING_TRIPLES**
+{existing_triples}
+
+**TITLE**
+{title}
+
+**CONTENT**
+{content}
+
+Respond only with the Python list of new relations as specified.
+""",
+            "per_relation_chain_instance-of": """Analyze the provided **TITLE** and **CONTENT** to identify 'instance-of' relations among the given **TERMS** and **TYPES**. Follow the steps below explicitly:
+
+**INSTRUCTIONS**
+
+1. **List Terms and Types**
+   - Enumerate all provided **TERMS** and **TYPES**. Either list may be empty.
+
+2. **Identify 'instance-of' Relations**
+   - An 'instance-of' relation may only be established if the subject is a **TERM** from the provided **TERMS** list and the object is a **TYPE** from the provided **TYPES** list. The 'instance-of' relation designates a **TERM** as an instance of the specified **TYPE**. If the **TERMS** list is empty, do not create any new 'instance-of' relations.
+   - For each **TERM** and **TYPE**:
+     - Identify possible new 'instance-of' relations.
+     - Do not create new **TERMS** or **TYPES**.
+     - Exclude any relations already listed in **EXISTING TRIPLES**.
+     - There may be multiple applicable 'instance-of' relations, or none, relevant to the **TITLE** and **CONTENT**.
+
+3. **Generate Output**
+   - Present only the newly identified relations as a valid Python list, following the **OUTPUT STRUCTURE**.
+
+**TERMS**
+{terms}
+
+**TYPES**
+{types}
+
+**OUTPUT STRUCTURE**
+[
+    ["subject", "instance-of", "object"],
+    ["subject", "instance-of", "object"],
+    ["subject", "instance-of", "object"],
+]
+
+**EXISTING TRIPLES**
+{existing_triples}
+
+**TITLE**
+{title}
+
+**CONTENT**
+{content}
+
+Respond only with the Python list of new relations as specified.
+""",
+            "per_relation_chain_rest_all": """Analyze the provided **TITLE** and **CONTENT** to identify relations from **RELATIONS** among the given **TERMS** and **TYPES**. Follow the steps below explicitly:
+
+**INSTRUCTIONS**
+
+1. **List Terms and Types**
+   - Enumerate all provided **TERMS** and **TYPES**. Either list may be empty.
+
+2. **Identify Relations**
+   - Review the list of provided **RELATIONS**. For each relation:
+     - Write a brief, one-line description.
+     - Specify its domain and range (e.g., TERM–TERM, TERM–TYPE, TYPE–TYPE, etc.).
+   - For each **TERM** and **TYPE**:
+     - Identify possible new relations using only the provided **RELATIONS**.
+     - Do not create new **TERMS** or **TYPES**.
+     - Exclude any relations already listed in **EXISTING TRIPLES**.
+     - There may be multiple applicable relations, or none, for each item.
+     - Not all relation types may be relevant to the **TITLE** and **CONTENT**.
+
+3. **Generate Output**
+   - Present only the newly identified relations as a valid Python list, following the **OUTPUT STRUCTURE**.
+
+**TERMS**
+{terms}
+
+**TYPES**
+{types}
+
+**RELATIONS**
+["is defined by", "equivalent class", "disjoint with",, "type", "tree view", "exact match", "part_of", "database_cross_reference",, "has part", "same as", "develops_from", "see also", "is_conjugate_acid_of",, "is_conjugate_base_of", "disjoint-with", "is-defined-by", "regulates",, "range", "broader", "is tautomer of", "overlaps", "equivalent-class",, "ro_0002229", "has quality", "holds", "has name", "has prepared surface",, "close match", "is about", "derives from", "term replaced by", "domain",, "ro_0002220"]
+
+**OUTPUT STRUCTURE**
+[
+    ["subject", "relation", "object"],
+    ["subject", "relation", "object"],
+    ["subject", "relation", "object"],
+]
+
+**EXISTING TRIPLES**
+{existing_triples}
+
+**TITLE**
+{title}
+
+**CONTENT**
+{content}
+
+Respond only with the Python list of new relations as specified.
+""",
+        })
+        missing = [key for key in map(self._template_key, category_names) if key not in self.prompt_templates]
+        if missing:
+            raise ValueError(f"No prompt template for {missing}; add them with prompt_templates={{name: text}}.")
 
     def _template_key(self, category: str) -> str:
         """Return the prompt template of a relation category."""
@@ -987,56 +1074,36 @@ class HybridAISquaredPerRelationLearner(_HybridAISquaredLearner):
     def _predict(self, data: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Run each category's prompt and combine and clean the predictions of each record."""
         combined: List[List[Triple]] = [[] for _ in data]
-        # Chained prompts see the initial triples plus each earlier prediction.
-        context: List[List[Any]] = [list(sample.get(self.INITIAL_KEY, [])) for sample in data]
+        # Chained prompts see the seed triples plus each earlier prediction.
+        context: List[List[Any]] = [list(sample.get(self.initial_key, [])) for sample in data]
         for category in self.category_names:
             key = self._template_key(category)
             conversations = [
-                [{"role": "user", "content": self._fill(key, sample, context[index] if self.chain else None)}]
+                [{"role": "user", "content": self.build_prompt(sample, key, context[index] if self.chain else None)}]
                 for index, sample in enumerate(data)
             ]
-            responses = self._generate(conversations)
+            responses = self.generate(conversations)
             for index, (sample, response) in enumerate(zip(data, responses)):
-                prediction = self._parse(response)
+                prediction = self.parse_response(response)
                 if self.chain:
                     context[index].extend(self._as_triples(prediction))
                 if self.clean_combined:
                     combined[index].extend(self._as_triples(prediction))
                 else:
-                    combined[index].extend(self._clean(prediction, sample.get(self.INITIAL_KEY, [])))
+                    combined[index].extend(self.clean(prediction, sample.get(self.initial_key, [])))
         if self.clean_combined:
-            combined = [self._clean(triples, sample.get(self.INITIAL_KEY, []))
+            combined = [self.clean(triples, sample.get(self.initial_key, []))
                         for sample, triples in zip(data, combined)]
         return [self._finalise(sample, triples) for sample, triples in zip(data, combined)]
 
 
 class HybridAISquaredSFTLearner(_HybridAISquaredLearner):
     """
-    Fine-tuned learner: a LoRA adapter on the given base model (Qwen3-14B in the submission) predicts all new
-    triples.
+    Fine-tuned learner: a LoRA adapter on the base model predicts all new triples (0.9013 in the submission).
 
-    ``fit`` fine-tunes a LoRA adapter on the training records; ``predict`` generates with it and cleans the
-    answers like the zero-shot learners. On CUDA the base model is loaded in 4-bit, as in the submission; on CPU
-    it is trained in full precision, which suits small models and quick tests. Score reported by the
-    submission: 0.9013.
+    ``fit`` fine-tunes the adapter on the training records (4-bit on CUDA, as in the submission; full precision on
+    CPU); ``predict`` generates with it and cleans the answers. ``get_config()`` returns the current settings.
     """
-
-    # Fine-tuning settings of the submission (4-bit LoRA).
-    LORA_R = 32
-    LORA_ALPHA = 32
-    LORA_DROPOUT = 0.0
-    TARGET_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
-    LEARNING_RATE = 2e-4
-    NUM_TRAIN_EPOCHS = 1
-    PER_DEVICE_TRAIN_BATCH_SIZE = 4
-    GRADIENT_ACCUMULATION_STEPS = 4
-    WARMUP_STEPS = 5
-    WEIGHT_DECAY = 0.001
-    EVAL_SAVE_STEPS = 20
-    EARLY_STOPPING_PATIENCE = 5
-    MAX_SEQ_LENGTH = 20000
-    SPLIT_SEED = 3047
-    TRAIN_SEED = 3407
 
     def __init__(
         self,
@@ -1050,41 +1117,159 @@ class HybridAISquaredSFTLearner(_HybridAISquaredLearner):
         top_p: float = 0.95,
         top_k: int = 20,
         enable_thinking: bool = True,
-        filters: Sequence[str] = _HybridAISquaredLearner.DEFAULT_FILTERS,
+        *,
+        # Fine-tuning (the submission's 4-bit LoRA settings)
+        lora_r: int = 32,
+        lora_alpha: int = 32,
+        lora_dropout: float = 0.0,
+        target_modules: Sequence[str] = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"),
+        learning_rate: float = 2e-4,
+        num_train_epochs: int = 1,
+        per_device_train_batch_size: int = 4,
+        gradient_accumulation_steps: int = 4,
+        warmup_steps: int = 5,
+        weight_decay: float = 0.001,
+        eval_save_steps: int = 20,
+        early_stopping_patience: int = 5,
+        max_seq_length: int = 20000,
+        split_seed: int = 3047,
+        train_seed: int = 3407,
+        # Cleaning of the predicted triples
+        filter_duplicates: bool = False,
+        filter_existing_triples: bool = True,
+        filter_self_relations: bool = False,
+        filter_relation_precedence: bool = True,
+        relation_precedence: Optional[Dict[str, Sequence[str]]] = None,
+        excluded_relations: Sequence[str] = ("is defined by", "is-defined-by"),
+        # Prompts
+        prompt_templates: Optional[Dict[str, str]] = None,
+        # Record fields
+        expansion_target: str = "extended-primitive-ontology-triples",
+        initial_key: str = "initial-primitive-ontology-triples",
     ) -> None:
         """
-        Initialize the learner.
-
         Args:
-            model_id: Hugging Face base model to fine-tune, e.g. ``Qwen/Qwen3-0.6B`` on CPU (the submission used
+            model_id: Hugging Face base model to fine-tune, e.g. ``Qwen/Qwen3-0.6B`` on CPU (submission:
                 ``Qwen/Qwen3-14B``).
-            device: Device for training and inference: ``"cuda"`` (4-bit LoRA, as in the submission) or ``"cpu"``
-                (full-precision LoRA, for small models).
+            device: ``"cuda"`` (4-bit LoRA, as in the submission) or ``"cpu"`` (full-precision LoRA).
             adapter_path: Existing adapter directory; ``fit`` then skips training.
             output_dir: Directory for checkpoints and the trained adapter.
             eval_size: Share of the training records held out for early stopping.
             max_new_tokens: Maximum number of generated tokens, reasoning included.
-            temperature: Sampling temperature.
+            temperature: Sampling temperature; 0 decodes greedily.
             top_p: Nucleus sampling threshold.
             top_k: Top-k sampling threshold.
             enable_thinking: Let Qwen3 reason before answering.
-            filters: Cleaning steps applied to the predicted triples.
+            lora_r: LoRA rank.
+            lora_alpha: LoRA scaling factor.
+            lora_dropout: LoRA dropout.
+            target_modules: Modules that get LoRA weights.
+            learning_rate: Learning rate.
+            num_train_epochs: Training epochs.
+            per_device_train_batch_size: Batch size, for training and evaluation.
+            gradient_accumulation_steps: Batches accumulated per optimizer step.
+            warmup_steps: Learning-rate warm-up steps.
+            weight_decay: Weight decay.
+            eval_save_steps: Steps between evaluations and checkpoints.
+            early_stopping_patience: Evaluations without improvement before training stops.
+            max_seq_length: Longest training sequence, in tokens.
+            split_seed: Seed of the train/eval split.
+            train_seed: Seed of the training run.
+            filter_duplicates: Remove repeated triples.
+            filter_existing_triples: Remove triples that the seed ontology already has.
+            filter_self_relations: Remove triples from an entity to itself, and triples with a relation in
+                ``excluded_relations``.
+            filter_relation_precedence: Remove relations made redundant by a stronger one on the same pair.
+            relation_precedence: Relation -> relations it makes redundant on the same pair; ``None`` uses the
+                submission's (``is-a`` over ``type``, ``broader`` and others; ``instance-of`` over ``broader``).
+            excluded_relations: Relations that ``filter_self_relations`` always removes.
+            prompt_templates: Prompts to replace, by name: ``"finetune_system"`` and ``"finetune_input"``;
+                see ``learner.prompt_templates``.
+            expansion_target: Record field holding the triples to add.
+            initial_key: Record field holding the seed triples.
         """
         super().__init__(model_id=model_id, device=device, max_new_tokens=max_new_tokens, temperature=temperature,
                          top_p=top_p, top_k=top_k, enable_thinking=enable_thinking,
-                         load_in_4bit=device.startswith("cuda"), filters=filters)
+                         load_in_4bit=device.startswith("cuda"),
+                         filter_duplicates=filter_duplicates, filter_existing_triples=filter_existing_triples,
+                         filter_self_relations=filter_self_relations,
+                         filter_relation_precedence=filter_relation_precedence,
+                         relation_precedence=relation_precedence, excluded_relations=excluded_relations,
+                         expansion_target=expansion_target, initial_key=initial_key)
         self.adapter_path = Path(adapter_path) if adapter_path is not None else None
         self._existing_adapter = adapter_path is not None
         self.output_dir = Path(output_dir)
         self.eval_size = eval_size
 
-    def load(self, model_id: Optional[str] = None, **kwargs: Any) -> None:
-        """
-        Load the base model with its adapter; without an adapter, loading waits until ``fit`` has trained one.
+        # Fine-tuning settings; the defaults are the submission's (4-bit LoRA).
+        self.lora_r = lora_r
+        self.lora_alpha = lora_alpha
+        self.lora_dropout = lora_dropout
+        self.target_modules = list(target_modules)
+        self.learning_rate = learning_rate
+        self.num_train_epochs = num_train_epochs
+        self.per_device_train_batch_size = per_device_train_batch_size
+        self.gradient_accumulation_steps = gradient_accumulation_steps
+        self.warmup_steps = warmup_steps
+        self.weight_decay = weight_decay
+        self.eval_save_steps = eval_save_steps
+        self.early_stopping_patience = early_stopping_patience
+        self.max_seq_length = max_seq_length
+        self.split_seed = split_seed
+        self.train_seed = train_seed
 
-        Args:
-            model_id: Optional base model identifier or local path.
-        """
+        # ---- Prompts: the submission's system prompt and input; prompt_templates={name: text} replaces one ----
+        self._set_prompt_templates(prompt_templates, defaults={
+            "finetune_system": """Analyze the provided **TITLE** and **CONTENT** to identify relations from **RELATIONS** among the given **TERMS** and **TYPES**. Follow the steps below explicitly:
+
+**INSTRUCTIONS**
+
+1. **List Terms and Types**
+   - Enumerate all provided **TERMS** and **TYPES**. Either list may be empty.
+
+2. **Identify Relations**
+   - Review the list of provided **RELATIONS**. For each relation:
+     - Write a brief, one-line description.
+     - Specify its domain and range (e.g., TERM–TERM, TERM–TYPE, TYPE–TYPE, etc.).
+   - For each **TERM** and **TYPE**:
+     - Identify possible new relations using only the provided **RELATIONS**.
+     - Do not create new **TERMS** or **TYPES**.
+     - Exclude any relations already listed in **EXISTING TRIPLES**.
+     - There may be multiple applicable relations, or none, for each item.
+     - Not all relation types may be relevant to the **TITLE** and **CONTENT**.
+
+3. **Generate Output**
+   - Present only the newly identified relations as a valid Python list, following the **OUTPUT STRUCTURE**.
+
+**OUTPUT STRUCTURE**
+[
+    ["subject", "relation", "object"],
+    ["subject", "relation", "object"],
+    ["subject", "relation", "object"],
+]
+""",
+            "finetune_input": """**TERMS**
+{terms}
+
+**TYPES**
+{types}
+
+**RELATIONS**
+["is-a", "instance-of", "is defined by", "equivalent class", "disjoint with",, "type", "tree view", "exact match", "part_of", "database_cross_reference",, "has part", "same as", "develops_from", "see also", "is_conjugate_acid_of",, "is_conjugate_base_of", "disjoint-with", "is-defined-by", "regulates",, "range", "broader", "is tautomer of", "overlaps", "equivalent-class",, "ro_0002229", "has quality", "holds", "has name", "has prepared surface",, "close match", "is about", "derives from", "term replaced by", "domain",, "ro_0002220"]
+
+**EXISTING TRIPLES**
+{existing_triples}
+
+**TITLE**
+{title}
+
+**CONTENT**
+{content}
+""",
+        })
+
+    def load(self, model_id: Optional[str] = None, **kwargs: Any) -> None:
+        """Load the base model with its adapter; without an adapter, loading waits until ``fit`` has trained one."""
         if model_id is not None:
             self.model_id = model_id
         if self.adapter_path is None:
@@ -1095,11 +1280,11 @@ class HybridAISquaredSFTLearner(_HybridAISquaredLearner):
     def build_messages(self, sample: Dict[str, Any], with_target: bool = False) -> List[Dict[str, str]]:
         """Build the chat messages for a record, with the gold triples as the answer if ``with_target``."""
         messages = [
-            {"role": "system", "content": self.TEMPLATES["finetune_system"]},
-            {"role": "user", "content": self._fill("finetune_input", sample)},
+            {"role": "system", "content": self.prompt_templates["finetune_system"]},
+            {"role": "user", "content": self.build_prompt(sample, "finetune_input")},
         ]
         if with_target:
-            messages.append({"role": "assistant", "content": json.dumps(sample[self.TARGET], indent=4)})
+            messages.append({"role": "assistant", "content": json.dumps(sample[self.expansion_target], indent=4)})
         return messages
 
     def _fit(self, data: List[Dict[str, Any]]) -> None:
@@ -1107,15 +1292,15 @@ class HybridAISquaredSFTLearner(_HybridAISquaredLearner):
         if self._existing_adapter:
             return
         for sample in data:
-            if self.TARGET not in sample:
-                raise KeyError(f"Missing '{self.TARGET}' in expansion training sample.")
+            if self.expansion_target not in sample:
+                raise KeyError(f"Missing '{self.expansion_target}' in expansion training sample.")
         if len(data) < 2:
             raise ValueError("Fine-tuning needs at least two labeled samples for the train/eval split.")
 
         from sklearn.model_selection import train_test_split
 
         train_rows, eval_rows = train_test_split(
-            data, test_size=self.eval_size, shuffle=True, random_state=self.SPLIT_SEED
+            data, test_size=self.eval_size, shuffle=True, random_state=self.split_seed
         )
         self.adapter_path = self.output_dir / "adapter"
         self._train(train_rows, eval_rows, self.adapter_path)
@@ -1129,11 +1314,11 @@ class HybridAISquaredSFTLearner(_HybridAISquaredLearner):
             tokenizer.apply_chat_template(self.build_messages(row, with_target=True), tokenize=False)
             for row in rows
         ]
-        encoded = tokenizer(texts, truncation=True, max_length=self.MAX_SEQ_LENGTH)
+        encoded = tokenizer(texts, truncation=True, max_length=self.max_seq_length)
         return Dataset.from_dict({"input_ids": encoded["input_ids"], "attention_mask": encoded["attention_mask"]})
 
     def _train(self, train_rows: List[Dict[str, Any]], eval_rows: List[Dict[str, Any]], adapter_dir: Path) -> None:
-        """Fine-tune a LoRA adapter with the submission's settings and save it: 4-bit on CUDA, full precision on CPU."""
+        """Fine-tune a LoRA adapter and save it: 4-bit on CUDA, full precision on CPU."""
         import torch
         from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
         from transformers import (
@@ -1147,7 +1332,7 @@ class HybridAISquaredSFTLearner(_HybridAISquaredLearner):
             set_seed,
         )
 
-        set_seed(self.TRAIN_SEED)
+        set_seed(self.train_seed)
         on_cuda = self.device.startswith("cuda")
         tokenizer = AutoTokenizer.from_pretrained(self.model_id, trust_remote_code=True)
         if tokenizer.pad_token is None:
@@ -1176,28 +1361,28 @@ class HybridAISquaredSFTLearner(_HybridAISquaredLearner):
         model = get_peft_model(
             model,
             LoraConfig(
-                r=self.LORA_R,
-                lora_alpha=self.LORA_ALPHA,
-                lora_dropout=self.LORA_DROPOUT,
+                r=self.lora_r,
+                lora_alpha=self.lora_alpha,
+                lora_dropout=self.lora_dropout,
                 bias="none",
                 task_type="CAUSAL_LM",
-                target_modules=self.TARGET_MODULES,
+                target_modules=self.target_modules,
             ),
         )
         trainer = Trainer(
             model=model,
             args=TrainingArguments(
                 output_dir=str(adapter_dir),
-                per_device_train_batch_size=self.PER_DEVICE_TRAIN_BATCH_SIZE,
-                per_device_eval_batch_size=self.PER_DEVICE_TRAIN_BATCH_SIZE,
-                gradient_accumulation_steps=self.GRADIENT_ACCUMULATION_STEPS,
-                warmup_steps=self.WARMUP_STEPS,
-                num_train_epochs=self.NUM_TRAIN_EPOCHS,
-                learning_rate=self.LEARNING_RATE,
+                per_device_train_batch_size=self.per_device_train_batch_size,
+                per_device_eval_batch_size=self.per_device_train_batch_size,
+                gradient_accumulation_steps=self.gradient_accumulation_steps,
+                warmup_steps=self.warmup_steps,
+                num_train_epochs=self.num_train_epochs,
+                learning_rate=self.learning_rate,
                 optim="adamw_8bit" if on_cuda else "adamw_torch",
-                weight_decay=self.WEIGHT_DECAY,
+                weight_decay=self.weight_decay,
                 lr_scheduler_type="linear",
-                seed=self.TRAIN_SEED,
+                seed=self.train_seed,
                 bf16=on_cuda and bf16,
                 fp16=on_cuda and not bf16,
                 fp16_full_eval=on_cuda,
@@ -1205,9 +1390,9 @@ class HybridAISquaredSFTLearner(_HybridAISquaredLearner):
                 gradient_checkpointing=on_cuda,
                 gradient_checkpointing_kwargs={"use_reentrant": False},
                 save_strategy="steps",
-                save_steps=self.EVAL_SAVE_STEPS,
+                save_steps=self.eval_save_steps,
                 eval_strategy="steps",
-                eval_steps=self.EVAL_SAVE_STEPS,
+                eval_steps=self.eval_save_steps,
                 metric_for_best_model="eval_loss",
                 greater_is_better=False,
                 load_best_model_at_end=True,
@@ -1216,7 +1401,7 @@ class HybridAISquaredSFTLearner(_HybridAISquaredLearner):
             train_dataset=self._to_dataset(tokenizer, train_rows),
             eval_dataset=self._to_dataset(tokenizer, eval_rows),
             data_collator=DataCollatorForLanguageModeling(tokenizer=tokenizer, mlm=False),
-            callbacks=[EarlyStoppingCallback(early_stopping_patience=self.EARLY_STOPPING_PATIENCE)],
+            callbacks=[EarlyStoppingCallback(early_stopping_patience=self.early_stopping_patience)],
         )
         trainer.train()
         adapter_dir.mkdir(parents=True, exist_ok=True)
@@ -1232,8 +1417,9 @@ class HybridAISquaredSFTLearner(_HybridAISquaredLearner):
     def _predict(self, data: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Predict all new triples of each record with the fine-tuned model."""
         conversations = [self.build_messages(sample) for sample in data]
-        responses = self._generate(conversations, include_prompt=True)
+        responses = self.generate(conversations, include_prompt=True)
         return [
-            self._finalise(sample, self._clean(self._parse(response, finetuned=True), sample.get(self.INITIAL_KEY, [])))
+            self._finalise(sample, self.clean(self.parse_response(response, finetuned=True),
+                                              sample.get(self.initial_key, [])))
             for sample, response in zip(data, responses)
         ]

@@ -40,7 +40,8 @@ Methodological Summary:
    model to predict all allowed relation types together.
 2. **Per-Relation Prediction (zero-shot).** Separate prompts predict ``is-a``,
    ``instance-of`` and other relations. The implementation supports three or
-   seven relation categories, and an optional chained three-category variant.
+   seven relation categories, and an optional chained three-category variant
+   in which each prompt also sees the earlier prompts' predictions.
 3. **Fine-Tuned Direct Prediction.** A Qwen3 model is fine-tuned with a LoRA
    adapter to predict all new relations jointly.
 4. **Relation Filtering.** Predicted existing triples are removed. A semantic
@@ -102,17 +103,19 @@ Generating Documents
 Generate training and test documents from their corresponding ontology splits
 using ``SyntheticGenerator``. This example uses the OpenAI extraction method
 for synthetic-data preparation, not for the HybridAI-Squared learner itself.
+Fill in your keys directly in the script, and do not commit them.
 
 .. code-block:: python
 
-   import os
    from openai import OpenAI
    from ontolearner.text2onto import SyntheticGenerator, SyntheticDataPreprocessor
 
-   api_key = os.environ["OPENAI_API_KEY"]
+   api_key = ""   # OpenAI API key
+   hf_token = ""  # Hugging Face token, if the model needs one
+
    generator = SyntheticGenerator(
-       model_id=os.getenv("TEXT2ONTO_MODEL_ID", "Qwen/Qwen2.5-1.5B-Instruct"),
-       token=os.getenv("HF_TOKEN", ""),
+       model_id="Qwen/Qwen2.5-1.5B-Instruct",
+       token=hf_token,
        extraction_method="openai",
        openai_api_key=api_key,
        openai_model="gpt-4o-mini",
@@ -182,7 +185,7 @@ Choose **one** of the learners below. All three support
 
    learner = HybridAISquaredPerRelationLearner(
        model_id="Qwen/Qwen3-0.6B",
-       categories=3,          # is-a, instance-of, rest
+       categories=3,          # is-a, instance-of, and the other relations
        chain=False,           # only categories=3 supports chaining
        device="cpu",
        max_new_tokens=512,
@@ -199,7 +202,7 @@ Choose **one** of the learners below. All three support
    learner = HybridAISquaredSFTLearner(
        model_id="Qwen/Qwen3-0.6B",
        device="cpu",
-       output_dir="./results/hybridaisquared",
+       output_dir="./results/hybridaisquared",  # pass adapter_path= to reuse an adapter
        max_new_tokens=512,
        temperature=0.0,
        enable_thinking=False,
@@ -241,9 +244,45 @@ trains or loads its LoRA adapter.
    print("Metrics:", outputs.get("metrics"))
    print("Elapsed time:", outputs.get("elapsed_time"))
 
+Prompts and Settings
+~~~~~~~~~~~~~~~~~~~~
+
+Every setting is a constructor argument, with the submission's values as
+defaults. ``learner.get_config()`` returns the current settings.
+
+Each learner holds its own prompts, by name: ``direct_predict`` for the
+zero-shot learner, one ``per_relation_<category>`` prompt per category (and
+``per_relation_chain_<category>`` for chaining) for the per-relation learner,
+and ``finetune_system`` and ``finetune_input`` for the fine-tuned learner. A
+prompt can use the placeholders ``{terms}``, ``{types}``,
+``{existing_triples}``, ``{title}`` and ``{content}``, and should still ask
+for a Python list of ``[subject, relation, object]`` triples. Pass
+``prompt_templates`` to replace any of them:
+
+.. code-block:: python
+
+   learner = HybridAISquaredZSLearner(
+       model_id="Qwen/Qwen3-0.6B",
+       device="cpu",
+       prompt_templates={
+           "direct_predict": "Terms: {terms}\nTypes: {types}\nText: {content}\nNew triples:"
+       },
+   )
+
+   print(learner.prompt_templates["direct_predict"])          # the prompt in use
+   print(learner.build_prompt(test_data[0], "direct_predict"))  # filled for one record
+
+``build_prompt`` needs no model, so it also shows a prompt before any run. The
+fine-tuned learner's training settings (``lora_r``, ``learning_rate``,
+``num_train_epochs`` and others) are arguments as well.
+
 .. tip::
 
-   By default, predicted triples already present in the initial ontology are
-   removed, and relation precedence filtering is applied. Additional filters
-   such as ``duplicates`` and ``self_relation`` can be enabled through the
-   learner's ``filters`` parameter.
+   Each cleaning step has its own switch. By default, predicted triples already
+   present in the initial ontology are removed (``filter_existing_triples=True``)
+   and relation precedence filtering is applied
+   (``filter_relation_precedence=True``). Set ``filter_duplicates=True`` or
+   ``filter_self_relations=True`` to also remove repeated triples or triples from
+   an entity to itself; ``relation_precedence={...}`` sets which relation makes
+   which redundant, and ``excluded_relations=[...]`` which relations
+   ``filter_self_relations`` always removes.
