@@ -1,6 +1,6 @@
 from openai import OpenAI
 from ontolearner import LearnerPipeline, train_test_split
-from ontolearner.ontology import FOAF
+from ontolearner.ontology import BBCCoreConcepts
 from ontolearner.text2onto import SyntheticGenerator, SyntheticDataPreprocessor
 from ontolearner.learner.primitive import HybridAISquaredSFTLearner
 
@@ -10,13 +10,13 @@ hf_token = ""  # Hugging Face token, if the model needs one
 if not api_key:
     raise ValueError("Set api_key at the top of this script.")
 
-# 1) Load & split (FOAF taxonomy only, to keep it quick)
-ontology = FOAF()
+# 1) Load & split (BBC Core Concepts taxonomy: 25 is-a relations; FOAF's 11 give too few records to fine-tune on)
+ontology = BBCCoreConcepts()
 ontology.load()
 data = ontology.extract()
 data.term_typings = []
 data.type_non_taxonomic_relations.non_taxonomies = []
-train_ontology, test_ontology = train_test_split(data, test_size=0.5, random_state=42)
+train_ontology, test_ontology = train_test_split(data, test_size=0.3, random_state=42)  # 70% for training
 
 # 2) Generate synthetic documents from each part
 generator = SyntheticGenerator(

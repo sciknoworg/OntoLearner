@@ -42,8 +42,8 @@ test_data = preprocessor.preprocess(test_synthetic, test_ontology)
 # 4) Configure the per-relation learner (help(HybridAISquaredPerRelationLearner) lists all settings)
 learner = HybridAISquaredPerRelationLearner(
     model_id="Qwen/Qwen3-0.6B",  # small local model for CPU; the submission used Qwen/Qwen3-30B-A3B
-    categories=3,  # prompts for is-a, instance-of and the rest; 7 gives five relations their own prompt
-    chain=False,  # True: each prompt also sees the earlier predictions
+    relation_categories=3,  # prompts for is-a, instance-of and the rest; 7 gives five relations their own prompt
+    chain_prompts=False,  # True: each prompt also sees the earlier predictions
     device="cpu",
     max_new_tokens=512,  # the submission: 20000, with reasoning
     temperature=0.0,

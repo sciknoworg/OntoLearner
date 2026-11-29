@@ -1,90 +1,46 @@
-import os
 import json
 
 from openai import OpenAI
 from ontolearner import train_test_split
 from ontolearner.ontology import FOAF
-from ontolearner.text2onto import (
-    SyntheticGenerator,
-    SyntheticDataPreprocessor,
-)
+from ontolearner.text2onto import SyntheticGenerator, SyntheticDataPreprocessor
 
-# Configuration
-model_id = os.getenv("TEXT2ONTO_MODEL_ID", "Qwen/Qwen2.5-0.5B-Instruct")
-api_key = os.getenv("OPENAI_API_KEY")
-hf_token = os.getenv("HF_TOKEN", "")
-
+# Your keys (do not commit them)
+api_key = ""   # OpenAI API key
+hf_token = ""  # Hugging Face token, if the model needs one
 if not api_key:
-    raise EnvironmentError("Set OPENAI_API_KEY before running.")
+    raise ValueError("Set api_key at the top of this script.")
 
-print("\nSTEP 1: Loading the FOAF ontology")
+# 1) Load & split (FOAF taxonomy only: its typings and most other relations just say "is a Class")
 ontology = FOAF()
 ontology.load()
-
 data = ontology.extract()
-
-# FOAF is a very small ontology. Its term typings, and most of its non-taxonomic relations, only state that
-# each class is a Class, so the examples use its taxonomy (is-a relations) only.
 data.term_typings = []
 data.type_non_taxonomic_relations.non_taxonomies = []
-print("Taxonomic relations:", len(data.type_taxonomies.taxonomies))
+train_ontology, test_ontology = train_test_split(data, test_size=0.5, random_state=42)  # different relations per part
 
-print("\nSTEP 2: Splitting the ontology into train and test parts")
-# The train and test documents are generated from different relations.
-train_ontology, test_ontology = train_test_split(
-    data,
-    test_size=0.5,
-    random_state=42
-)
-print("Train taxonomies:", len(train_ontology.type_taxonomies.taxonomies))
-print("Test taxonomies:", len(test_ontology.type_taxonomies.taxonomies))
-
-print("\nSTEP 3: Loading the dataset generator")
+# 2) Generate synthetic documents from each part
 generator = SyntheticGenerator(
-    model_id=model_id,
+    model_id="Qwen/Qwen2.5-0.5B-Instruct",  # writes the documents
     token=hf_token,
-    extraction_method="openai",
+    extraction_method="openai",  # OpenAI parses the model's output
     openai_api_key=api_key,
     openai_model="gpt-4o-mini",
-    batch_size=5,
+    batch_size=5,  # relations per document
     generation_batch_size=2,
     min_pseudo_sentences=1,
     max_input_length=2000,
     max_new_tokens=2000,
 )
-print("Generator ready:", model_id)
+train_synthetic = generator.generate(ontological_data=train_ontology, topic=ontology.domain)
+test_synthetic = generator.generate(ontological_data=test_ontology, topic=ontology.domain)
 
-print("\nSTEP 4: Generating synthetic TRAIN documents")
-train_synthetic = generator.generate(
-    ontological_data=train_ontology, topic=ontology.domain
-)
-print("Generated train documents:", len(train_synthetic.generated_docs))
-
-print("\nSTEP 5: Generating synthetic TEST documents")
-test_synthetic = generator.generate(
-    ontological_data=test_ontology, topic=ontology.domain
-)
-print("Generated test documents:", len(test_synthetic.generated_docs))
-
-print("\nSTEP 6: Initializing the preprocessor")
-# One preprocessor for train and test: both get the same text cleaning, six-stage deep cleaning and LLM-judge
-# alignment filter, and are then turned into construction samples (a text and its complete ontology).
-preprocessor = SyntheticDataPreprocessor(
-    client=OpenAI(api_key=api_key),
-    task="ontology_construction",
-)
-
-print("\nSTEP 7: Preprocessing TRAIN documents")
+# 3) Clean the documents (an LLM judge drops those that don't match their relations) and turn them into
+#    construction records: a text and its complete ontology
+preprocessor = SyntheticDataPreprocessor(client=OpenAI(api_key=api_key), task="ontology_construction")
 train_data = preprocessor.preprocess(train_synthetic, train_ontology)
-print("Train samples:", len(train_data))
-
-if train_data:
-    print("\nExample train sample:")
-    print(json.dumps(train_data[0], indent=2, ensure_ascii=False)[:1500])
-
-print("\nSTEP 8: Preprocessing TEST documents")
 test_data = preprocessor.preprocess(test_synthetic, test_ontology)
-print("Test samples:", len(test_data))
-if test_data:
-    print("\nExample test sample:")
-    print(json.dumps(test_data[0], indent=2, ensure_ascii=False)[:1500])
+
+print("Train records:", len(train_data), "| Test records:", len(test_data))
+if train_data:
+    print(json.dumps(train_data[0], indent=2, ensure_ascii=False)[:1500])  # one record, shortened

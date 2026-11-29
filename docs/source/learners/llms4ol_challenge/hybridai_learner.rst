@@ -78,8 +78,9 @@ Loading Ontological Data
 
 The following example uses the BBC Core Concepts ontology, whose taxonomic
 relations provide a compact demonstration of ontology expansion. The zero-shot
-and fine-tuning example scripts linked above use FOAF instead. We retain only
-taxonomic relations to keep the synthetic example small.
+example script linked above uses FOAF instead; FOAF's 11 taxonomic relations
+give too few training records for fine-tuning. We retain only taxonomic
+relations to keep the synthetic example small.
 
 .. code-block:: python
 
@@ -185,12 +186,58 @@ Choose **one** of the learners below. All three support
 
    learner = HybridAISquaredPerRelationLearner(
        model_id="Qwen/Qwen3-0.6B",
-       categories=3,          # is-a, instance-of, and the other relations
-       chain=False,           # only categories=3 supports chaining
+       relation_categories=3,  # is-a, instance-of, and the other relations
+       chain_prompts=False,    # only relation_categories=3 supports chaining
        device="cpu",
        max_new_tokens=512,
        temperature=0.0,
        enable_thinking=False,
+   )
+
+For every record, the per-relation learner runs one prompt per relation
+category, in the order below, and combines the predicted triples. Each
+category is a separate model call, so a record takes three (or seven)
+generations instead of one.
+
+.. list-table:: Relation categories
+   :header-rows: 1
+   :widths: 25 75
+
+   * - ``relation_categories``
+     - Prompts, in order
+   * - ``3`` (default)
+     - ``is-a``; ``instance-of``; all other relations (``rest_all``)
+   * - ``7``
+     - ``is-a``; ``instance-of``; ``is defined by``; ``equivalent class``;
+       ``disjoint with``; ``type``; all other relations (``rest``)
+   * - a list of names
+     - One prompt per name, ``per_relation_<name>``
+
+* ``chain_prompts=True`` (three categories only) uses the chained prompts
+  (``per_relation_chain_<name>``): each prompt also lists the seed triples and
+  the earlier categories' predictions as existing triples, and asks for new
+  ones only. ``max_new_tokens`` then defaults to 25000 instead of 20000.
+* ``clean_after_combining=True`` (default) cleans the combined predictions
+  once. With ``False``, each category's predictions are cleaned on their own,
+  so a stronger relation from one prompt does not remove a weaker one from
+  another, and repeats across categories stay.
+
+To predict a relation in its own prompt, list it as a category and give its
+prompt:
+
+.. code-block:: python
+
+   learner = HybridAISquaredPerRelationLearner(
+       model_id="Qwen/Qwen3-0.6B",
+       relation_categories=["is-a", "part_of"],  # is-a uses the submission's prompt
+       prompt_templates={
+           "per_relation_part_of": (
+               "Find 'part_of' relations among the terms {terms} and types {types} in this text:\n"
+               "{content}\n"
+               'Answer only with a Python list of [subject, "part_of", object] triples.'
+           )
+       },
+       device="cpu",
    )
 
 **Fine-Tuned Direct Prediction**
@@ -273,16 +320,16 @@ for a Python list of ``[subject, relation, object]`` triples. Pass
    print(learner.build_prompt(test_data[0], "direct_predict"))  # filled for one record
 
 ``build_prompt`` needs no model, so it also shows a prompt before any run. The
-fine-tuned learner's training settings (``lora_r``, ``learning_rate``,
+fine-tuned learner's training settings (``lora_rank``, ``learning_rate``,
 ``num_train_epochs`` and others) are arguments as well.
 
 .. tip::
 
    Each cleaning step has its own switch. By default, predicted triples already
-   present in the initial ontology are removed (``filter_existing_triples=True``)
-   and relation precedence filtering is applied
-   (``filter_relation_precedence=True``). Set ``filter_duplicates=True`` or
-   ``filter_self_relations=True`` to also remove repeated triples or triples from
-   an entity to itself; ``relation_precedence={...}`` sets which relation makes
-   which redundant, and ``excluded_relations=[...]`` which relations
-   ``filter_self_relations`` always removes.
+   present in the initial ontology are removed (``remove_seed_triples=True``),
+   and so are relations made redundant by a stronger one on the same pair
+   (``remove_redundant_relations=True``). Set ``remove_duplicate_triples=True``
+   or ``remove_self_relations=True`` to also remove repeated triples or triples
+   from an entity to itself; ``redundant_relations={...}`` sets which relation
+   makes which redundant, and ``removed_relations=[...]`` which relations
+   ``remove_self_relations`` always removes.
