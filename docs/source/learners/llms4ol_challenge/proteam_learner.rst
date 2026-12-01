@@ -4,8 +4,8 @@ ProTeam Learner
 
 .. sidebar:: ProTeam Learner Examples
 
-   * Ontology Construction: `llm_learner_proteam_construction.py <https://github.com/sciknoworg/OntoLearner/blob/dev/examples/llm_learner_proteam_construction.py>`_
-   * Ontology Expansion: `llm_learner_proteam_expansion.py <https://github.com/sciknoworg/OntoLearner/blob/dev/examples/llm_learner_proteam_expansion.py>`_
+   * Ontology Construction: `llm_learner_proteam_construction.py <https://github.com/sciknoworg/OntoLearner/blob/dev/examples/primitive/llm_learner_proteam_construction.py>`_
+   * Ontology Expansion: `llm_learner_proteam_expansion.py <https://github.com/sciknoworg/OntoLearner/blob/dev/examples/primitive/llm_learner_proteam_expansion.py>`_
 
 The **pro-team** participated in the LLMs4OL 2026 Challenge, addressing two ontology learning tasks: **Ontology Construction** (Flagship Task A) and **Ontology Expansion** (Reuse Task B). Their approach employs an offline Retrieval-Augmented Generation (RAG) framework with few-shot prompting to construct primitive ontologies from unstructured text and extend existing ontologies with new relationships. The system combines ``Qwen2.5-14B-Instruct`` for ontology generation with ``sentence-transformers/all-MiniLM-L6-v2`` for semantic retrieval. For ontology expansion, the approach additionally integrates proximity-based term typing and vocabulary-constrained filtering to improve the consistency of generated ontology triples with the provided vocabulary and initial ontology.
 
@@ -48,7 +48,7 @@ Data Preparation
 Loading Ontological Data
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-The examples use the FOAF ontology as a running example. Its taxonomic relations are split into training and test sets before synthetic documents are generated.
+The examples use FOAF, a small ontology. We keep its taxonomic relations for compact synthetic documents, then split the ontology before generating the train and test documents.
 
 .. code-block:: python
 
@@ -74,7 +74,7 @@ The examples use the FOAF ontology as a running example. Its taxonomic relations
 Generating Documents
 ~~~~~~~~~~~~~~~~~~~~
 
-Use ``SyntheticGenerator`` for the two ontology partitions. In this example, synthetic-data extraction uses ``gpt-4o-mini`` through an API, while ProTeam uses ``Qwen2.5-14B-Instruct`` locally for ontology learning.
+Use ``SyntheticGenerator`` for the two ontology partitions. In this example, synthetic-data extraction uses ``gpt-4o-mini`` through an API. Fill in your keys directly in the script, and do not commit them.
 
 .. code-block:: python
 
@@ -82,7 +82,9 @@ Use ``SyntheticGenerator`` for the two ontology partitions. In this example, syn
    from ontolearner.text2onto import SyntheticGenerator, SyntheticDataPreprocessor
 
    # Configure the synthetic document generator
-   api_key = "OPENAI_API_KEY"
+   api_key = ""   # OpenAI API key
+   hf_token = ""  # Hugging Face token, if the model needs one
+
    generator = SyntheticGenerator(
        model_id="Qwen/Qwen2.5-0.5B-Instruct",
        token="hf_token",
@@ -173,7 +175,7 @@ Ontology Expansion
 Initialize Learner
 ~~~~~~~~~~~~~~~~~~
 
-For Ontology Expansion, first rerun the preprocessing section with ``task="ontology_expansion"``. The learner retrieves similar labeled training documents and predicts additional ontology triples using the initial ontology, terms, and types.
+For Ontology Expansion, **first rerun the preprocessing section** with ``task="ontology_expansion"``. The same learner class then receives the seed ontology and predicts only additional relations.
 
 .. code-block:: python
 
@@ -222,7 +224,7 @@ Alternatively, use ``LearnerPipeline`` to fit, predict, and evaluate Ontology Co
    # Initialize the pipeline
    pipeline = LearnerPipeline(
        llm=learner,
-       llm_id=learner.model_id,
+       llm_id=learner.model_id, # label for bookkeeping
    )
 
    # Train, predict, and evaluate

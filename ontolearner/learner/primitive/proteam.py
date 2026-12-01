@@ -31,9 +31,72 @@ class ProTeamPrimitiveLearner(PrimitiveOntologyLearner):
     ontology triples from textual documents. For ontology expansion, it
     combines LLM-generated triples with pattern-based term typing and
     vocabulary-constrained filtering.
+
+    Example::
+
+        learner = ProTeamPrimitiveLearner()
+        learner.load()
+        learner.fit(train_data, task="ontology_construction", ontologizer=True)
+        predictions = learner.predict(test_data, task="ontology_construction", ontologizer=True)
+
+    ``get_config()`` returns the current settings.
     """
 
-    _construction_prompt = """You are an expert ontology engineer. Extract ALL ontology triples from the passage.
+    def __init__(
+            self,
+            # Models and device
+            model_id: str = "Qwen/Qwen2.5-14B-Instruct",
+            retriever_model_id: str = "sentence-transformers/all-MiniLM-L6-v2",
+            device: str = "cuda",
+            # Generation
+            batch_size: int = 10,
+            max_input_length: int = 3072,
+            # Retrieval of examples
+            construction_top_k: int = 5,
+            expansion_top_k: int = 2,
+            # Generation limits
+            construction_max_new_tokens: int = 900,
+            expansion_max_new_tokens: int = 200,
+            # Prompts
+            construction_prompt: Optional[str] = None,
+            expansion_prompt: Optional[str] = None,
+    ) -> None:
+        """
+        Args:
+            model_id: Hugging Face model identifier or local model path.
+            retriever_model_id: Sentence embedding model for example retrieval.
+            device: Device for inference (``"cuda"`` or ``"cpu"``).
+            batch_size: Documents processed per generation batch.
+            max_input_length: Maximum input length in tokens.
+            construction_top_k: Training examples shown per construction record.
+            expansion_top_k: Training examples shown per expansion record.
+            construction_max_new_tokens: Maximum new tokens for construction.
+            expansion_max_new_tokens: Maximum new tokens for expansion.
+            construction_prompt: Construction instructions; ``None`` uses the default.
+            expansion_prompt: Expansion instructions; ``None`` uses the default.
+        """
+        super().__init__()
+
+        # Models and device
+        self.model_id = model_id
+        self.retriever_model_id = retriever_model_id
+        self.device = device
+
+        # Generation
+        self.batch_size = batch_size
+        self.max_input_length = max_input_length
+
+        # Retrieval of examples
+        self.construction_top_k = construction_top_k
+        self.expansion_top_k = expansion_top_k
+
+        # Generation limits
+        self.construction_max_new_tokens = construction_max_new_tokens
+        self.expansion_max_new_tokens = expansion_max_new_tokens
+
+        # Prompts
+        if construction_prompt is None:
+            construction_prompt = """You are an expert ontology engineer. Extract ALL ontology triples from the passage.
 
     A triple is [subject, relation, object].
     
@@ -58,8 +121,10 @@ class ProTeamPrimitiveLearner(PrimitiveOntologyLearner):
     OUTPUT:
       Output ONLY a JSON array of [subject, relation, object]. No explanation, no markdown.
       Format: [["exact term", "is-a", "exact parent term"], ...]"""
+        self.construction_prompt = construction_prompt
 
-    _expansion_prompt = """You are an expert ontology engineer performing ONTOLOGY EXTENSION.
+        if expansion_prompt is None:
+            expansion_prompt = """You are an expert ontology engineer performing ONTOLOGY EXTENSION.
 
     You will receive:
     1. A text passage (context)
@@ -78,52 +143,9 @@ class ProTeamPrimitiveLearner(PrimitiveOntologyLearner):
     Valid relations: "is-a", "instance-of", "disjoint with", "equivalent class", "has part", "part_of"
     
     Format: [["subj", "rel", "obj"], ...]"""
+        self.expansion_prompt = expansion_prompt
 
-    def __init__(
-        self,
-        model_id: str = "Qwen/Qwen2.5-14B-Instruct",
-        retriever_model_id: str = "sentence-transformers/all-MiniLM-L6-v2",
-        device: str = "cuda",
-        batch_size: int = 10,
-        max_input_length: int = 3072,
-        construction_top_k: int = 5,
-        expansion_top_k: int = 2,
-        construction_max_new_tokens: int = 900,
-        expansion_max_new_tokens: int = 200,
-        construction_prompt: Optional[str] = None,
-        expansion_prompt: Optional[str] = None,
-    ) -> None:
-        """
-        Initialize the learner with the model and retrieval configuration.
-
-        Args:
-            model_id: Hugging Face model identifier or local model path.
-            retriever_model_id: Sentence embedding model for example retrieval.
-            device: Device used for model inference.
-            batch_size: Number of documents processed per generation batch.
-            max_input_length: Maximum number of input tokens.
-            construction_top_k: Number of retrieved construction examples.
-            expansion_top_k: Number of retrieved expansion examples.
-            construction_max_new_tokens: Maximum new tokens for construction.
-            expansion_max_new_tokens: Maximum new tokens for expansion.
-            construction_prompt: Custom instruction prompt for ontology construction. If None, use the default construction prompt.
-            expansion_prompt: Custom instruction prompt for ontology expansion. If None, use the default expansion prompt.
-
-        """
-        super().__init__()
-
-        self.model_id = model_id
-        self.retriever_model_id = retriever_model_id
-        self.device = device
-        self.batch_size = batch_size
-        self.max_input_length = max_input_length
-        self.construction_top_k = construction_top_k
-        self.expansion_top_k = expansion_top_k
-        self.construction_max_new_tokens = construction_max_new_tokens
-        self.expansion_max_new_tokens = expansion_max_new_tokens
-        self.construction_prompt = (self._construction_prompt if construction_prompt is None else construction_prompt)
-        self.expansion_prompt = (self._expansion_prompt if expansion_prompt is None else expansion_prompt)
-
+        # Built by load() and fit()
         self.tokenizer = None
         self.model = None
         self.retriever = None
@@ -132,7 +154,7 @@ class ProTeamPrimitiveLearner(PrimitiveOntologyLearner):
 
     def load(self, model_id: Optional[str] = None, retriever_id: Optional[str] = None, **kwargs: Any) -> None:
         """
-        Load the language model, tokenizer, and sentence embedding model.
+        Load the language model, tokenizer and retriever.
 
         Args:
             model_id: Optional language model identifier or local path.
@@ -155,6 +177,7 @@ class ProTeamPrimitiveLearner(PrimitiveOntologyLearner):
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
         self.model = None
+        # Try optimized attention first, then fall back to supported implementations.
         for attention in ("flash_attention_2", "sdpa", "eager"):
             try:
                 self.model = AutoModelForCausalLM.from_pretrained(
@@ -236,8 +259,13 @@ class ProTeamPrimitiveLearner(PrimitiveOntologyLearner):
             ordered by decreasing similarity.
 
         Raises:
-            RuntimeError: If the retriever has not been loaded or training
-                          embeddings are unavailable for the specified task.
+            RuntimeError: If the retrieval index is unavailable.
+
+        Example::
+
+            examples = learner.retrieve_examples(
+                [{"context": "A dog is a type of animal."}], task="ontology_construction"
+            )
         """
         if self.retriever is None or task not in self.train_embeddings:
             raise RuntimeError("Call load() and fit() for this task before retrieving examples.")
@@ -265,15 +293,19 @@ class ProTeamPrimitiveLearner(PrimitiveOntologyLearner):
         """
         Build a few-shot prompt for ontology construction.
 
-        Args:
-            sample: Input sample containing a textual context.
-            examples: Labeled examples containing context and primitive-ontology-triples.
+        Example::
 
-        Returns:
-            A list of chat messages containing the instructions, examples, and input context.
+            >>> learner = ProTeamPrimitiveLearner()
+            >>> sample = {"context": "A dog is a type of animal."}
+            >>> examples = [{"context": "A cat is an animal.",
+            ...              "primitive-ontology-triples": [["cat", "is-a", "animal"]]}]
+            >>> messages = learner.build_construction_prompt(sample, examples)
+            >>> messages[-1]["content"].endswith(sample["context"])
+            True
         """
         messages = [{"role": "system", "content": self.construction_prompt}]
         for example in examples:
+            # Limit each example to 900 characters and 16 triples.
             context = self._get_context(example)[:900]
             triples = example["primitive-ontology-triples"][:16]
             messages.append({"role": "user", "content": f"TEXT:\n{context}"})
@@ -297,12 +329,15 @@ class ProTeamPrimitiveLearner(PrimitiveOntologyLearner):
         """
         Build a few-shot prompt for ontology expansion.
 
-        Args:
-            sample: Input sample containing context and optionally initial-primitive-ontology-triples, terms, and types.
-            examples: Labeled expansion samples containing extended-primitive-ontology-triples.
+        Example::
 
-        Returns:
-            A list of chat messages containing the instructions, examples, and expansion input.
+            >>> learner = ProTeamPrimitiveLearner()
+            >>> sample = {"context": "Paris is a city.", "terms": ["Paris"], "types": ["city"]}
+            >>> examples = [{"context": "Rome is a city.", "terms": ["Rome"], "types": ["city"],
+            ...              "extended-primitive-ontology-triples": [["rome", "instance-of", "city"]]}]
+            >>> messages = learner.build_expansion_prompt(sample, examples)
+            >>> 'NEW TERMS TO TYPE: ["Paris"]' in messages[-1]["content"]
+            True
         """
         messages = [{"role": "system", "content": self.expansion_prompt}]
         for example in examples:
@@ -314,6 +349,7 @@ class ProTeamPrimitiveLearner(PrimitiveOntologyLearner):
         messages.append({"role": "user", "content": self._format_expansion_input(sample)})
         return messages
 
+    # Generation and response parsing
     def generate_batch(self, messages_list: List[List[Dict[str, str]]], max_new_tokens: int) -> List[str]:
         """
         Generate text responses from chat messages using batched inference.
@@ -322,8 +358,7 @@ class ProTeamPrimitiveLearner(PrimitiveOntologyLearner):
         generation, decoding only the newly generated tokens for each conversation.
 
         Args:
-            messages_list: List of conversations, each containing messages
-                           with role and content fields.
+            messages_list: List of conversations, each containing messages with role and content fields.
             max_new_tokens: Maximum number of new tokens to generate per conversation.
 
         Returns:
@@ -331,7 +366,13 @@ class ProTeamPrimitiveLearner(PrimitiveOntologyLearner):
             conversations, excluding the input prompts.
 
         Raises:
-            RuntimeError: If the language model or tokenizer has not been loaded.
+            RuntimeError: If the model or tokenizer is not loaded.
+
+        Example::
+
+            messages = learner.build_construction_prompt({"context": "A cat is an animal."}, [])
+            responses = learner.generate_batch([messages], max_new_tokens=100)
+            triples = learner.parse_triples(responses[0])
         """
         if self.model is None or self.tokenizer is None:
             raise RuntimeError("Call load() before generating responses.")
@@ -361,6 +402,7 @@ class ProTeamPrimitiveLearner(PrimitiveOntologyLearner):
                     top_p=None,
                     pad_token_id=self.tokenizer.eos_token_id,
                 )
+            # Decode only tokens generated after the padded input.
             prompt_length = inputs["input_ids"].shape[1]
             for output in outputs:
                 results.append(
@@ -375,11 +417,11 @@ class ProTeamPrimitiveLearner(PrimitiveOntologyLearner):
         The method attempts direct JSON parsing, JSON array extraction, and
         quoted-triple recovery in that order.
 
-        Args:
-            raw: Raw text generated by a language model.
+        Example::
 
-        Returns:
-            A list of normalized triples, each containing a subject, relation, and object.
+            >>> learner = ProTeamPrimitiveLearner()
+            >>> learner.parse_triples('[["Dog", "is-a", "Animal"]]')
+            [['dog', 'is-a', 'animal']]
         """
         raw = raw.strip()
         try:
@@ -389,6 +431,7 @@ class ProTeamPrimitiveLearner(PrimitiveOntologyLearner):
         except Exception:
             pass
 
+        # Try a JSON array embedded in surrounding text.
         match = re.search(r'\[[\s\S]*\]', raw)
         if match:
             try:
@@ -399,6 +442,7 @@ class ProTeamPrimitiveLearner(PrimitiveOntologyLearner):
                 pass
 
         triples = []
+        # Recover quoted triples if JSON parsing fails.
         patterns = [
             r'"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"',
             r"'([^']+)'\s*,\s*'([^']+)'\s*,\s*'([^']+)'",
@@ -423,6 +467,7 @@ class ProTeamPrimitiveLearner(PrimitiveOntologyLearner):
             cleaned.append([subject, relation, obj])
         return cleaned
 
+    # Expansion rules and filtering
     def predict_term_typings(self, sample: Dict[str, Any]) -> List[List[str]]:
         """
         Predict term-typing triples using contextual co-occurrence and proximity.
@@ -431,11 +476,12 @@ class ProTeamPrimitiveLearner(PrimitiveOntologyLearner):
         sentence segment and selects the highest-scoring type for each term
         based on textual proximity.
 
-        Args:
-            sample: Expansion record containing the context, terms, and types.
+        Example::
 
-        Returns:
-            List of predicted instance-of triples.
+            >>> learner = ProTeamPrimitiveLearner()
+            >>> sample = {"context": "Paris is a city.", "terms": ["Paris"], "types": ["city"]}
+            >>> learner.predict_term_typings(sample)
+            [['paris', 'instance-of', 'city']]
         """
         triples = []
         context = self._get_context(sample).lower()
@@ -447,6 +493,7 @@ class ProTeamPrimitiveLearner(PrimitiveOntologyLearner):
             for typ in types:
                 for sentence in re.split(r'[.;]\s*', context):
                     if term in sentence and typ in sentence:
+                        # Prefer the type appearing closest to the term in the same segment.
                         distance = abs(sentence.find(term) - sentence.find(typ))
                         score = 1 + max(0, 50 - distance) / 50
                         if score > best_score:
@@ -462,12 +509,15 @@ class ProTeamPrimitiveLearner(PrimitiveOntologyLearner):
         The method excludes initial ontology triples and duplicates. If the
         known vocabulary is nonempty, at least one endpoint must belong to it.
 
-        Args:
-            triples: Normalized candidate triples containing a subject, relation, and object.
-            sample: Expansion sample containing terms, types, and initial ontology triples.
+        Example::
 
-        Returns:
-            A list of filtered triples representing candidate ontology additions.
+            >>> learner = ProTeamPrimitiveLearner()
+            >>> sample = {"terms": ["paris"], "types": ["city"],
+            ...           "initial-primitive-ontology-triples": [["city", "is-a", "place"]]}
+            >>> triples = [["city", "is-a", "place"], ["paris", "instance-of", "city"],
+            ...            ["dog", "is-a", "animal"]]
+            >>> learner.filter_expansion_triples(triples, sample)
+            [['paris', 'instance-of', 'city']]
         """
         terms = {term.lower().strip() for term in sample.get("terms", [])}
         types = {typ.lower().strip() for typ in sample.get("types", [])}
@@ -482,6 +532,7 @@ class ProTeamPrimitiveLearner(PrimitiveOntologyLearner):
             for triple in sample.get("initial-primitive-ontology-triples", [])
             if len(triple) == 3
         }
+        # Exclude seed triples and repeated candidates in one pass.
         seen = set(initial)
         filtered = []
         for triple in triples:
@@ -494,6 +545,7 @@ class ProTeamPrimitiveLearner(PrimitiveOntologyLearner):
                 seen.add(current)
         return filtered
 
+    # Prediction workflow
     def _predict_triples(self, data: List[Dict[str, Any]], task: str) -> List[Dict[str, Any]]:
         """Generate triples and return the task-specific ontology predictions."""
         examples = self.retrieve_examples(data, task)
@@ -523,6 +575,7 @@ class ProTeamPrimitiveLearner(PrimitiveOntologyLearner):
                             unique.append(triple)
                     triples = unique
                 else:
+                    # Combine model predictions with contextual term typing before filtering.
                     patterns = self.predict_term_typings(sample)
                     merged = {tuple(triple) for triple in triples} | {tuple(triple) for triple in patterns}
                     triples = self.filter_expansion_triples([list(triple) for triple in merged], sample)
