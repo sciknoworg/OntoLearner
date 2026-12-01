@@ -19,6 +19,8 @@ import torch
 import torch.nn.functional as F
 from sentence_transformers import SentenceTransformer
 from collections import defaultdict
+import copy
+import inspect
 
 class AutoLearner(ABC):
     """
@@ -38,6 +40,35 @@ class AutoLearner(ABC):
                      Specific parameters depend on the concrete implementation.
         """
         pass
+
+    def get_config(self, verbose: bool = True) -> Dict[str, Any]:
+        """
+        Return the default configuration of the learner.
+
+        This method retrieves the current values of constructor parameters,
+        excluding the API key and parameters without corresponding instance attributes.
+
+        Args:
+            verbose: Whether to display the configuration.
+
+        Returns:
+            Dictionary mapping constructor parameter names to their current values.
+        """
+        config = {
+            name: copy.deepcopy(getattr(self, name))
+            for name, param in inspect.signature(type(self).__init__).parameters.items()
+            if name not in ("self", "api_key")
+               and param.kind not in (param.VAR_POSITIONAL, param.VAR_KEYWORD)
+               and hasattr(self, name)
+        }
+
+        if verbose:
+            print(f"\n{type(self).__name__} configuration:\n")
+            for name, value in config.items():
+                separator = "\n" if isinstance(value, str) and "\n" in value else " "
+                print(f"{name}:{separator}{value}")
+
+        return config
 
     def load(self, **kwargs: Any):
         """

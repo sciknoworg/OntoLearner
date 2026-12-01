@@ -3,8 +3,8 @@ Volt-IQ Learner
 
 .. sidebar:: Volt-IQ Learner Examples
 
-   * Ontology Construction: `llm_learner_voltiq_construction.py <https://github.com/sciknoworg/OntoLearner/blob/dev/examples/llm_learner_voltiq_construction.py>`_
-   * Ontology Expansion: `learner_voltiq_expansion.py <https://github.com/sciknoworg/OntoLearner/blob/dev/examples/learner_voltiq_expansion.py>`_
+   * Ontology Construction: `llm_learner_voltiq_construction.py <https://github.com/sciknoworg/OntoLearner/blob/dev/examples/primitive/llm_learner_voltiq_construction.py>`_
+   * Ontology Expansion: `learner_voltiq_expansion.py <https://github.com/sciknoworg/OntoLearner/blob/dev/examples/primitive/learner_voltiq_expansion.py>`_
    * Taxonomy Discovery: `learner_voltiq_taxonomy_discovery.py <https://github.com/sciknoworg/OntoLearner/blob/dev/examples/learner_voltiq_taxonomy_discovery.py>`_
 
 The **Volt-IQ** team participated in the LLMs4OL 2026 Challenge, addressing three ontology learning tasks: **Ontology Construction** (Flagship Task A), **Ontology Expansion** (Reuse Task B), and **Taxonomy Discovery** (Task C). Their evidence-routed approach selects task-specific candidate sources and constraints according to the available inputs. Ontology Construction uses constrained language-model extraction from textual context; Ontology Expansion combines training-derived relation memory with public-ontology parent evidence; and Taxonomy Discovery applies domain-calibrated lexical and ontology-backed induction. The branches share normalization, structural filtering, and output-schema validation.
@@ -52,7 +52,7 @@ Data Preparation
 Loading Ontological Data
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-The examples use the FOAF ontology as a running example. Its taxonomic relations are split into training and test sets before synthetic documents are generated.
+The examples use FOAF, a small ontology. We keep its taxonomic relations for compact synthetic documents, then split the ontology before generating the train and test documents.
 
 .. code-block:: python
 
@@ -78,7 +78,7 @@ The examples use the FOAF ontology as a running example. Its taxonomic relations
 Generating Documents
 ~~~~~~~~~~~~~~~~~~~~
 
-Use ``SyntheticGenerator`` for the two ontology partitions. In this example, synthetic-data extraction uses ``gpt-4o-mini`` through an API. Volt-IQ uses local ``qwen3.6:27b`` for construction, while expansion does not require an LLM.
+Use ``SyntheticGenerator`` for the two ontology partitions. In this example, synthetic-data extraction uses ``gpt-4o-mini`` through an API. Fill in your keys directly in the script, and do not commit them.
 
 .. code-block:: python
 
@@ -86,10 +86,12 @@ Use ``SyntheticGenerator`` for the two ontology partitions. In this example, syn
    from ontolearner.text2onto import SyntheticGenerator, SyntheticDataPreprocessor
 
    # Configure the synthetic document generator
-   api_key = os.environ["OPENAI_API_KEY"]
+   api_key = ""   # OpenAI API key
+   hf_token = ""  # Hugging Face token, if the model needs one
+
    generator = SyntheticGenerator(
        model_id="Qwen/Qwen2.5-0.5B-Instruct",
-       token="HF_TOKEN"
+       token="hf_token"
        extraction_method="openai",
        openai_api_key=api_key,
        openai_model="gpt-4o-mini",
@@ -181,7 +183,7 @@ Ontology Expansion
 Initialize Learner
 ~~~~~~~~~~~~~~~~~~
 
-For Ontology Expansion, first rerun the preprocessing section with ``task="ontology_expansion"``. The learner predicts additional ontology triples using the initial ontology, terms, and types. The default ``obo_foodon_to_terms_only`` strategy uses public-ontology parent evidence and training-supported term typing.
+For Ontology Expansion, **first rerun the preprocessing section** with ``task="ontology_expansion"``. The same learner class then receives the seed ontology and predicts only additional relations.
 
 .. code-block:: python
 
@@ -212,35 +214,6 @@ Learn and Predict
    print(predicts)
 
 The predictions contain the sample ``id`` and the generated ``extended-primitive-ontology-triples`` for each input document.
-
-
-Pipeline Usage
---------------
-
-Alternatively, use ``LearnerPipeline`` to fit, predict, and evaluate Ontology Construction or Ontology Expansion in a single call. Initialize the learner as shown in the respective task section and use the corresponding preprocessed data.
-
-.. code-block:: python
-
-   from ontolearner import LearnerPipeline
-
-   task = "ontology_construction"  # Or "ontology_expansion"
-
-   # Initialize the pipeline
-   pipeline = LearnerPipeline(
-       llm=learner,
-       llm_id=learner.model_id,
-   )
-
-   # Train, predict, and evaluate
-   outputs = pipeline(
-       train_data=train_data,
-       test_data=test_data,
-       task=task,
-       evaluate=True,
-   )
-
-   print("Predictions:", outputs["predictions"])
-   print("Metrics:", outputs["metrics"])
 
 
 Taxonomy Discovery
@@ -307,6 +280,35 @@ The predictions contain ``parent`` and ``child`` fields for each predicted taxon
 
    * For domain-calibrated prediction, use ``method="domain_calibrated_primary"`` with the corresponding ``target_domain`` (Archeon, Biora, Hylex, or Phyra).
    * The corresponding target-domain files must be available and their labels prepared in OntoLearner's data format.
+
+Pipeline Usage
+--------------
+
+Alternatively, use ``LearnerPipeline`` to fit, predict, and evaluate Ontology Construction, Ontology Expansion or Taxonomy Discovery  in a single call. Initialize the learner as shown in the respective task section and use the corresponding preprocessed data.
+
+.. code-block:: python
+
+   from ontolearner import LearnerPipeline
+
+   task = "ontology_construction"  # Or "ontology_expansion" ; "taxonomy-discovery"
+
+   # Initialize the pipeline
+   pipeline = LearnerPipeline(
+       llm=learner,
+       llm_id=learner.model_id, # label for bookkeeping
+   )
+
+   # Train, predict, and evaluate
+   outputs = pipeline(
+       train_data=train_data,
+       test_data=test_data,
+       task=task,
+       evaluate=True,
+   )
+
+   print("Predictions:", outputs["predictions"])
+   print("Metrics:", outputs["metrics"])
+
 
 
 .. hint::
