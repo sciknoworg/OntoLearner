@@ -38,85 +38,57 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
     Labeled expansion records can provide auxiliary training supervision.
     Setting train_adapter=False enables base-model inference for development
     without reproducing the fine-tuned model.
+
+    Example::
+
+        >>> learner = BigDipperAIPrimitiveLearner()
+        >>> learner.load()
+        >>> learner.fit(train_data, task="ontology_construction", ontologizer=True)
+        >>> predictions = learner.predict(test_data, task="ontology_construction", ontologizer=True)
+
+    ``get_config()`` displays the current settings.
     """
-    _system_prompt = 'Return only valid JSON for the ontology extraction task.'
-
-    _construction_prompt = [
-        "You are constructing a primitive ontology from raw text.",
-        "Return only one valid JSON object and no commentary.",
-        "Use exactly this key: primitive-ontology-triples.",
-        "Each triple must be a 3-item array: [subject, relation, object].",
-        "Use only the allowed relations.",
-        "Preserve ontology entity spelling and punctuation when it is meaningful.",
-        "Do not lowercase all entities.",
-        "Create one triple per ontology edge; lists should be expanded into separate triples.",
-        "Include taxonomy, instance typing, definition, equivalence, disjointness, and other primitive relations when supported.",
-    ]
-
-    _allowed_relations = [
-        'is-a', 'instance-of', 'is defined by', 'equivalent class', 'disjoint with', 'type', 'exact match', 'tree view', 'part_of', 'has part', 'database_cross_reference', 'see also', 'same as', 'range', 'is_conjugate_base_of',
-        'is_conjugate_acid_of', 'derives from', 'develops_from', 'broader', 'domain','located in', 'has role', 'term replaced by', 'positively regulates', 'regulates', 'overlaps', 'ro_0002473', 'ro_0002220',
-    ]
-
-    _bad_entity_keys = {
-        'a', 'an', 'and', 'are', 'as', 'be', 'by', 'for', 'from', 'group', 'groups', 'he', 'her', 'his', 'in', 'including', 'is', 'it', 'its', 'la', 'of', 'or', 'she', 'that', 'the', 'their', 'them', 'these', 'they',
-        'this', 'those', 'type', 'value', 'category', 'categories', 'class', 'classes', 'system', 'systems', 'taxonomy', 'taxonomies', 'domain', 'domains', 'field', 'fields', 'method', 'methods','was', 'were', 'which',
-        'who', 'whose', 'with', 'within',
-    }
-
-    _fusion_bad_entities = {
-        'a', 'an', 'the', 'this', 'that', 'these', 'those', 'which', 'which itself', 'it', 'its', 'they', 'them', 'one', 'role', 'order', 'realm', 'key', 'structural', 'composition', 'category', 'categories',
-        'class', 'classes', 'group', 'groups', 'system', 'systems',
-    }
-
-    _boundary_words = (
-        'the', 'a', 'an', 'this', 'that', 'these', 'those', 'where', 'when', 'while', 'as', 'in', 'within', 'across', 'among', 'for', 'to', 'of', 'by', 'with', 'including', 'include', 'includes', 'contains',
-        'contain', 'encompasses', 'encompass',
-    )
-
-    _source_weights = {'sft': 1.0, 'graph_completion': 0.92}
-
-    _source_min_scores = {'sft': 0.5, 'graph_completion': 0.86}
-
-    _relation_min_scores = {'default': 0.95, 'disjoint with': 0.9, 'equivalent class': 0.9, 'instance-of': 0.7, 'is defined by': 0.84, 'is-a': 0.5, 'type': 0.9}
-
-    _relation_caps = {'default': 4, 'disjoint with': 2, 'equivalent class': 2, 'has part': 4, 'instance-of': 32, 'is defined by': 4, 'is-a': 32, 'part_of': 4, 'see also': 4, 'type': 2}
-
-    _relation_weights = {'instance-of': 3.0, 'type': 3.0, 'default': 1.0}
-
-    _target_modules = ['q_proj', 'k_proj', 'v_proj', 'o_proj', 'gate_proj', 'up_proj', 'down_proj']
 
     Triple = Tuple[str, str, str]
 
     def __init__(
         self,
+        # Model and training data
         model_id: str = "Qwen/Qwen3-8B",
         auxiliary_data: Optional[Sequence[Dict[str, Any]]] = None,
         device: str = "cuda",
+        # Adapter and model files
         train_adapter: bool = True,
         adapter_path: Optional[str] = None,
         output_dir: str = "./results/bigdipperai",
         local_files_only: bool = False,
+        # Generation limits
         max_input_tokens: int = 3072,
         max_output_tokens: int = 1536,
         retry_output_tokens: int = 3072,
+        # Training and evaluation limits
         max_train_samples: Optional[int] = None,
         max_eval_samples: Optional[int] = None,
         max_steps: Optional[int] = None,
         *,
+        # Prompts
         system_prompt: Optional[str] = None,
         construction_prompt: Optional[Sequence[str]] = None,
+        # Relations and entity cleaning
         allowed_relations: Optional[Sequence[str]] = None,
         bad_entity_keys: Optional[Iterable[str]] = None,
         fusion_bad_entities: Optional[Iterable[str]] = None,
         boundary_words: Optional[Sequence[str]] = None,
+        # Candidate fusion
         source_weights: Optional[Dict[str, float]] = None,
         source_min_scores: Optional[Dict[str, float]] = None,
         relation_min_scores: Optional[Dict[str, float]] = None,
         relation_caps: Optional[Dict[str, int]] = None,
         max_triples_per_item: int = 48,
+        # Development assignment
         dev_ratio: float = 0.2,
         fold_count: int = 5,
+        # Fine-tuning and relation weighting
         lora_r: int = 32,
         lora_alpha: int = 64,
         lora_dropout: float = 0.05,
@@ -137,7 +109,7 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
         Args:
             model_id: Hugging Face base model ID or local path.
             auxiliary_data: Optional labeled ontology expansion records.
-            device: Model device for base-model inference.
+            device: Device for inference (``"cuda"`` or ``"cpu"``). QLoRA requires CUDA.
             train_adapter: Whether to train the relation-weighted QLoRA adapter.
             adapter_path: Optional existing trained adapter directory; skips training.
             output_dir: Directory for adapter and optional training artifacts.
@@ -148,12 +120,12 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
             max_train_samples: Optional training subset for smoke tests.
             max_eval_samples: Optional evaluation subset for training diagnostics.
             max_steps: Optional training steps limit for tests.
-            system_prompt: Custom system instructions. If None, use the default system prompt.
-            construction_prompt: Sequence of construction instruction strings. If None, use the default instructions.
-            allowed_relations: Permitted relation labels. If None, use the default vocabulary.
-            bad_entity_keys: Normalized entity keys rejected during candidate cleaning. If None, use the default keys.
-            fusion_bad_entities: Additional normalized entity keys rejected during fusion. If None, use the default keys.
-            boundary_words: Literal leading words removed during entity cleaning. If None, use the default words.
+            system_prompt: Custom system instructions. ``None`` uses the default system prompt.
+            construction_prompt: Sequence of construction instruction strings. ``None`` uses the default instructions.
+            allowed_relations: Permitted relation labels. ``None`` uses the default vocabulary.
+            bad_entity_keys: Normalized entity keys rejected during candidate cleaning. ``None`` uses the default keys.
+            fusion_bad_entities: Additional normalized entity keys rejected during fusion. ``None`` uses the default keys.
+            boundary_words: Literal leading words removed during entity cleaning. ``None`` uses the default words.
             source_weights: Overrides for the default candidate source weights.
             source_min_scores: Overrides for the default source acceptance thresholds.
             relation_min_scores: Overrides for the default relation acceptance thresholds.
@@ -167,50 +139,110 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
             learning_rate: Learning rate for adapter training.
             num_train_epochs: Number of adapter training epochs.
             relation_weights: Overrides for the default relation-specific sample weights.
-            target_modules: Modules targeted by LoRA adaptation. If None, use the default modules.
+            target_modules: Modules targeted by LoRA adaptation. ``None`` uses the default modules.
             relation_weight_max: Maximum training sample weight.
             train_batch_size: Per-device training batch size. With a batch size of one, normalized sample weighting cancels out.
             eval_batch_size: Per-device evaluation batch size.
             gradient_accumulation_steps: Number of steps accumulated before an optimizer update.
             warmup_ratio: Fraction of training steps used for learning-rate warmup.
             random_state: Random seed for model training and data sampling.
-
         """
         super().__init__()
+
+        # Model and training data
         self.model_id = model_id
         self.auxiliary_data = list(auxiliary_data) if auxiliary_data is not None else None
         self.device = device
+
+        # Adapter and model files
         self.train_adapter = train_adapter
         self.adapter_path = Path(adapter_path) if adapter_path is not None else None
         self._existing_adapter = adapter_path is not None
         self.output_dir = Path(output_dir)
         self.local_files_only = local_files_only
+
+        # Generation limits
         self.max_input_tokens = max_input_tokens
         self.max_output_tokens = max_output_tokens
         self.retry_output_tokens = retry_output_tokens
+
+        # Training and evaluation limits
         self.max_train_samples = max_train_samples
         self.max_eval_samples = max_eval_samples
         self.max_steps = max_steps
-        self.system_prompt = self._system_prompt if system_prompt is None else system_prompt
-        self.construction_prompt = list(self._construction_prompt if construction_prompt is None else construction_prompt)
-        self.allowed_relations = list(self._allowed_relations if allowed_relations is None else allowed_relations)
-        self.bad_entity_keys = set(self._bad_entity_keys if bad_entity_keys is None else bad_entity_keys)
-        self.fusion_bad_entities = set(self._fusion_bad_entities if fusion_bad_entities is None else fusion_bad_entities)
-        self.boundary_words = tuple(self._boundary_words if boundary_words is None else boundary_words)
-        self.source_weights = {**self._source_weights, **(source_weights or {})}
-        self.source_min_scores = {**self._source_min_scores, **(source_min_scores or {})}
-        self.relation_min_scores = {**self._relation_min_scores, **(relation_min_scores or {})}
-        self.relation_caps = {**self._relation_caps, **(relation_caps or {})}
+
+        # Prompts
+        if system_prompt is None:
+            system_prompt = 'Return only valid JSON for the ontology extraction task.'
+        self.system_prompt = system_prompt
+        if construction_prompt is None:
+            construction_prompt = [
+                "You are constructing a primitive ontology from raw text.",
+                "Return only one valid JSON object and no commentary.",
+                "Use exactly this key: primitive-ontology-triples.",
+                "Each triple must be a 3-item array: [subject, relation, object].",
+                "Use only the allowed relations.",
+                "Preserve ontology entity spelling and punctuation when it is meaningful.",
+                "Do not lowercase all entities.",
+                "Create one triple per ontology edge; lists should be expanded into separate triples.",
+                "Include taxonomy, instance typing, definition, equivalence, disjointness, and other primitive relations when supported.",
+            ]
+        self.construction_prompt = list(construction_prompt)
+
+        # Relations and entity cleaning
+        if allowed_relations is None:
+            allowed_relations = [
+                'is-a', 'instance-of', 'is defined by', 'equivalent class', 'disjoint with', 'type', 'exact match', 'tree view', 'part_of', 'has part', 'database_cross_reference', 'see also', 'same as', 'range', 'is_conjugate_base_of',
+                'is_conjugate_acid_of', 'derives from', 'develops_from', 'broader', 'domain', 'located in', 'has role', 'term replaced by', 'positively regulates', 'regulates', 'overlaps', 'ro_0002473', 'ro_0002220',
+            ]
+        self.allowed_relations = list(allowed_relations)
+        if bad_entity_keys is None:
+            bad_entity_keys = {
+                'a', 'an', 'and', 'are', 'as', 'be', 'by', 'for', 'from', 'group', 'groups', 'he', 'her', 'his', 'in', 'including', 'is', 'it', 'its', 'la', 'of', 'or', 'she', 'that', 'the', 'their', 'them', 'these', 'they',
+                'this', 'those', 'type', 'value', 'category', 'categories', 'class', 'classes', 'system', 'systems', 'taxonomy', 'taxonomies', 'domain', 'domains', 'field', 'fields', 'method', 'methods', 'was', 'were', 'which',
+                'who', 'whose', 'with', 'within',
+            }
+        self.bad_entity_keys = set(bad_entity_keys)
+        if fusion_bad_entities is None:
+            fusion_bad_entities = {
+                'a', 'an', 'the', 'this', 'that', 'these', 'those', 'which', 'which itself', 'it', 'its', 'they', 'them', 'one', 'role', 'order', 'realm', 'key', 'structural', 'composition', 'category', 'categories',
+                'class', 'classes', 'group', 'groups', 'system', 'systems',
+            }
+        self.fusion_bad_entities = set(fusion_bad_entities)
+        if boundary_words is None:
+            boundary_words = (
+                'the', 'a', 'an', 'this', 'that', 'these', 'those', 'where', 'when', 'while', 'as', 'in', 'within', 'across', 'among', 'for', 'to', 'of', 'by', 'with', 'including', 'include', 'includes', 'contains',
+                'contain', 'encompasses', 'encompass',
+            )
+        self.boundary_words = tuple(boundary_words)
+
+        # Candidate fusion
+        self.source_weights = {'sft': 1.0, 'graph_completion': 0.92, **(source_weights or {})}
+        self.source_min_scores = {'sft': 0.5, 'graph_completion': 0.86, **(source_min_scores or {})}
+        self.relation_min_scores = {
+            'default': 0.95, 'disjoint with': 0.9, 'equivalent class': 0.9, 'instance-of': 0.7,
+            'is defined by': 0.84, 'is-a': 0.5, 'type': 0.9, **(relation_min_scores or {}),
+        }
+        self.relation_caps = {
+            'default': 4, 'disjoint with': 2, 'equivalent class': 2, 'has part': 4, 'instance-of': 32,
+            'is defined by': 4, 'is-a': 32, 'part_of': 4, 'see also': 4, 'type': 2, **(relation_caps or {}),
+        }
         self.max_triples_per_item = max_triples_per_item
+
+        # Development assignment
         self.dev_ratio = dev_ratio
         self.fold_count = fold_count
+
+        # Fine-tuning and relation weighting
         self.lora_r = lora_r
         self.lora_alpha = lora_alpha
         self.lora_dropout = lora_dropout
         self.learning_rate = learning_rate
         self.num_train_epochs = num_train_epochs
-        self.relation_weights = {**self._relation_weights, **(relation_weights or {})}
-        self.target_modules = list(self._target_modules if target_modules is None else target_modules)
+        self.relation_weights = {'instance-of': 3.0, 'type': 3.0, 'default': 1.0, **(relation_weights or {})}
+        if target_modules is None:
+            target_modules = ['q_proj', 'k_proj', 'v_proj', 'o_proj', 'gate_proj', 'up_proj', 'down_proj']
+        self.target_modules = list(target_modules)
         self.relation_weight_max = relation_weight_max
         self.train_batch_size = train_batch_size
         self.eval_batch_size = eval_batch_size
@@ -218,26 +250,26 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
         self.warmup_ratio = warmup_ratio
         self.random_state = random_state
 
+        # Built by load() and fit()
         self.generator = None
         self.graph_index: Dict[str, Any] = {}
         self.train_rows: List[Dict[str, Any]] = []
         self.training_summary: Dict[str, Any] = {}
         self.inference_log: Dict[str, Any] = {}
 
+    # Model access
     def load(self, model_id: Optional[str] = None, adapter_path: Optional[str] = None) -> None:
         """
         Load a trained adapter or a pretrained model for inference.
 
-        When adapter training is enabled and no adapter is supplied, model
-        initialization is deferred to fit().
+        Optional model and adapter paths override the configured ones. When
+        training a new adapter, loading is deferred to ``fit()``.
+        Adapter inference requires CUDA and an existing adapter directory.
 
-        Args:
-            model_id: Optional Hugging Face model identifier or local path.
-            adapter_path: Optional path to a trained LoRA adapter.
+        Example::
 
-        Raises:
-            RuntimeError: If adapter inference is requested without CUDA.
-            FileNotFoundError: If the adapter directory does not exist.
+            >>> learner = BigDipperAIPrimitiveLearner(train_adapter=False, device="cpu", model_id="Qwen/Qwen2.5-0.5B-Instruct")
+            >>> learner.load()
         """
         if model_id is not None:
             self.model_id = model_id
@@ -346,23 +378,19 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
             raise RuntimeError("Prediction validation failed: " + "; ".join(errors[:10]))
         return predictions
 
+    # Candidate data structures
     @dataclass
     class ParseResult:
-        """
-        Store parsed ontology triples and model-output diagnostics.
-        """
+        """Store parsed ontology triples and model-output diagnostics."""
         rows: List["BigDipperAIPrimitiveLearner.ScoredTriple"]
         hard_error: str = ""
         soft_errors: Tuple[str, ...] = ()
         raw_length: int = 0
         salvaged_count: int = 0
 
-
     @dataclass
     class ScoredTriple:
-        """
-        Represent a candidate ontology edge with its provenance and score.
-        """
+        """Represent a candidate ontology edge with its provenance and score."""
         triple: BigDipperAIPrimitiveLearner.Triple
         source: str
         score: float
@@ -372,13 +400,16 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
 
     def build_construction_prompt(self, item: Dict[str, Any]) -> str:
         """
-        Build the constrained JSON extraction prompt for an ontology construction sample.
+        Build the JSON extraction prompt with the instructions, allowed
+        relations and output schema. The record must contain ``context``.
 
-        Args:
-            item: Ontology construction record with an ID and text context.
+        Example::
 
-        Returns:
-            JSON-encoded prompt with permitted relations and output schema.
+            >>> learner = BigDipperAIPrimitiveLearner()
+            >>> import json
+            >>> prompt = learner.build_construction_prompt({"id": "1", "context": "A dog is an animal."})
+            >>> json.loads(prompt)["context"]
+            'A dog is an animal.'
         """
         schema = {"primitive-ontology-triples": [["subject", "relation", "object"]]}
         instructions = self.construction_prompt
@@ -392,7 +423,6 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
             "context": item["context"],
         }
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-
 
     def _apply_chat_template_json(
         self,
@@ -411,11 +441,10 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
                 pass
         return tokenizer.apply_chat_template(messages, **kwargs)
 
-
+    # Entity normalization and triple parsing
     def _normalize_space(self, text: str) -> str:
         """Collapse repeated whitespace in text."""
         return re.sub(r"\s+", " ", text).strip()
-
 
     def _normalize_key(self, text: str) -> str:
         """Normalize a string to a lowercase comparison key."""
@@ -424,17 +453,14 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
         text = re.sub(r"[^a-z0-9]+", " ", text)
         return self._normalize_space(text)
 
-
     def _compact_key(self, text: str) -> str:
         """Build a compact ASCII comparison key for an entity."""
         return re.sub(r"[^a-z0-9]+", "", text.lower())
-
 
     def _unicode_compact_key(self, text: str) -> str:
         """Build a Unicode-aware alphanumeric comparison key."""
         text = unicodedata.normalize("NFKC", text).casefold()
         return "".join(ch for ch in text if unicodedata.category(ch)[0] in {"L", "N"})
-
 
     def _entity_presence(self, entity: str, context: str) -> float:
         """Score how directly an entity is mentioned in the source context."""
@@ -452,7 +478,6 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
             return 0.58
         return 0.0
 
-
     def _triples_from_item(self, item: Dict[str, Any]) -> List[BigDipperAIPrimitiveLearner.Triple]:
         """Extract well-formed ontology construction ground-truth triples from a record."""
         rows: List[BigDipperAIPrimitiveLearner.Triple] = []
@@ -463,16 +488,13 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
                     rows.append(values)  # type: ignore[arg-type]
         return rows
 
-
     def _serialize_triples(self, triples: Iterable[BigDipperAIPrimitiveLearner.Triple]) -> List[List[str]]:
         """Convert triple tuples to JSON-compatible triple lists."""
         return [[subject, relation, obj] for subject, relation, obj in triples]
 
-
     def _relation_counts(self, triples: Sequence[BigDipperAIPrimitiveLearner.Triple]) -> Dict[str, int]:
         """Count the relation types in a sequence of triples."""
         return dict(Counter(relation for _, relation, _ in triples).most_common())
-
 
     def _clean_entity(self, text: str) -> str:
         """Remove generic boundary text and punctuation from an entity."""
@@ -501,7 +523,6 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
         )
         return re.sub(r"\s+", " ", text).strip(" .,:;[]{}\"'")
 
-
     def _repair_relation(self, relation: str) -> str:
         """Convert common relation aliases to supported relation names."""
         relation = relation.strip()
@@ -521,7 +542,6 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
             "exact_match": "exact match",
         }
         return aliases.get(relation.lower(), relation)
-
 
     def _is_short_symbol_entity(self, entity: str, relation: str, other: str) -> bool:
         """Allow short ontology symbols only in supported contexts."""
@@ -547,7 +567,6 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
                 return True
         return False
 
-
     def _valid_ontology_entity(self, entity: str, allow_short: bool = False) -> bool:
         """Reject empty, generic, or excessively long ontology entities."""
         entity = unicodedata.normalize("NFKC", entity.strip())
@@ -563,7 +582,6 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
         if len(re.findall(r"\S+", entity)) > 20:
             return False
         return True
-
 
     def _clean_candidate_triple(self, triple: BigDipperAIPrimitiveLearner.Triple) -> Optional[BigDipperAIPrimitiveLearner.Triple]:
         """Normalize a triple and reject unsupported relations or entities."""
@@ -582,13 +600,11 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
             return None
         return subject, relation, obj
 
-
     def _entity_meets_compact_min(self, entity: str, minimum: int) -> bool:
         """Check the minimum entity length using Unicode-aware symbols."""
         key = self._unicode_compact_key(entity)
         required = min(minimum, 2) if any(ord(ch) > 127 for ch in key) else minimum
         return len(key) >= required
-
 
     def _coerce_triple(self, row: Any) -> Optional[BigDipperAIPrimitiveLearner.Triple]:
         """Read a candidate triple from list or dictionary output."""
@@ -603,7 +619,6 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
                     obj = "; ".join(str(value).strip() for value in obj if str(value).strip())
                 return str(subject), str(relation), str(obj)
         return None
-
 
     def _repair_truncated_json(self, candidate: str) -> str:
         """Recover a potentially complete JSON prefix from truncated output."""
@@ -620,7 +635,6 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
                 repaired += "}"
             repairs.append(repaired)
         return repairs[0] if repairs else ""
-
 
     def _extract_json_payload(self, text: str) -> Tuple[Any, str]:
         """Locate and parse a JSON object or array in generated text."""
@@ -645,7 +659,6 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
                         last_error = str(repaired_exc)
         return None, last_error
 
-
     def _dedupe_scored(self, rows: Iterable[BigDipperAIPrimitiveLearner.ScoredTriple]) -> List[BigDipperAIPrimitiveLearner.ScoredTriple]:
         """Keep the highest-scoring row for each distinct triple."""
         best: Dict[BigDipperAIPrimitiveLearner.Triple, BigDipperAIPrimitiveLearner.ScoredTriple] = {}
@@ -653,7 +666,6 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
             if row.triple not in best or row.score > best[row.triple].score:
                 best[row.triple] = row
         return list(best.values())
-
 
     def _salvage_model_triples(self, text: str) -> List[BigDipperAIPrimitiveLearner.ScoredTriple]:
         """Recover valid triple arrays when the full JSON cannot be parsed."""
@@ -672,7 +684,6 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
                 rows.append(self.ScoredTriple(cleaned, "sft", 1.0, "model_json_salvage"))
         return self._dedupe_scored(rows)
 
-
     def parse_model_output(self, text: str) -> BigDipperAIPrimitiveLearner.ParseResult:
         """
         Parse and validate model-generated ontology triples.
@@ -680,11 +691,12 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
         This method supports JSON objects and arrays, recovers valid triples
         from truncated JSON responses, and removes invalid and duplicate triples.
 
-        Args:
-            text: Raw text generated by the language model.
+        Example::
 
-        Returns:
-            A ParseResult containing scored triples and parsing diagnostics.
+            >>> learner = BigDipperAIPrimitiveLearner()
+            >>> result = learner.parse_model_output('[["Dog", "is-a", "Animal"]]')
+            >>> [row.triple for row in result.rows]
+            [('Dog', 'is-a', 'Animal')]
         """
         payload, error = self._extract_json_payload(text)
         # Recover individual triple arrays when generation ends mid-object.
@@ -725,7 +737,7 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
             raw_length=len(text),
         )
 
-
+    # Graph completion and candidate fusion
     def _classify_entity_presence(self, triple: BigDipperAIPrimitiveLearner.Triple, context: str) -> str:
         """Classify whether a candidate entity occurs in the source text."""
         subject, _, obj = triple
@@ -737,7 +749,6 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
             return "normalized_text_span"
         return "ontology_prior"
 
-
     def build_graph_completion_candidates(self, item: Dict[str, Any], graph_index: Dict[str, Any], seed_rows: Sequence[BigDipperAIPrimitiveLearner.ScoredTriple]) -> List[BigDipperAIPrimitiveLearner.ScoredTriple]:
         """
         Recover supported self-edges from the ontology construction training graph.
@@ -748,12 +759,20 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
 
         Args:
             item: Input sample containing the source context.
-            graph_index: Training-derived index containing entity surface forms
-                         and triple frequencies.
+            graph_index: Training-derived index containing entity surface forms and triple frequencies.
             seed_rows: Scored triples used to identify relevant entities. May be empty.
 
         Returns:
             List of deduplicated scored graph-completion candidates.
+
+        Example::
+
+            >>> learner = BigDipperAIPrimitiveLearner()
+            >>> index = learner.build_graph_index([
+            ...     {"primitive-ontology-triples": [["water", "instance-of", "water"]]}])
+            >>> rows = learner.build_graph_completion_candidates({"context": "water"}, index, [])
+            >>> [row.triple for row in rows]
+            [('water', 'instance-of', 'water')]
         """
         context = item["context"]
         entities = set()
@@ -767,6 +786,7 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
                 form = str(form)
                 if len(form) >= 3 and form.lower() in lowered:
                     present.append(form)
+        # Prefer longer entity mentions when limiting text-derived candidates.
         present = sorted(set(present), key=lambda value: (-len(value), value.lower()))[:16]
         entities.update(present)
         entity_keys = {self._compact_key(entity) for entity in entities}
@@ -794,12 +814,10 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
                 )
         return self._dedupe_scored(rows)
 
-
     def _presence_bonus(self, triple: BigDipperAIPrimitiveLearner.Triple, context: str) -> float:
         """Assign a small score bonus for entities found in the text."""
         subject, _, obj = triple
         return 0.04 * self._entity_presence(subject, context) + 0.04 * self._entity_presence(obj, context)
-
 
     def _relation_rank_key(self, row: BigDipperAIPrimitiveLearner.ScoredTriple) -> Tuple[float, float]:
         """Rank candidates using relation and entity-presence priorities."""
@@ -817,7 +835,6 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
         }.get(row.entity_presence, 0.0)
         return row.score + priority + presence, row.score
 
-
     def fuse_candidates(self, item: Dict[str, Any], rows: Sequence[BigDipperAIPrimitiveLearner.ScoredTriple]) -> Tuple[List[BigDipperAIPrimitiveLearner.Triple], List[Dict[str, Any]]]:
         """
         Fuse candidate triples from model predictions and graph completion.
@@ -834,6 +851,14 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
         Returns:
             A tuple containing accepted ontology triples and diagnostic records
             with candidate scores, evidence, and rejection counts.
+
+        Example::
+
+            >>> learner = BigDipperAIPrimitiveLearner()
+            >>> rows = learner.parse_model_output('[["dog", "is-a", "animal"]]').rows
+            >>> triples, diagnostics = learner.fuse_candidates({"context": "dog is an animal"}, rows)
+            >>> triples
+            [('dog', 'is-a', 'animal')]
         """
         # Apply source-specific thresholds before selecting the strongest triple.
         best: Dict[BigDipperAIPrimitiveLearner.Triple, BigDipperAIPrimitiveLearner.ScoredTriple] = {}
@@ -891,7 +916,6 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
         log_rows.append({"diagnostics": {"rejected": dict(rejected), "candidate_count": len(rows)}})
         return [row.triple for row in accepted], log_rows
 
-
     def _prediction_payload(
         self,
         items: Sequence[Dict[str, Any]],
@@ -906,18 +930,20 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
             for item in items
         ]
 
-
+    # Prediction validation
     def validate_predictions(self, payload: Any, expected_ids: Optional[Sequence[str]] = None, require_order: bool = True) -> List[str]:
         """
-        Validate prediction structure, output IDs, and permitted relations.
+        Check prediction structure, permitted relations and optional expected IDs.
+        With ``require_order=True``, IDs must match their expected order.
+        Returns a list of structural errors, or an empty list if valid.
 
-        Args:
-            payload: Generated prediction dictionaries.
-            expected_ids: Optional expected sample IDs.
-            require_order: Whether predicted IDs must preserve input order.
+        Example::
 
-        Returns:
-            Structural validation errors, or an empty list if none are found.
+            >>> learner = BigDipperAIPrimitiveLearner()
+            >>> learner.validate_predictions([
+            ...     {"id": "1", "primitive-ontology-triples": [["dog", "is-a", "animal"]]}],
+            ...     expected_ids=["1"])
+            []
         """
         if not isinstance(payload, list):
             return ["payload is not a list"]
@@ -964,6 +990,7 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
                 errors.append("prediction ids are not in expected order")
         return errors
 
+    # Preparation of training records
     def _stable_dev_split(self, item_id: str) -> str:
         """Assign the deterministic hash-based development split to an ontology construction sample."""
         digest = hashlib.md5(f"development:{item_id}".encode("utf-8")).hexdigest()
@@ -1026,21 +1053,22 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
 
     def prepare_expansion_supervision(self, items: Sequence[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """
-        Prepare auxiliary ontology construction training examples from labeled
-        ontology expansion records.
+        Convert labeled expansion records to auxiliary construction training
+        rows by merging seed and extended triples, removing duplicates and
+        filtering unsupported relations.
 
-        This method merges initial and extended ontology triples, removes
-        duplicates, and filters unsupported relations before converting the
-        records into supervised training examples.
+        Returns the training rows and metadata on retained and discarded triples.
 
-        Args:
-            items: Labeled expansion records containing an ID, textual context,
-                   initial ontology triples, and extended ontology triples.
+        Example::
 
-        Returns:
-            A tuple containing auxiliary training records and metadata describing
-            retained relations, discarded relations, duplicate triples, and
-            empty training targets.
+            >>> learner = BigDipperAIPrimitiveLearner()
+            >>> sample = {"id": "1", "context": "A dog is an animal.",
+            ...           "initial-primitive-ontology-triples": [],
+            ...           "extended-primitive-ontology-triples": [["dog", "is-a", "animal"]]}
+            >>> rows, metadata = learner.prepare_expansion_supervision([sample])
+            >>> import json
+            >>> json.loads(rows[0]["target_json"])
+            {'primitive-ontology-triples': [['dog', 'is-a', 'animal']]}
         """
         rows = []
         dropped_relations: Counter[str] = Counter()
@@ -1093,21 +1121,19 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
         }
         return rows, metadata
 
-
+    # Training graph index
     def build_graph_index(self, items: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         """
-        Build a graph index from labeled ontology construction records.
+        Index labeled construction records by triple frequency and entity
+        surface forms for graph completion.
 
-        This method counts triple occurrences and groups entity surface forms
-        by their normalized keys. The resulting index provides training-derived
-        evidence for graph completion.
+        Example::
 
-        Args:
-            items: Labeled construction records containing reference ontology triples.
-
-        Returns:
-            Dictionary containing the number of indexed records, triple
-            frequencies, and entity surface forms with their occurrence counts.
+            >>> learner = BigDipperAIPrimitiveLearner()
+            >>> index = learner.build_graph_index([
+            ...     {"primitive-ontology-triples": [["dog", "is-a", "animal"]]}])
+            >>> index["triple_counts"]
+            [{'subject': 'dog', 'relation': 'is-a', 'object': 'animal', 'count': 1}]
         """
         triple_counts: Counter[BigDipperAIPrimitiveLearner.Triple] = Counter()
         entity_forms: Dict[str, Counter[str]] = defaultdict(Counter)
@@ -1128,7 +1154,7 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
             },
         }
 
-
+    # Relation-weighted fine-tuning
     def _relation_counts_from_target(self, target_json: str) -> Dict[str, int]:
         """Count relation labels from the serialized training target."""
         counts: Dict[str, int] = {}
@@ -1157,8 +1183,8 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
             count * self.relation_weights.get(relation, self.relation_weights["default"])
             for relation, count in clean_counts.items()
         )
+        # Average the relation weights within each training record and cap the result.
         return min(self.relation_weight_max, max(1.0, weighted / total))
-
 
     class _CausalJsonCollator:
         """Pad causal-language-model examples and their sample weights."""
@@ -1276,6 +1302,7 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
             raise ValueError("Training and evaluation data must both contain at least one row")
 
         def tokenize(row: Dict[str, Any], is_eval: bool) -> Dict[str, Any]:
+            """Tokenize a training row and mask prompt tokens."""
             messages = [
                 {"role": "system", "content": self.system_prompt},
                 {"role": "user", "content": row["prompt"]},
@@ -1339,6 +1366,7 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
         # Scale per-example causal losses using the configured relation weights.
         class WeightedCausalTrainer(Trainer):
             def compute_loss(self, model: Any, inputs: Dict[str, Any], return_outputs: bool = False, **kwargs: Any) -> Any:
+                """Compute the normalized relation-weighted causal loss."""
                 sample_weight = inputs.pop("sample_weight", None)
                 labels = inputs.pop("labels")
                 outputs = model(**inputs)
@@ -1368,6 +1396,7 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
             data_collator=self._CausalJsonCollator(tokenizer.pad_token_id),
         )
         adapter_dir.mkdir(parents=True, exist_ok=True)
+        # Resume from the latest checkpoint if training was interrupted.
         resume = self._resolve_resume_checkpoint(adapter_dir)
         train_result = trainer.train(resume_from_checkpoint=resume)
         trainer.save_model(str(adapter_dir))
@@ -1381,7 +1410,7 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
             "training_loss": float(train_result.training_loss),
         }
 
-
+    # Adapter inference
     class _AdapterGenerator:
         """Load a fine-tuned 4-bit QLoRA adapter for ontology inference."""
         def __init__(self, learner: "BigDipperAIPrimitiveLearner", base_model: str, adapter_dir: Path, local_files_only: bool = False) -> None:
@@ -1448,7 +1477,7 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
             generated = output_ids[0][inputs.input_ids.shape[1] :]
             return self.tokenizer.decode(generated, skip_special_tokens=True).strip()
 
-
+    # Prediction and diagnostics
     def _attempt_record(self, attempt: int, result: Any) -> Dict[str, Any]:
         """Summarize one JSON parsing attempt for inference logs."""
         return {
@@ -1471,7 +1500,6 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
         rows.extend(self.build_graph_completion_candidates(item, graph_index, parse_result.rows))
         triples, accepted_log = self.fuse_candidates(item, rows)
         return rows, triples, accepted_log
-
 
     def _predict_items(
         self,
@@ -1547,7 +1575,6 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
             "summary": self._summarize_logs(logs),
         }
 
-
     def _summarize_logs(self, logs: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         """Aggregate generation, parsing, and triple-count diagnostics."""
         if not logs:
@@ -1573,7 +1600,6 @@ class BigDipperAIPrimitiveLearner(PrimitiveOntologyLearner):
             "final_triples_distribution": dict(sorted(Counter(counts).items())),
             "source_counts": dict(sources.most_common()),
         }
-
 
     # Use the same prompt and greedy decoding for base-model inference.
     class _BaseGenerator:

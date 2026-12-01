@@ -4,7 +4,7 @@ BigDipperAI Learner
 
 .. sidebar:: BigDipperAI Learner Example
 
-   * Ontology Construction: `llm_learner_bigdipperai_construction.py <https://github.com/sciknoworg/OntoLearner/blob/dev/examples/llm_learner_bigdipperai_construction.py>`_
+   * Ontology Construction: `llm_learner_bigdipperai_construction.py <https://github.com/sciknoworg/OntoLearner/blob/dev/examples/primitive/llm_learner_bigdipperai_construction.py>`_
 
 
 The **BigDipperAI** team participated in the LLMs4OL 2026 Challenge, addressing **Ontology Construction** (Flagship Task A). Their approach combines schema-aligned auxiliary supervision, relation-aware weighted four-bit QLoRA, and structured ontology triple generation. The system fine-tunes ``Qwen3-8B`` using ontology construction data supplemented with Ontology Expansion (Reuse Task B) training records converted into a common schema. During inference, the model generates primitive ontology triples directly from unstructured text, followed by deterministic output recovery, training-supported graph completion, candidate selection, and structural validation.
@@ -46,7 +46,7 @@ Data Preparation
 Loading Ontological Data
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-The example uses the FOAF ontology as a running example. Its taxonomic relations are split into training and test sets before synthetic documents are generated.
+The examples use FOAF, a small ontology. We keep its taxonomic relations for compact synthetic documents, then split the ontology before generating the train and test documents.
 
 .. code-block:: python
 
@@ -72,7 +72,7 @@ The example uses the FOAF ontology as a running example. Its taxonomic relations
 Generating Documents
 ~~~~~~~~~~~~~~~~~~~~
 
-Use ``SyntheticGenerator`` for the two ontology partitions. In this example, synthetic-data extraction uses ``gpt-4o-mini`` through an API, while BigDipperAI uses ``Qwen3-8B`` locally for ontology construction.
+Use ``SyntheticGenerator`` for the two ontology partitions. In this example, synthetic-data extraction uses ``gpt-4o-mini`` through an API. Fill in your keys directly in the script, and do not commit them.
 
 .. code-block:: python
 
@@ -80,7 +80,9 @@ Use ``SyntheticGenerator`` for the two ontology partitions. In this example, syn
    from ontolearner.text2onto import SyntheticGenerator, SyntheticDataPreprocessor
 
    # Configure the synthetic document generator
-   api_key = = "OPENAI_API_KEY"
+   api_key = ""   # OpenAI API key
+   hf_token = ""  # Hugging Face token, if the model needs one
+
    generator = SyntheticGenerator(
        model_id="Qwen/Qwen2.5-0.5B-Instruct",
        token="hf_token",
@@ -125,7 +127,7 @@ For Ontology Construction, preprocess the generated documents into labeled sampl
 
    * See the `Text2Onto Construction Example <https://github.com/sciknoworg/OntoLearner/blob/dev/examples/text2onto_construction.py>`_ for the complete data preparation workflow.
    * Optional auxiliary training samples can be prepared with the `Text2Onto Expansion Example <https://github.com/sciknoworg/OntoLearner/blob/dev/examples/text2onto_expansion.py>`_.
-   * Consider using a different ontology to diversify training examples and avoid overlap with the construction data.
+   * Consider using a different ontology to diversify fine-tuning training examples and avoid overlap with the construction data.
 
 Ontology Construction
 ---------------------
@@ -186,7 +188,7 @@ Alternatively, use ``LearnerPipeline`` to fit, predict, and evaluate Ontology Co
    # Initialize the pipeline
    pipeline = LearnerPipeline(
        llm=learner,
-       llm_id=learner.model_id,
+       llm_id=learner.model_id, # label for bookkeeping
    )
 
    # Train, predict, and evaluate
