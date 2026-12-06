@@ -44,7 +44,7 @@ learner = XuanJiFSLearner(
     model_id="gpt-5.4",
     api_key=api_key,
     base_url=None,  # another OpenAI-compatible endpoint, if needed
-    adaptive_few_shot=True,  # pick the most similar training documents as examples for each document
+    retrieve_similar_examples=True,  # show each document its most similar training documents as examples
 )
 
 # 5) Build pipeline
