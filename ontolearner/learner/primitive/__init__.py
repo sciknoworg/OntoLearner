@@ -16,3 +16,4 @@ from .laboroai import LaboroAIPrimitiveLearner
 from .xuanji import XuanJiFSLearner
 from .hybridsquared import HybridAISquaredZSLearner, HybridAISquaredPerRelationLearner, HybridAISquaredSFTLearner
 from .vul337 import VUL337ZSLearner, VUL337FSLearner
+from .ellmo import ELLMoHybridLearner, ELLMoPipelineLearner
