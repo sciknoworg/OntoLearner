@@ -17,3 +17,4 @@ from .rwthdbis import RWTHDBISSFTLearner
 from .sbunlp import SBUNLPFewShotLearner
 from .skhnlp import SKHNLPSequentialFTLearner, SKHNLPZSLearner
 from .voltiq import VoltIQTaxonomyLearner
+from .genuineknowledge import GenuineKnowledgeBaseTaxonomyLearner, GenuineKnowledgeSingleShotLearner, GenuineKnowledgeHybridLearner

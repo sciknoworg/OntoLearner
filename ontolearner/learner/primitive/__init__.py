@@ -16,3 +16,4 @@
 from .proteam import ProTeamPrimitiveLearner
 from .bigdipperai import BigDipperAIPrimitiveLearner
 from .voltiq import VoltIQPrimitiveLearner
+from .genuineknowledge import GenuineKnowledgePrimitiveLearner

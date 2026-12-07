@@ -105,3 +105,27 @@ VoltIQTaxonomyLearner
    :members:
    :undoc-members:
    :show-inheritance:
+
+GenuineKnowledgePrimitiveLearner
+--------------------------------
+.. autoclass:: ontolearner.learner.primitive.genuineknowledge.GenuineKnowledgePrimitiveLearner
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+GenuineKnowledgeTaxonomyLearner
+--------------------------------
+.. autoclass:: ontolearner.learner.taxonomy_discovery.genuineknowledge.GenuineKnowledgeBaseTaxonomyLearner
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. autoclass:: ontolearner.learner.taxonomy_discovery.genuineknowledge.GenuineKnowledgeSingleShotLearner
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. autoclass:: ontolearner.learner.taxonomy_discovery.genuineknowledge.GenuineKnowledgeHybridLearner
+   :members:
+   :undoc-members:
+   :show-inheritance:
