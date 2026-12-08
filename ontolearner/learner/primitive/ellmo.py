@@ -39,7 +39,7 @@ from ...base import PrimitiveOntologyLearner
 
 class ELLMoHybridLearner(PrimitiveOntologyLearner):
     """
-    ELLMo's hybrid method: builds an ontology from text (LLMs4OL 2026, Task A).
+    Hybrid method: builds an ontology from text.
 
     For each document it does five steps:
 
@@ -100,12 +100,11 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
     ) -> None:
         """
         Args:
-            model_id: Name of the chat model. The team used ``google/gemma-4-31B-it`` on their own vLLM server.
-            api_key: Key for the model's API. ``None`` reads the ``OPENAI_API_KEY`` environment variable. A vLLM server
-                (``base_url``) needs no key.
+            model_id: Name of the chat model.
+            api_key: Key for the model's API.
             base_url: Address of an OpenAI-compatible server, such as vLLM. ``None`` uses OpenAI.
             temperature: Randomness of the answers; 0 gives the same answer every time. ``None`` keeps the server's
-                default, as the team did.
+                default.
             request_timeout: Seconds to wait for one answer.
             max_request_attempts: How often a failed request is tried before the error is raised.
             max_concurrent_requests: How many documents are sent to the LLM at the same time in step 3.
@@ -114,7 +113,7 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
                 these words, so ``bowl`` and ``of rice`` become ``bowl of rice``.
             add_all_nouns: Also use every single noun as a candidate.
             add_all_proper_nouns: Together with ``add_all_nouns``, also use every single name.
-            non_entity_words: Words that are never entities, such as pronouns. ``None`` uses the team's list.
+            non_entity_words: Words that are never entities, such as pronouns. ``None`` uses the default list.
             leading_words_to_strip: Words removed from the start of a candidate, such as ``the``.
             min_entity_length: Candidates shorter than this many characters are dropped.
             conjunction_to_split: A candidate ``A and B`` is split into ``A`` and ``B`` when both appear in the text.
@@ -123,11 +122,11 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
             trust_remote_code: Let the embedding model run its own code (the default nomic model needs this).
             hdbscan_min_cluster_size: Smallest number of terms that HDBSCAN reports as a group.
             hdbscan_min_samples: How many close neighbours a term needs to be the centre of a group.
-            relations: Relations the LLM may use in step 5. ``None`` uses the team's ten.
+            relations: Relations the LLM may use in step 5. ``None`` uses the default ten.
             entity_cleaning_prompt_template: Prompt of step 3; it can use ``{text}`` and ``{entities}``. ``None`` uses
-                the team's prompt.
+                the default prompt.
             relation_system_prompt_template: Instructions of step 5; it can use ``{relations}``. ``None`` uses the
-                team's prompt.
+                default prompt.
             relation_user_prompt_template: Request of step 5; it can use ``{retry_instruction}``, ``{clusters}`` and
                 ``{text}``.
             format_retry_instruction: Added to the request when the answer was not a Python list; the LLM then gets one
@@ -311,7 +310,7 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
         self.nlp = spacy.load(self.spacy_model)
         self.embedding_model = SentenceTransformer(self.embedding_model_id, device=self.device,
                                                    trust_remote_code=self.trust_remote_code)
-        # A vLLM server ignores the key, so any value works there (the submission used "anything").
+        # A vLLM server ignores the key, so any value works there.
         api_key = self.api_key or os.getenv("OPENAI_API_KEY") or ("anything" if self.base_url else None)
         if not api_key:
             raise EnvironmentError(f"No API key for '{self.model_id}': pass api_key=... or base_url=....")
@@ -339,7 +338,7 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
 
     def _ontology_expansion(self, data: Any, test: bool = False) -> Optional[Any]:
         """Not supported: the hybrid method addresses ontology construction only."""
-        raise NotImplementedError(f"{type(self).__name__} supports ontology construction only (LLMs4OL 2026 Task A).")
+        raise NotImplementedError(f"{type(self).__name__} supports ontology construction only.")
 
     def _predict(self, data: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Find, clean and relate the entities of every record."""
@@ -351,14 +350,14 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
             entities = list(pool.map(self.refine_entities, candidates, texts))
         predictions = []
         for sample, found in tqdm(list(zip(data, entities)), desc="ELLMo hybrid"):
-            # The relation step sees the whole context, without literal "\n" sequences (as in the submission).
+            # The relation step sees the whole context, without literal "\n" sequences.
             context = sample.get("context", "").replace("\\n", "")
             triples = self.relate_entities(self.cluster_entities(found), context, found) if len(found) > 1 else []
             predictions.append({"id": sample["id"], self.construction_target: triples})
         return predictions
 
     def _content(self, context: str) -> str:
-        """Return the text after ``Content:`` (the challenge format), or the whole context if there is none."""
+        """Return the text after ``Content:`` (the record format), or the whole context if there is none."""
         match = re.search(r"(?is)\bcontent\s*:\s*(.*)\Z", context)
         return match.group(1).lstrip() if match else context
 
@@ -385,7 +384,7 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
         if self.add_all_nouns:
             kinds = {"NOUN", "PROPN"} if self.add_all_proper_nouns else {"NOUN"}
             candidates = candidates.union(token for token in doc if token.pos_ in kinds)
-        # The submission takes them in set order, which changes between runs; text order keeps prompts repeatable.
+        # Text order, not set order (which changes between runs), keeps the prompts repeatable.
         return [c.text for c in sorted(candidates, key=lambda c: (c.idx, c.idx + len(c.text)) if hasattr(c, "idx")
                                        else (c.start_char, c.end_char))]
 
@@ -480,9 +479,9 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
         try:
             parsed = json.loads(answer)
         except json.JSONDecodeError:
-            return list(candidates)  # not JSON: keep the candidates, as the submission does
+            return list(candidates)  # not JSON: keep the candidates
         if not isinstance(parsed, dict) or not isinstance(parsed.get("entities"), list):
-            return list(candidates)  # the submission fails on such answers
+            return list(candidates)  # not the expected shape: keep the candidates
         return [e.text if hasattr(e, "text") else str(e) for e in parsed["entities"]]
 
     def cluster_entities(self, entities: List[str]) -> Dict[str, List[str]]:
@@ -524,7 +523,7 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
             relations="[" + ",\n    ".join(f'"{relation}"' for relation in self.relations) + "]")
         user_prompt = self.relation_user_prompt_template.format(
             retry_instruction=retry_instruction, clusters=clusters, text=text)
-        # The instructions go in an assistant message, as in the submission.
+        # The instructions go in an assistant message.
         answer = self._chat([{"role": "assistant", "content": system_prompt}, {"role": "user", "content": user_prompt}])
         try:
             return ast.literal_eval(answer)
@@ -536,7 +535,7 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
 
 class ELLMoPipelineLearner(PrimitiveOntologyLearner):
     """
-    ELLMo's LLM pipeline: builds (Task A) or extends (Task B) an ontology from text (LLMs4OL 2026).
+    LLM pipeline: builds or extends an ontology from text.
 
     For each document it does four steps:
 
@@ -610,7 +609,7 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
         work_dir: Optional[str] = None,
         verbose: bool = False,
         include_seed_triples_in_output: bool = False,
-        # Training of the relation classifiers (the submission's train_schemas_taskb.py settings)
+        # Training of the relation classifiers
         classifier_request_timeout: float = 12000.0,
         classifier_random_seed: int = 42,
         classifier_train_fraction: float = 0.7,
@@ -654,8 +653,7 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
     ) -> None:
         """
         Args:
-            model_id: Name of the chat model used by every step. The team used ``google/gemma-4-31B-it`` on their own
-                vLLM server.
+            model_id: Name of the chat model used by every step.
             api_key: Key for the model's API. ``None`` reads the ``OPENAI_API_KEY`` environment variable. A vLLM server
                 (``base_url``) needs no key.
             base_url: Address of an OpenAI-compatible server, such as vLLM. ``None`` uses OpenAI.
@@ -669,7 +667,7 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
             predict_non_taxonomic: Run step 4 (and train it in ``fit``). It is skipped when the training triples have no
                 relation other than ``is-a`` and ``instance-of``.
             term_type_chain_of_thought: In step 1, let the LLM reason before it lists the terms and types.
-            term_type_program_path: A saved DSPy program to use in step 1 instead of the team's.
+            term_type_program_path: A saved DSPy program to use in step 1 instead of the default.
             extract_terms_types: Extension only: ask the LLM for terms and types in step 1. ``False`` uses only the
                 record's own terms and types.
             merge_seed_terms_types: Extension only: keep the record's own terms and types next to the LLM's.
@@ -684,8 +682,8 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
             keep_known_is_a: Extension only: also return is-a triples that are already known.
             non_taxonomic_relations: Relations that step 4 learns and predicts. ``None`` takes every relation of the
                 training triples except ``is-a`` and ``instance-of``.
-            embedding_model_id: Embedding model at the same server, used by step 4. The team used all-MiniLM-L6-v2; on
-                OpenAI use, for example, ``text-embedding-3-small``.
+            embedding_model_id: Embedding model at the same server, used by step 4. On OpenAI use, for example,
+                ``text-embedding-3-small``.
             enable_thinking: Let the model reason while step 4 trains (an option of vLLM). Use ``None`` with OpenAI,
                 which does not accept vLLM options.
             relation_annotation_mode: How step 4 describes entities it did not see in training: ``"deterministic"``
@@ -743,9 +741,9 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
             min_probability_threshold: Lowest decision threshold a relation can get.
             prompt_templates: Prompts to replace, by name; ``learner.prompt_templates`` shows all 14. The step 2 and 3
                 prompts can use ``{text}``, ``{terms}``, ``{types}`` and ``{known_links}``.
-            construction_target: Record field holding the triples of a document (Task A).
-            expansion_target: Record field holding the triples to add (Task B).
-            initial_key: Record field holding the known triples (Task B).
+            construction_target: Record field holding the triples of a document (construction).
+            expansion_target: Record field holding the triples to add (expansion).
+            initial_key: Record field holding the known triples (expansion).
         """
         super().__init__()
         self.model_id = model_id
@@ -834,7 +832,7 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
         self.expansion_target = expansion_target
         self.initial_key = initial_key
 
-        # Prompts: the submission's (see _default_prompt_templates); prompt_templates={name: text} replaces one.
+        # Prompts: the defaults (see _default_prompt_templates); prompt_templates={name: text} replaces one.
         defaults = self._default_prompt_templates()
         unknown = sorted(set(prompt_templates or {}) - set(defaults))
         if unknown:
@@ -847,7 +845,7 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
 
         self.client = None
         self.term_type_lm = None
-        self._relation_settings: Dict[str, Any] = {}  # set by fit (the submission's names)
+        self._relation_settings: Dict[str, Any] = {}  # set by fit
         self._relation_api_client = None
         self.trained_relations: List[str] = []
         self._model_dir: Optional[str] = None
@@ -882,7 +880,7 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
         import dspy
         from openai import OpenAI
 
-        # A vLLM server ignores the key, so any value works there (the submission used "anything").
+        # A vLLM server ignores the key, so any value works there.
         api_key = self.api_key or os.getenv("OPENAI_API_KEY") or ("anything" if self.base_url else None)
         if not api_key:
             raise EnvironmentError(f"No API key for '{self.model_id}': pass api_key=... or base_url=....")
@@ -930,7 +928,7 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
 
     def _relation_config(self, name: str) -> Dict[str, Any]:
         """Return the classifier settings, with the learner's model, endpoint and paths."""
-        config = {submission_name: getattr(self, argument) for argument, submission_name in (
+        config = {setting_name: getattr(self, argument) for argument, setting_name in (
             ("classifier_request_timeout", "timeout"),
             ("classifier_random_seed", "random_seed"),
             ("classifier_train_fraction", "train_frac"),
@@ -1128,7 +1126,7 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
     # ---- Step 1: terms and types (DSPy) ----
 
     def _term_type_program(self, expansion: bool) -> Any:
-        """Build the DSPy program of the term/type step (the submission's signature)."""
+        """Build the DSPy program of the term/type step."""
         import dspy
 
         both = "labels that function as both terms and types"
@@ -1355,7 +1353,7 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
             return json.loads(stripped)
         except json.JSONDecodeError:
             pass
-        stripped = self._strip_fence(stripped)  # the submission strips the fence again before searching
+        stripped = self._strip_fence(stripped)  # strip a second fence, if any, before searching
         for opening, closing in (("[", "]"), ("{", "}")):
             start = stripped.find(opening)
             if start == -1:
@@ -1462,8 +1460,7 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
         """
         Step 4 for records: return each record's non-taxonomic triples.
 
-        Give it records from ``extract_terms_and_types``. The entities of all records are classified together (as
-        the team did), and each record gets the triples whose two entities it contains. For extension, triples that
+        Give it records from ``extract_terms_and_types``. The entities of all records are classified together, and each record gets the triples whose two entities it contains. For extension, triples that
         are already known are left out.
         """
         if not self.predict_non_taxonomic or not self.trained_relations:
@@ -1508,7 +1505,7 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
         return [[row["head"], row["relation"], row["tail"]] for row in rows]
 
     def _default_prompt_templates(self) -> Dict[str, str]:
-        """Return the submission's prompts, by name."""
+        """Return the default prompts, by name."""
         return {
             "term_type_instructions": """Extract ontology terms and types from scientific text.
 
@@ -1756,7 +1753,7 @@ Rules:
         return state
 
     def _build_feature_tables(self):
-        """Build the submission's tables of pair features (names, families and tags)."""
+        """Build the tables of pair features (names, families and tags)."""
 
 
         # ============================================================
@@ -2804,7 +2801,7 @@ Terms:
             {"role": "user", "content": prompt}
         ]
 
-        # JSON schema of the answer (the submission built it from pydantic models).
+        # JSON schema of the answer.
         schema = {'$defs': {'TermGuessRecord': {'properties': {'original_label': {'title': 'Original Label',
                                                                                   'type': 'string'},
                                                                'guessed_aliases': {'items': {'type': 'string'},
@@ -4395,8 +4392,8 @@ Return valid JSON with exactly this structure:
 
       llm:
         Use the same enrichment/grounding pipeline as training for all missing
-        entities. Existing inference cache is reused unless --force-reannotate
-        is supplied.
+        entities. Existing inference cache is reused unless force_reannotate
+        is set.
     """
 
         os.makedirs(cache_dir, exist_ok=True)
@@ -5299,10 +5296,7 @@ Return valid JSON with exactly this structure:
         max_token_bucket_size: int = 2000,
         max_cross_bucket_product: int = 500000,
     ) -> None:
-        """Classify the pairs of ``entities`` for each relation and write the rows to ``out`` (JSON lines).
-
-        The submission's ``infer_schemas_taskb.py`` main, with its command-line options as arguments.
-        """
+        """Classify the pairs of ``entities`` for each relation and write the rows to ``out`` (JSON lines)."""
         seen, entity_list = set(), []
         for i, x in enumerate(entities):  # as read_flat_string_list: normalised, unique, non-empty
             if not isinstance(x, str):

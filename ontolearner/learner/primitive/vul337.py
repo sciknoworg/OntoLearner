@@ -11,7 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from __future__ import annotations
 
 import copy
 import functools
@@ -51,7 +50,7 @@ class VUL337FSLearner(PrimitiveOntologyLearner):
     4. ``revise_graph``: check and correct that graph, with similar training documents as examples.
 
     It is few-shot: ``fit`` keeps the training records, which the steps use as examples; nothing is trained.
-    ``predict`` runs the four steps. The steps, their prompts and their settings are the team's.
+    ``predict`` runs the four steps.
 
     Example::
 

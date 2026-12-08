@@ -33,7 +33,7 @@ from ...base import AutoLearner
 
 class ELLMoZSLearner(AutoLearner):
     """
-    ELLMo's zero-shot (direct) prompting: an LLM finds the is-a links among a list of types (LLMs4OL 2026, Task C).
+    Zero-shot (direct) prompting: an LLM finds the is-a links among a list of types.
 
     The LLM gets all test types as a numbered list and answers with a 0/1 matrix, where row ``r`` and
     column ``c`` hold 1 when type ``r`` is-a type ``c``. Two other ways of asking can be switched on:
@@ -75,13 +75,13 @@ class ELLMoZSLearner(AutoLearner):
     ):
         """
         Args:
-            model_id: Name of the chat model. The team used ``google/gemma-4-31B-it`` on their own vLLM server.
+            model_id: Name of the chat model.
             api_key: Key for the model's API. ``None`` reads the ``OPENAI_API_KEY`` environment variable. A vLLM
                 server (``base_url``) needs no key.
             base_url: Address of an OpenAI-compatible server, such as vLLM. ``None`` uses OpenAI.
             temperature: Randomness of the answers; 0 gives the same answer every time. ``None`` leaves it to the
                 server (some models, such as gpt-5.5, accept no temperature).
-            max_new_tokens: Longest answer, in tokens. A matrix for many types is long, so the team allowed
+            max_new_tokens: Longest answer, in tokens. A matrix for many types is long, so the default allows
                 120000; OpenAI models accept less (16384 for gpt-4o-mini). ``None`` keeps the server's default.
             request_timeout: Seconds to wait for one answer.
             max_request_retries: How often a request that failed for a passing reason (rate limit, server error,
@@ -92,13 +92,13 @@ class ELLMoZSLearner(AutoLearner):
                 is much shorter when there are many types.
             ask_row_by_row: Send one request per type, asking only for its parents, instead of one request for
                 all types.
-            use_batch_api: Send the request through OpenAI's Batch API, as the team did first; if that fails,
-                the request is sent directly. Batch results can take hours.
+            use_batch_api: Send the request through OpenAI's Batch API first; if that fails, the request is sent
+                directly. Batch results can take hours.
             batch_timeout_seconds: How long to wait for a batch before sending the request directly.
             batch_poll_interval_seconds: Seconds between checks of the batch's status.
-            system_prompt: Instructions sent with every request. ``None`` uses the team's.
+            system_prompt: Instructions sent with every request. ``None`` uses the default instructions.
             matrix_prompt_template: Prompt that asks for the matrix; it can use ``{entity_count}`` and
-                ``{numbered_entities}``. ``None`` uses the team's prompt.
+                ``{numbered_entities}``. ``None`` uses the default prompt.
             triples_prompt_template: Prompt that asks for triples (``ask_for_triples``), with the same
                 placeholders.
             row_prompt_template: Prompt that asks for one matrix row (``ask_row_by_row``); it can also use
@@ -306,7 +306,7 @@ Entities (1..{entity_count}):
         """
         Find the is-a links among ``types`` and return them as ``{"parent": ..., "child": ...}`` dicts.
 
-        The types are sorted (as the team did) and sent to the LLM in one request, or one request per type
+        The types are sorted and sent to the LLM in one request, or one request per type
         with ``ask_row_by_row``.
         """
         if self.client is None:
@@ -321,7 +321,7 @@ Entities (1..{entity_count}):
                 try:
                     edges |= self._parse_edges(answer, entities, child_index)
                 except Exception:
-                    pass  # the team's run stopped here; an unreadable row gives no links instead
+                    pass  # an unreadable row gives no links
         else:
             prompt = self.build_prompt(entities)
             answer = self._ask_with_batch_api(prompt) if self.use_batch_api else None
@@ -363,7 +363,7 @@ Entities (1..{entity_count}):
                 attempt += 1
 
     def _is_passing_error(self, error: Exception) -> bool:
-        """Tell whether an error may pass when the request is sent again (the team's list of signs)."""
+        """Tell whether an error may pass when the request is sent again."""
         message, kind = str(error).lower(), type(error).__name__.lower()
         signs = ("429", "rate limit", "no deployments available", "try again", "500", "502", "503", "504",
                  "gateway time-out", "gateway timeout", "internal server error", "service unavailable",
@@ -410,7 +410,7 @@ Entities (1..{entity_count}):
             return None
         return None
 
-    # ---- Reading answers (the team's parsers) ----
+    # ---- Reading answers ----
 
     def _parse_edges(self, answer: str, entities: List[str], child_index: Optional[int]) -> Set[Tuple[int, int]]:
         """Return the ``(child index, parent index)`` links in an answer; raise if it cannot be read."""
@@ -544,8 +544,8 @@ Entities (1..{entity_count}):
 
 class ELLMoRFLearner(AutoLearner):
     """
-    ELLMo's embedding downselect: embeddings and a random forest pick related type pairs, and a fine-tuned
-    cross-encoder decides which type of each pair is the parent (LLMs4OL 2026, Task C).
+    Embedding downselect: embeddings and a random forest pick related type pairs, and a fine-tuned
+    cross-encoder decides which type of each pair is the parent.
 
     ``fit`` trains two models on the training is-a pairs:
 
@@ -604,8 +604,8 @@ class ELLMoRFLearner(AutoLearner):
             direction_model_id: Hugging Face model that is fine-tuned as the direction model.
             embedding_models: Embedding models for the random forest's features, as ``{name: {"hf_name": ...,
                 "prefix": ..., "feature_prefix": ...}}``; ``prefix`` is put before every text (some models
-                expect one). Models that need ``trust_remote_code`` are skipped, as the team did. ``None`` uses
-                the team's ten models.
+                expect one). Models that need ``trust_remote_code`` are skipped. ``None`` uses ten default
+                models.
             device: ``"cpu"`` or ``"cuda"``. ``None`` uses a GPU when there is one.
             negative_sampling_seed: Random seed for sampling the unrelated training pairs.
             train_embedding_batch_size: Texts per batch when the training pairs are embedded.
@@ -619,8 +619,8 @@ class ELLMoRFLearner(AutoLearner):
             forest_random_state: Random seed of the random forest.
             forest_threshold: Lowest random forest probability for a pair to count as related.
             normalize_direction_training_labels: Before training the direction model, turn hyphens and
-                underscores into spaces and split joined words ("MediaType" becomes "Media Type"), as the
-                team's training data did. Test types are not changed.
+                underscores into spaces and split joined words ("MediaType" becomes "Media Type"). Test types
+                are not changed.
             direction_max_length: Longest input of the direction model, in tokens.
             direction_epochs: Training passes over the data.
             direction_train_batch_size: Pairs per training step.
@@ -831,7 +831,7 @@ class ELLMoRFLearner(AutoLearner):
         os.makedirs(best_dir, exist_ok=True)
         for _ in range(self.direction_epochs):
             model.train()
-            # The team's progress bar made one extra iterator (one random draw); this keeps the shuffling equal.
+            # An unused iterator first: it draws one random number, which fixes the batch order of each pass.
             iter(train_loader)
             for batch in train_loader:
                 labels = batch["labels"].to(device)
@@ -962,7 +962,7 @@ class ELLMoRFLearner(AutoLearner):
                 "b_ab_cosine_distance", "a_ba_cosine_distance", "b_ba_cosine_distance"]
 
     def _feature_columns(self) -> List[str]:
-        """The random forest's feature names, sorted (as the team did)."""
+        """The random forest's feature names, sorted."""
         return sorted(f"{self.embedding_models[name]['feature_prefix']}_{suffix}"
                       for name in self.used_embedding_models for suffix in self._distance_names())
 
@@ -994,7 +994,7 @@ class ELLMoRFLearner(AutoLearner):
         return {text: vectors[i] for i, text in enumerate(texts)}
 
     def _normalize_label(self, label: str) -> str:
-        """Turn hyphens and underscores into spaces and split joined words (the team's "spaces only" cleaning)."""
+        """Turn hyphens and underscores into spaces and split joined words."""
         text = re.sub(r"[‐‑‒–—−\-]", " ", str(label)).replace("_", " ")
         text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)
         return re.sub(r"\s+", " ", text).strip()
@@ -1022,7 +1022,7 @@ class ELLMoRFLearner(AutoLearner):
 
         model.eval()
         truth, guesses = [], []
-        iter(loader)  # as in training: the team's progress bar made one extra iterator
+        iter(loader)  # an unused iterator first, as in training
         with torch.no_grad():
             for batch in loader:
                 logits = model(input_ids=batch["input_ids"].to(device),
@@ -1106,13 +1106,13 @@ class ELLMoRFLearner(AutoLearner):
 
 class ELLMoSFTLearner(AutoLearner):
     """
-    ELLMo's three-way cross-encoder: one fine-tuned model reads a type pair (A, B) and says
-    "A is-a B", "B is-a A" or "not related" (LLMs4OL 2026, Task C).
+    Three-way cross-encoder: one fine-tuned model reads a type pair (A, B) and says
+    "A is-a B", "B is-a A" or "not related".
 
     ``fit`` fine-tunes a cross-encoder (ModernBERT-large) on three kinds of training pairs: each is-a pair as
     (child, parent) with label 1, the same pair reversed with label 2, and random unrelated pairs with label 0.
     Part of the training pairs (``validation_fraction``) is kept out, and the training pass that scores best on
-    it is kept, as the team chose their best checkpoint on held-out data.
+    it is kept.
 
     To predict, every pair of test types is classified, and labels 1 and 2 become is-a links.
 
@@ -1172,8 +1172,8 @@ class ELLMoSFTLearner(AutoLearner):
                 steps instead of after every pass.
             evaluate_every_n_batches: How often to score the validation pairs with ``evaluate_every_batch``.
             max_train_batches: Stop each pass after this many steps. ``None`` means no limit.
-            dataloader_workers: Processes that prepare the batches. The team used 4; the result is the same, and
-                0 avoids problems on Windows and in notebooks.
+            dataloader_workers: Processes that prepare the batches. The result is the same for any number; 0
+                avoids problems on Windows and in notebooks.
             validation_fraction: Share of the training is-a pairs kept out to choose the best training pass.
                 0 trains on all pairs and keeps the last pass.
             inference_batch_size: Pairs per batch when the test pairs are classified.
@@ -1348,7 +1348,7 @@ class ELLMoSFTLearner(AutoLearner):
                 scheduler.step()
                 every = max(int(self.evaluate_every_n_batches), 1)
                 if val_examples and self.evaluate_every_batch and batch_index % every == 0:
-                    keep_if_best()  # as in the team's code, training then goes on in eval mode until the next pass
+                    keep_if_best()  # training then goes on in eval mode until the next pass
                 if self.max_train_batches is not None and batch_index >= self.max_train_batches:
                     break
             if val_examples and not self.evaluate_every_batch:
