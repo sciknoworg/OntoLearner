@@ -64,6 +64,12 @@ AutoRAGLearner
    :undoc-members:
    :show-inheritance:
 
+AutoRetriever
+---------------------
+.. autoclass:: ontolearner.base.learner.AutoRetriever
+   :members:
+   :undoc-members:
+   :show-inheritance:
 
 LaboroAIPrimitiveLearner
 -------------------------
