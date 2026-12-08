@@ -83,3 +83,4 @@ LLMs4OL is a community development initiative collocated with the International 
    llms4ol_challenge/bigdipperai_learner
    llms4ol_challenge/voltiq_learner
    llms4ol_challenge/genuineknowledge_learner
+   llms4ol_challenge/listcortaix_learner
