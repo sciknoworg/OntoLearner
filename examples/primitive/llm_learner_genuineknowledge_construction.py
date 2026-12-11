@@ -10,9 +10,6 @@ hf_token = ""  # Hugging Face token, if the model needs one
 claude_api_key = ""  # API key for Claude inference
 claude_base_url = ""  # OpenAI-compatible endpoint serving Claude
 
-if not api_key or not claude_api_key or not claude_base_url:
-    raise ValueError("Set the required API keys and endpoint at the top of this script.")
-
 # 1) Load & split (FOAF taxonomy only, to keep it quick)
 ontology = FOAF()
 ontology.load()
@@ -53,11 +50,7 @@ learner = GenuineKnowledgePrimitiveLearner(
 )
 
 # 5) Build pipeline
-pipeline = LearnerPipeline(
-    llm=learner,
-    llm_id="claude-opus-4-6",  # label for bookkeeping
-    ontologizer_data=False,  # records go to the learner as they are
-)
+pipeline = LearnerPipeline(llm=learner,llm_id="claude-opus-4-6",ontologizer_data=False)
 
 # 6) Train + predict + evaluate
 outputs = pipeline(

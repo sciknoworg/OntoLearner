@@ -12,9 +12,6 @@ claude_base_url = ""  # OpenAI-compatible endpoint serving Claude
 deepseek_api_key = "" # API key for Deepseek inference
 deepseek_base_url = "" # OpenAI-compatible endpoint serving Deepseek
 
-if not all((api_key, claude_api_key, claude_base_url, deepseek_api_key, deepseek_base_url)):
-    raise ValueError("Set the required API keys and endpoints at the top of this script.")
-
 # 1) Load & split (FOAF taxonomy only, to keep it quick)
 ontology = FOAF()
 ontology.load()
@@ -70,11 +67,7 @@ learner = GenuineKnowledgePrimitiveLearner(
 )
 
 # 5) Build pipeline
-pipeline = LearnerPipeline(
-    llm=learner,
-    llm_id="claude-opus-4-6",  # label for bookkeeping
-    ontologizer_data=False,  # records go to the learner as they are
-)
+pipeline = LearnerPipeline(llm=learner,llm_id="claude-opus-4-6",ontologizer_data=False)
 
 # 6) Train + predict + evaluate
 outputs = pipeline(

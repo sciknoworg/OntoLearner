@@ -29,7 +29,7 @@ Overview
    <br>
 
 
-The Volt-IQ workflow begins with **schema-aware parsing and normalization**, followed by **task-routed candidate generation**. Task A obtains triples from document-grounded language-model extraction, Task B recovers extensions from training memory and public ontology parents, and Task C induces hierarchical relations using domain-selected lexical or ontology-backed evidence. The resulting candidates pass through constraint and graph filters before task-specific schema validation and JSON packaging.
+The Volt-IQ workflow begins with **schema-aware parsing and normalization**, followed by **task-routed candidate generation**. Task A obtains triples from document-grounded language-model extraction, Task B recovers extensions from training memory and public ontology parents, and Task C induces hierarchical relations using domain-selected lexical or ontology-backed evidence. The resulting candidates pass through constraint and graph filters before task-specific schema validation and JSON packaging [#VoltIQ]_.
 
 Methodological Summary:
 
@@ -309,7 +309,10 @@ Alternatively, use ``LearnerPipeline`` to fit, predict, and evaluate Ontology Co
    print("Predictions:", outputs["predictions"])
    print("Metrics:", outputs["metrics"])
 
+References
+----------
 
+.. [#VoltIQ] Ku, E., & Nie, D. (2026). Volt-IQ at LLMs4OL 2026 Tasks Flagship, Reuse, and Taxonomy: Constrained Graph Synthesis and Domain-Calibrated Ontology Learning. Open Conference Proceedings, 11. Available at: https://doi.org/10.52825/ocp.v11i.3662
 
 .. hint::
 

@@ -1,4 +1,4 @@
-# Copyright (c) 2025 SciKnowOrg
+# Copyright (c) 2026 SciKnowOrg
 #
 # Licensed under the MIT License (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from __future__ import annotations
-
 import hashlib
 import json
 import os
@@ -22,81 +20,63 @@ import time
 from collections import Counter, OrderedDict, defaultdict
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
-
 import numpy as np
 from rapidfuzz import fuzz
-
 from ...base import PrimitiveOntologyLearner
-
 
 class GenuineKnowledgePrimitiveLearner(PrimitiveOntologyLearner):
     """
     Retrieval-augmented learner for primitive ontology construction and expansion.
 
-    This learner uses domain-aware semantic retrieval, few-shot prompting,
-    surface correction, and non-taxonomic relation refinement to construct
-    primitive ontologies. For ontology expansion, it combines multi-model
-    generation, debate-based conflict resolution, and relation verification.
+    This learner uses domain-aware semantic retrieval, few-shot prompting, surface correction, and non-taxonomic relation refinement to construct
+    primitive ontologies. For ontology expansion, it combines multi-model generation, debate-based conflict resolution, and relation verification.
 
     Example::
 
-        learner = GenuineKnowledgePrimitiveLearner()
-        learner.load()
-        learner.fit(train_data, task="ontology_construction", ontologizer=False)
-        predictions = learner.predict(test_data, task="ontology_construction", ontologizer=False)
-
-    Configure the required API endpoints and credentials before live inference.
-    ``get_config()`` returns the current settings.
+        >>> learner = GenuineKnowledgePrimitiveLearner()
+        >>> learner.load()
+        >>> learner.fit(train_data, task="ontology_construction", ontologizer=False)
+        >>> predictions = learner.predict(test_data, task="ontology_construction", ontologizer=False)
     """
 
     def __init__(
         self,
-        # Models
         model_id: str = "claude-opus-4-6",
         embedding_model_id: str = "Qwen/Qwen3-Embedding-4B",
         expansion_models: Sequence[str] = ("deepseek-v4-flash", "claude-opus-4-6", "claude-opus-4-7"),
         arbiter_model_id: str = "claude-opus-4-7",
         domain_model_id: Optional[str] = None,
         non_taxonomic_model_id: Optional[str] = None,
-        # Embedding device and shared batch settings
         device: str = "cuda",
         batch_size: Optional[int] = None,
         embed_max_length: int = 2048,
-        # Retrieval and debate
         construction_k: int = 8,
         expansion_k: int = 5,
         domain_min_pool: int = 8,
         debate_rounds: int = 2,
-        # Generation
         temperature: float = 0.0,
         max_tokens: int = 16384,
         max_retries: int = 3,
         request_timeout: float = 300.0,
-        # Cache and model access
         cache_dir: Optional[str] = None,
         model_settings: Optional[Dict[str, Dict[str, Any]]] = None,
         completion_fn: Optional[Any] = None,
         embedding_fn: Optional[Any] = None,
         client: Optional[Any] = None,
-        # Debate and demonstration settings
         debate_models: Optional[Sequence[str]] = None,
         debate_few_shot: int = 1,
         construction_max_example_triples: int = 0,
         expansion_max_example_triples: int = 0,
         debate_max_example_triples: int = 0,
         expansion_domain_model_id: Optional[str] = None,
-        # Auxiliary supervision and verification
         construction_train_data: Optional[List[Dict[str, Any]]] = None,
         debate_enabled: bool = True,
         non_taxonomic_llm: bool = True,
-        # Task-specific embedding and generation limits
         construction_embed_max_length: int = 4096,
         debate_max_tokens: Optional[int] = None,
         construction_batch_size: int = 16,
         expansion_batch_size: int = 1,
         construction_judge_max_tokens: int = 1800,
-        *,
-        # Construction prompts
         construction_system_prompt: Optional[str] = None,
         construction_header: Optional[str] = None,
         construction_rules_block_head: Optional[str] = None,
@@ -108,23 +88,19 @@ class GenuineKnowledgePrimitiveLearner(PrimitiveOntologyLearner):
         construction_training_judge_prompt: Optional[str] = None,
         construction_equivalence_prune_system: Optional[str] = None,
         construction_equivalence_prune_prompt: Optional[str] = None,
-        # Expansion prompts
         expansion_system_prompt: Optional[str] = None,
         expansion_prompt: Optional[str] = None,
         expansion_abstractness_score_system: Optional[str] = None,
         expansion_abstractness_score_prompt: Optional[str] = None,
         expansion_non_taxonomic_verify_system: Optional[str] = None,
         expansion_non_taxonomic_verify_prompt: Optional[str] = None,
-        # Domain classification
         domain_anchors: Optional[Sequence[Tuple[str, str]]] = None,
         domain_system_prompt: Optional[str] = None,
         domain_prompt: Optional[str] = None,
-        # Debate and arbitration prompts
         debate_system_prompt: Optional[str] = None,
         debate_prompt: Optional[str] = None,
         debate_reconsideration_prompt: Optional[str] = None,
         arbiter_prompt: Optional[str] = None,
-        # Relation inventory and inference limits
         min_relation_count: int = 5,
         min_reflex_count: int = 5,
         domain_max_tokens: int = 64,
@@ -137,6 +113,10 @@ class GenuineKnowledgePrimitiveLearner(PrimitiveOntologyLearner):
         min_relation_score: int = 8,
     ) -> None:
         """
+        Configure the learner's models, retrieval settings, prompts and relation filters.
+
+        Custom prompt templates support the placeholders documented below. Literal braces must be escaped as ``{{`` and ``}}`` in templates formatted using ``str.format()``.
+
         Args:
             model_id: Construction extraction model identifier.
             embedding_model_id: Embedding model identifier used for retrieval.
@@ -174,42 +154,41 @@ class GenuineKnowledgePrimitiveLearner(PrimitiveOntologyLearner):
             construction_batch_size: Construction embedding batch size.
             expansion_batch_size: Expansion embedding batch size.
             construction_judge_max_tokens: Token limit for construction refinement judgments.
-            construction_system_prompt: Construction system prompt; ``None`` uses the submission default.
-            construction_header: Opening instruction of the construction user prompt. ``None`` uses the default.
-            construction_rules_block_head: Triple extraction rules and relation decision tree. ``None`` uses the submission default.
-            construction_relation_prompt: Relation inventory template with ``{reflexive_relations}`` and ``{non_taxonomic_relations}``. ``None`` uses the default.
-            construction_term_hygiene: Construction term hygiene; ``None`` uses the submission default.
-            construction_domain_prompt: Construction domain hint template with ``{domain}`` and ``{extras}``. ``None`` uses the default.
+            construction_system_prompt: Construction system prompt; ``None`` uses the default.
+            construction_header: Opening instruction of the construction user prompt; ``None`` uses the default.
+            construction_rules_block_head: Triple extraction rules and relation decision tree; ``None`` uses the default.
+            construction_relation_prompt: Relation inventory template with ``{reflexive_relations}`` and ``{non_taxonomic_relations}``; ``None`` uses the default.
+            construction_term_hygiene: Construction term hygiene rules; ``None`` uses the default.
+            construction_domain_prompt: Construction domain hint template with ``{domain}`` and ``{extras}``; ``None`` uses the default.
             construction_prompt: Final construction task template with the ``{context}`` placeholder; other blocks are assembled separately. ``None`` uses the default.
-            construction_training_judge_system: Construction training judge system; ``None`` uses the submission default.
-            construction_training_judge_prompt: Candidate verification template with ``{context}`` and ``{candidates}``; ``None`` uses the submission default.
-            construction_equivalence_prune_system: Construction equivalence prune system; ``None`` uses the submission default.
-            construction_equivalence_prune_prompt: Equivalence pruning template with ``{context}`` and ``{candidates}``; ``None`` uses the submission default.
-            expansion_system_prompt: Expansion system prompt; ``None`` uses the submission default.
-            expansion_prompt: Expansion user template with ``{item_domain}``, ``{examples}`` and ``{task}`` (serialized item and candidate pairs). ``None`` uses the default.
-            expansion_abstractness_score_system: Expansion abstractness score system; ``None`` uses the submission default.
-            expansion_abstractness_score_prompt: Class abstractness user template with ``{surface}``, ``{relation}``, ``{parents}`` and ``{children}``. ``None`` uses the default.
-            expansion_non_taxonomic_verify_system: Expansion non-taxonomic verify system; ``None`` uses the submission default.
-            expansion_non_taxonomic_verify_prompt: Relation verifier user template with ``{head}``, ``{tail}``, ``{relation}`` and ``{context}``. ``None`` uses the default.
+            construction_training_judge_system: Construction training judge system prompt; ``None`` uses the default.
+            construction_training_judge_prompt: Candidate verification template with ``{context}`` and ``{candidates}``; ``None`` uses the default.
+            construction_equivalence_prune_system: Construction equivalence pruning system prompt; ``None`` uses the default.
+            construction_equivalence_prune_prompt: Equivalence pruning template with ``{context}`` and ``{candidates}``; ``None`` uses the default.
+            expansion_system_prompt: Expansion system prompt; ``None`` uses the default.
+            expansion_prompt: Expansion user template with ``{item_domain}``, ``{examples}`` and ``{task}`` (serialized item and candidate pairs); ``None`` uses the default.
+            expansion_abstractness_score_system: Expansion abstractness scoring system prompt; ``None`` uses the default.
+            expansion_abstractness_score_prompt: Class abstractness user template with ``{surface}``, ``{relation}``, ``{parents}`` and ``{children}``; ``None`` uses the default.
+            expansion_non_taxonomic_verify_system: Expansion non-taxonomic verification system prompt; ``None`` uses the default.
+            expansion_non_taxonomic_verify_prompt: Relation verifier user template with ``{head}``, ``{tail}``, ``{relation}`` and ``{context}``; ``None`` uses the default.
             domain_anchors: Domain label and description pairs; ``None`` uses the 13 original anchors. Use a fresh cache directory when changing these anchors.
-            domain_system_prompt: System instructions shared by construction and expansion domain classifiers. ``None`` uses the default.
-            domain_prompt: Domain user template with ``{domains}``, ``{allowed}`` and ``{context}``. ``None`` uses the default.
-            debate_system_prompt: Debate and arbiter system template with ``{head}`` and ``{phrase}``. ``None`` uses the default.
-            debate_prompt: Debate user template with ``{fewshot_prefix}``, ``{context}``, ``{head}``, ``{relation}``, ``{phrase}`` and ``{numbered}`` (candidate list). ``None`` uses the default.
-            debate_reconsideration_prompt: Follow-up template with ``{lines}`` containing other agents' choices. ``None`` uses the default.
-            arbiter_prompt: Arbitration user template with ``{fewshot_prefix}``, ``{context}``, ``{head}``, ``{relation}``, ``{phrase}`` and ``{expert_lines}``. ``None`` uses the default.
+            domain_system_prompt: System instructions shared by construction and expansion domain classifiers; ``None`` uses the default.
+            domain_prompt: Domain user template with ``{domains}``, ``{allowed}`` and ``{context}``; ``None`` uses the default.
+            debate_system_prompt: Debate and arbiter system template with ``{head}`` and ``{phrase}``; ``None`` uses the default.
+            debate_prompt: Debate user template with ``{fewshot_prefix}``, ``{context}``, ``{head}``, ``{relation}``, ``{phrase}`` and ``{numbered}`` (candidate list); ``None`` uses the default.
+            debate_reconsideration_prompt: Follow-up template with ``{lines}`` containing other agents' choices; ``None`` uses the default.
+            arbiter_prompt: Arbitration user template with ``{fewshot_prefix}``, ``{context}``, ``{head}``, ``{relation}``, ``{phrase}`` and ``{expert_lines}``; ``None`` uses the default.
             min_relation_count: Minimum construction non-taxonomic relation frequency in the prompt inventory.
             min_reflex_count: Minimum construction reflexive relation frequency in the prompt inventory.
             domain_max_tokens: Response token budget for domain classification.
             expansion_verify_max_tokens: Response token budget for relation and abstractness verification.
             expansion_train_fuzzy_mode: Training relation candidate mode: ``"guarded"``, ``"nonself"``, ``"off"`` or ``"raw"``. This does not disable separate LLM verification.
-            expansion_fuzzy_threshold: Minimum fuzzy label similarity (0–100), for intermediate self-loop candidates in raw training mode. Final self-loops are handled by the separate verification stage.
+            expansion_fuzzy_threshold: Minimum fuzzy label similarity (0–100) for intermediate self-loop candidates in raw training mode. Final self-loops are handled by the separate verification stage.
             expansion_self_loop_relations: Eligible reflexive relation labels; ``None`` uses ``is defined by`` and ``exact match``.
             min_self_loop_frequency: Minimum training frequency for an eligible self-loop.
             min_abstractness_score: Minimum abstractness score for an eligible self-loop.
             min_relation_score: Minimum verifier score for an ambiguous non-taxonomic candidate.
-        Notes:
-            Custom prompt templates support the placeholders documented above. Literal braces must be escaped as ``{{`` and ``}}`` in templates formatted using ``str.format()``.
+
         Raises:
             ValueError: If model counts or retrieval and generation limits are invalid.
         """
@@ -227,13 +206,8 @@ class GenuineKnowledgePrimitiveLearner(PrimitiveOntologyLearner):
             raise ValueError("Embedding length and token limits must be positive.")
         if debate_models is not None and len(debate_models) != 3:
             raise ValueError("Ontology expansion requires exactly three debate models.")
-        if debate_few_shot < 0 or any(n < 0 for n in (
-            construction_max_example_triples,
-            expansion_max_example_triples,
-            debate_max_example_triples,
-        )):
+        if debate_few_shot < 0 or any(n < 0 for n in (construction_max_example_triples, expansion_max_example_triples, debate_max_example_triples)):
             raise ValueError("Example limits must not be negative.")
-
         if min(domain_max_tokens, expansion_verify_max_tokens) < 1:
             raise ValueError("Domain and verification token limits must be positive.")
         if min(min_relation_count, min_reflex_count) < 0:
@@ -733,12 +707,12 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         self._expansion_fuzzy_relations: set[str] = set()
         self._expansion_non_taxonomic_profile: Dict[str, Any] = {}
 
-    # Model access
     def load(self, model_id: Optional[str] = None, **kwargs: Any) -> None:
         """
         Configure the construction model and load cached domain labels.
 
-        Embedding models and API clients are initialized lazily when needed.
+        This method prepares the learner for use. It can switch the construction model and, when a cache directory is set, reloads
+        domain labels saved by earlier runs. Embedding models and API clients are set up later, the first time they are needed.
 
         Args:
             model_id: Optional construction model identifier.
@@ -747,7 +721,9 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         Example::
 
             >>> learner = GenuineKnowledgePrimitiveLearner()
-            >>> learner.load()
+            >>> learner.load(model_id="claude-opus-4-7")
+            >>> learner.model_id
+            >>> # 'claude-opus-4-7'
         """
         if model_id is not None:
             self.model_id = model_id
@@ -762,21 +738,42 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
                 except (OSError, ValueError):
                     pass
 
-    # Sample preparation and task hooks
     @staticmethod
     def _get_context(sample: Dict[str, Any]) -> str:
-        """Return the string context of a primitive ontology sample."""
+        """
+        Return the string context of a primitive ontology sample.
+
+        Args:
+            sample: Primitive ontology record.
+
+        Returns:
+            The record's ``context`` text.
+
+        Raises:
+            TypeError: If ``context`` is not a string.
+        """
         context = sample["context"]
         if not isinstance(context, str):
             raise TypeError("Expected 'context' to be a string.")
         return context
 
     def _prepare_samples(self, data: Any, task: str, *, test: bool) -> List[Dict[str, Any]]:
-        """Validate sample identifiers, required fields, and training labels."""
-        target = (
-            "primitive-ontology-triples" if task == "ontology_construction"
-            else "extended-primitive-ontology-triples"
-        )
+        """
+        Validate sample identifiers, required fields, and training labels.
+
+        Args:
+            data: Primitive ontology records.
+            task: Ontology construction or expansion task identifier.
+            test: Whether the records are prediction inputs, whose gold triples are dropped.
+
+        Returns:
+            Copied records ready for fitting or prediction.
+
+        Raises:
+            ValueError: If no records are given or a sample ID is duplicated.
+            KeyError: If an expansion record lacks a required field or a training record lacks its gold triples.
+        """
+        target = "primitive-ontology-triples" if task == "ontology_construction" else "extended-primitive-ontology-triples"
         rows = data if isinstance(data, (list, tuple)) else [data]
         if not rows:
             raise ValueError("At least one primitive ontology sample is required.")
@@ -802,7 +799,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return prepared
 
     def _ontology_construction(self, data: Any, test: bool = False) -> Optional[Any]:
-        """Prepare construction resources or predict primitive ontology triples."""
+        """
+        Prepare construction resources or predict primitive ontology triples.
+
+        Args:
+            data: Ontology construction records.
+            test: If ``True`` predict triples; otherwise fit on the labeled records.
+
+        Returns:
+            Predictions ``{"id", "primitive-ontology-triples"}`` per record when ``test`` is ``True``, else ``None``.
+        """
         if test:
             return self._predict_construction(self._prepare_samples(data, "ontology_construction", test=True))
         rows = self._prepare_samples(data, "ontology_construction", test=False)
@@ -816,34 +822,43 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return None
 
     def _ontology_expansion(self, data: Any, test: bool = False) -> Optional[Any]:
-        """Prepare expansion resources or predict ontology extension triples."""
+        """
+        Prepare expansion resources or predict ontology extension triples.
+
+        Args:
+            data: Ontology expansion records.
+            test: If ``True`` predict extension triples; otherwise fit on the labeled records.
+
+        Returns:
+            Predictions ``{"id", "extended-primitive-ontology-triples"}`` per record when ``test`` is ``True``, else ``None``.
+        """
         if test:
             return self._predict_expansion(self._prepare_samples(data, "ontology_expansion", test=True))
         rows = self._prepare_samples(data, "ontology_expansion", test=False)
         self._prepare_task_retrieval("ontology_expansion", rows)
         profile_rows = list(rows)
-        # Expansion optionally includes Construction labeled triples only
-        # when constructing non-taxonomic relation statistics, not retrieval.
+        # Optional construction labels feed only the non-taxonomic relation statistics, not retrieval.
         for item in self.construction_train_data:
-            profile_rows.append({
-                "extended-primitive-ontology-triples": item.get("primitive-ontology-triples", []),
-            })
+            profile_rows.append({"extended-primitive-ontology-triples": item.get("primitive-ontology-triples", [])})
         self._expansion_non_taxonomic_build_relation_tables(profile_rows)
         self._expansion_non_taxonomic_profile = self._build_expansion_fuzzy_profile(profile_rows)
         loop_freq = {rel: Counter() for rel in self.expansion_self_loop_relations}
         for item in profile_rows:
-            for head, relation, tail in self._expansion_non_taxonomic_valid_triples(
-                item.get("extended-primitive-ontology-triples", [])
-            ):
+            for head, relation, tail in self._expansion_non_taxonomic_valid_triples(item.get("extended-primitive-ontology-triples", [])):
                 rel = self._expansion_non_taxonomic_normalize_relation(relation)
                 if rel in loop_freq and self._expansion_non_taxonomic_compact(head) == self._expansion_non_taxonomic_compact(tail):
                     loop_freq[rel][self._expansion_non_taxonomic_compact(head)] += 1
         self._expansion_non_taxonomic_profile["self_loop_freq"] = loop_freq
         return None
 
-    # Semantic retrieval
     def _prepare_task_retrieval(self, task: str, rows: List[Dict[str, Any]]) -> None:
-        """Cache labeled examples, domain labels, and passage embeddings."""
+        """
+        Cache labeled examples, domain labels, and passage embeddings.
+
+        Args:
+            task: Ontology construction or expansion task identifier.
+            rows: Validated labeled records.
+        """
         self._train[task] = rows
         self._train_domains[task] = [self.classify_domain(row, task=task) for row in rows]
         passages = (
@@ -854,17 +869,8 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         # Cache embeddings using the model and task-specific sequence length.
         cache = None
         if self.cache_dir and self.embedding_fn is None:
-            max_length = (
-                self.construction_embed_max_length
-                if task == "ontology_construction"
-                else self.embed_max_length
-            )
-
-            digest = hashlib.sha256(json.dumps(
-                [task, self.embedding_model_id, max_length, passages],
-                ensure_ascii=False,
-            ).encode("utf-8")).hexdigest()[:20]
-
+            max_length = self.construction_embed_max_length if task == "ontology_construction" else self.embed_max_length
+            digest = hashlib.sha256(json.dumps([task, self.embedding_model_id, max_length, passages], ensure_ascii=False).encode("utf-8")).hexdigest()[:20]
             cache = self.cache_dir / f"embeddings_{task}_{digest}.npy"
         if cache is not None and cache.exists():
             matrix = np.load(cache, allow_pickle=False)
@@ -879,8 +885,8 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         """
         Generate normalized semantic embeddings for textual passages.
 
-        This method uses the task-specific embedding backend and sequence
-        length to encode passages for semantic similarity and example retrieval.
+        This method turns each passage into a vector so that passages with similar meaning end up close together. These
+        vectors are what the learner uses to find related training examples for a new input.
 
         Args:
             passages: Textual passages to encode.
@@ -896,7 +902,7 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
 
             >>> learner = GenuineKnowledgePrimitiveLearner(embedding_fn=lambda texts: [[3, 4]] * len(texts))
             >>> np.allclose(learner.encode_passages(["A dog is an animal."]), [[0.6, 0.8]])
-            True
+            >>> # True
         """
         if self.embedding_fn is not None:
             matrix = np.asarray(self.embedding_fn(passages), dtype=np.float32)
@@ -906,10 +912,7 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
             from transformers import AutoModel, AutoTokenizer
             if self._expansion_embedding_model is None:
                 local_dir = Path(self.embedding_model_id).is_dir()
-                self._expansion_embedding_tokenizer = AutoTokenizer.from_pretrained(
-                    self.embedding_model_id, trust_remote_code=True,
-                    local_files_only=local_dir,
-                )
+                self._expansion_embedding_tokenizer = AutoTokenizer.from_pretrained(self.embedding_model_id, trust_remote_code=True, local_files_only=local_dir)
                 self._expansion_embedding_model = AutoModel.from_pretrained(
                     self.embedding_model_id, trust_remote_code=True,
                     torch_dtype=torch.float32 if self.device == "cpu" else torch.float16,
@@ -918,19 +921,14 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
             batches = []
             for i in range(0, len(passages), self.expansion_batch_size):
                 batch = passages[i:i + self.expansion_batch_size]
-                enc = self._expansion_embedding_tokenizer(
-                    batch, padding=True, truncation=True,
-                    max_length=self.embed_max_length, return_tensors="pt",
-                )
+                enc = self._expansion_embedding_tokenizer(batch, padding=True, truncation=True, max_length=self.embed_max_length, return_tensors="pt")
                 enc = {k: v.to(self._expansion_embedding_model.device) for k, v in enc.items()}
                 with torch.no_grad():
                     outputs = self._expansion_embedding_model(**enc)
                 # Pool the final non-padding token for each expansion embedding.
                 mask = enc["attention_mask"]
                 seq_len = mask.sum(dim=1) - 1
-                emb = outputs.last_hidden_state[
-                    torch.arange(len(batch), device=self._expansion_embedding_model.device), seq_len
-                ]
+                emb = outputs.last_hidden_state[torch.arange(len(batch), device=self._expansion_embedding_model.device), seq_len]
                 emb = F.normalize(emb, p=2, dim=1)
                 batches.append(emb.cpu().float().numpy())
             matrix = np.concatenate(batches, axis=0)
@@ -951,10 +949,7 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
                 if model_max_length is None:
                     self._embedding_model.max_seq_length = self.construction_embed_max_length
                 else:
-                    self._embedding_model.max_seq_length = min(
-                        self.construction_embed_max_length,
-                        model_max_length,
-                    )
+                    self._embedding_model.max_seq_length = min(self.construction_embed_max_length, model_max_length)
             matrix = np.asarray(
                 self._embedding_model.encode(
                     passages,
@@ -970,9 +965,19 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         norms = np.linalg.norm(matrix, axis=1, keepdims=True)
         return matrix / np.maximum(norms, 1e-12)
 
-    # Model selection and chat completion
     def _resolve_model(self, role: str) -> Tuple[str, Dict[str, Any]]:
-        """Resolve the model name and parameters for a requested inference role."""
+        """
+        Resolve the model name and parameters for a requested inference role.
+
+        Args:
+            role: Inference role name.
+
+        Returns:
+            Model identifier and the per-role settings.
+
+        Raises:
+            ValueError: If no model is configured for the role.
+        """
         defaults = {
             "construction": self.model_id,
             "domain": self.domain_model_id or self.model_id,
@@ -1002,6 +1007,10 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         """
         Call the configured language model for an inference role.
 
+        This method sends a chat conversation to the model assigned to the given role and returns its answer. Each step of
+        the learner, such as extraction, domain labeling, debate or verification, has its own role, so different models
+        and settings can be used for each one. Failed requests are retried before giving up.
+
         Args:
             role: Model role, such as ``construction``, ``domain``, ``expansion_domain``, ``gen1``–``gen3``, ``debate_a``–``debate_c``, ``debate_arbiter``, ``arbiter``, ``judge`` or ``non_tax``.
             messages: Chat messages containing role and content fields.
@@ -1011,14 +1020,15 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
             Model response text.
 
         Raises:
-            RuntimeError: If all API request attempts fail.
+            TypeError: If ``completion_fn`` does not return a string.
             EnvironmentError: If no API key or client is configured for live inference.
+            RuntimeError: If all API request attempts fail.
 
         Example::
 
             >>> learner = GenuineKnowledgePrimitiveLearner(completion_fn=lambda *args: "[]")
             >>> learner.call_llm("construction", [{"role": "user", "content": "Extract triples."}])
-            '[]'
+            >>> # '[]'
         """
         model, extra = self._resolve_model(role)
         settings = self.model_settings.get(role, {})
@@ -1041,9 +1051,7 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
             api_key = settings.get("api_key") or os.getenv(f"{role.upper()}_API_KEY") or os.getenv("OPENAI_API_KEY")
             base_url = settings.get("base_url") or os.getenv(f"{role.upper()}_BASE_URL") or os.getenv("OPENAI_BASE_URL")
             if not api_key:
-                raise EnvironmentError(
-                    f"Set OPENAI_API_KEY or model_settings[{role!r}]['api_key'] for live inference."
-                )
+                raise EnvironmentError(f"Set OPENAI_API_KEY or model_settings[{role!r}]['api_key'] for live inference.")
             key = (str(api_key), str(base_url or ""))
             if key not in self._clients:
                 client_kwargs = {"api_key": api_key, "timeout": self.request_timeout}
@@ -1060,11 +1068,7 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
                 message = result.choices[0].message
                 content = message.content
                 if isinstance(content, list):
-                    content = "\n".join(
-                        block.get("text", "") if isinstance(block, dict)
-                        else getattr(block, "text", "")
-                        for block in content
-                    )
+                    content = "\n".join(block.get("text", "") if isinstance(block, dict) else getattr(block, "text", "") for block in content)
                 if content is None:
                     content = ""
                 return str(content)
@@ -1074,10 +1078,17 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
                     time.sleep(2 ** attempt)
         raise RuntimeError(f"Chat completion failed for role {role!r}: {last_error}") from last_error
 
-    # Response parsing
     @staticmethod
     def _extract_json(text: str) -> Any:
-        """Extract a JSON object or array from a model response."""
+        """
+        Extract a JSON object or array from a model response.
+
+        Args:
+            text: Raw model response, optionally fenced.
+
+        Returns:
+            Parsed JSON value, or ``None`` if nothing can be parsed.
+        """
         raw = (text or "").strip()
         raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.I)
         raw = re.sub(r"\s*```$", "", raw)
@@ -1098,7 +1109,15 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
 
     @staticmethod
     def _valid_triples(rows: Any) -> List[List[str]]:
-        """Keep non-empty triples containing exactly three elements."""
+        """
+        Keep non-empty triples containing exactly three elements.
+
+        Args:
+            rows: Candidate triples.
+
+        Returns:
+            Triples as lists of stripped strings.
+        """
         if not isinstance(rows, (list, tuple)):
             return []
         out = []
@@ -1113,6 +1132,9 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         """
         Parse ontology triples from JSON-formatted model output.
 
+        This method reads a model answer and pulls out the list of ontology triples it contains. Anything that is not a
+        well-formed triple is ignored, so a messy or partial answer still yields whatever valid triples it holds.
+
         Args:
             text: Raw response containing a JSON array, optionally fenced.
 
@@ -1123,7 +1145,7 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
 
             >>> learner = GenuineKnowledgePrimitiveLearner()
             >>> learner.parse_triples('[ ["dog", "is-a", "animal"] ]')
-            [['dog', 'is-a', 'animal']]
+            >>> # [['dog', 'is-a', 'animal']]
         """
         if not text:
             return []
@@ -1144,27 +1166,43 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         out = []
         if isinstance(data, list):
             for row in data:
-                if (isinstance(row, (list, tuple)) and len(row) == 3
-                        and all(isinstance(x, str) for x in row)):
+                if isinstance(row, (list, tuple)) and len(row) == 3 and all(isinstance(x, str) for x in row):
                     out.append([row[0], row[1], row[2]])
         return out
 
     @staticmethod
     def _compact(text: Any) -> str:
-        """Create a punctuation-insensitive lowercase comparison key."""
+        """
+        Create a punctuation-insensitive lowercase comparison key.
+
+        Args:
+            text: Label to normalize.
+
+        Returns:
+            Lowercase key containing only letters and digits.
+        """
         return re.sub(r"[^a-z0-9]+", "", str(text or "").lower())
 
     @staticmethod
     def _normalize_text(text: Any) -> str:
-        """Normalize whitespace and casing in ontology labels."""
+        """
+        Normalize whitespace and casing in ontology labels.
+
+        Args:
+            text: Label to normalize.
+
+        Returns:
+            Stripped lowercase label, or an empty string for non-strings.
+        """
         return text.strip().lower() if isinstance(text, str) else ""
 
-    # Domain classification
     def classify_domain(self, sample: Dict[str, Any], task: str = "ontology_construction") -> str:
         """
         Classify a passage into one of the predefined ontology domains.
 
-        Existing valid domain labels and cached classifications are reused to avoid redundant model calls.
+        This method decides which broad subject area a passage belongs to, such as biomedicine or chemistry, so that
+        examples from the same area can be used later. A valid domain already attached to the record is used as is, and
+        earlier answers are remembered to avoid asking the model twice.
 
         Args:
             sample: Record containing context and an optional domain label.
@@ -1174,13 +1212,13 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
             Assigned ontology domain label.
 
         Raises:
-            RuntimeError: If classification fails after all attempts.
+            RuntimeError: If the classifier returns a label outside the configured domains.
 
         Example::
 
             >>> learner = GenuineKnowledgePrimitiveLearner()
             >>> learner.classify_domain({"context": "A dog is an animal.", "domain": "Biomedical"})
-            'Biomedical'
+            >>> # 'Biomedical'
         """
         labels = {self._compact(key): key for key, _ in self.domain_anchors}
         for name in ("__domain__", "domain"):
@@ -1190,32 +1228,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         passage = sample["context"]
         role = "expansion_domain" if task == "ontology_expansion" else "domain"
         domain_model, _ = self._resolve_model(role)
-        key = hashlib.sha256(
-            f"{role}:{domain_model}:{passage}".encode("utf-8")
-        ).hexdigest()
+        key = hashlib.sha256(f"{role}:{domain_model}:{passage}".encode("utf-8")).hexdigest()
         if key in self._domain_cache:
             return self._domain_cache[key]
-        domains = "\n".join(
-            f"- {label}: {description}" for label, description in self.domain_anchors
-        )
+        domains = "\n".join(f"- {label}: {description}" for label, description in self.domain_anchors)
         allowed = ", ".join(label for label, _ in self.domain_anchors)
         messages = [
-            {
-                "role": "system",
-                "content": (
-                    self.domain_system_prompt
-                ),
-            },
-            {
-                "role": "user",
-                "content": (
-                    self.domain_prompt.format(
-                    domains=domains, allowed=allowed, context=(passage or "").strip(),
-                )
-                ),
-            },
+            {"role": "system", "content": self.domain_system_prompt},
+            {"role": "user", "content": self.domain_prompt.format(domains=domains, allowed=allowed, context=(passage or "").strip())},
         ]
-        # An invalid model label is retried, as in the original classifiers.
+        # An invalid model label is retried.
         response = ""
         domain = None
         for attempt in range(self.max_retries):
@@ -1244,9 +1266,22 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
             tmp.replace(self.cache_dir / "domains.json")
         return domain
 
-    # Example retrieval
     def _rank_top_k_examples(self, task: str, passage: str, allowed: Sequence[int], k: int) -> List[int]:
-        """Rank eligible training examples by cosine similarity."""
+        """
+        Rank eligible training examples by cosine similarity.
+
+        Args:
+            task: Ontology construction or expansion task identifier.
+            passage: Query passage.
+            allowed: Indices of eligible training examples.
+            k: Number of examples to return.
+
+        Returns:
+            Indices of the ``k`` most similar training examples.
+
+        Raises:
+            RuntimeError: If the learner has not been fitted for this task.
+        """
         matrix = self._train_embeddings.get(task)
         if matrix is None or task not in self._train:
             raise RuntimeError(f"Call fit() with {task} examples before predict().")
@@ -1262,7 +1297,9 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         """
         Retrieve similar labeled construction examples from the fitted training pool.
 
-        Use the global pool if the matching domain has fewer than domain_min_pool examples.
+        This method finds the training passages that are most similar to a new passage, preferring ones from the same
+        domain. When the domain has too few examples, it searches the whole training set instead. The selected examples
+        are shown to the model as demonstrations.
 
         Args:
             sample: Construction record containing context.
@@ -1276,9 +1313,9 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
 
         Example::
 
-            learner.fit(train_data, task="ontology_construction", ontologizer=False)
-            domain = learner.classify_domain(sample)
-            examples = learner.retrieve_construction_examples(sample, domain)
+            >>> learner.fit(train_data, task="ontology_construction", ontologizer=False)
+            >>> examples = learner.retrieve_construction_examples({"context": "White wine is a wine."}, "FoodAndAgriculture")
+            >>> # [{'id': '1', 'context': 'Red wine is a wine.', ...}]
         """
         task = "ontology_construction"
         if task not in self._train:
@@ -1290,7 +1327,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return [self._train[task][i] for i in self._rank_top_k_examples(task, sample["context"], pool, self.construction_k)]
 
     def _build_expansion_retrieval_text(self, sample: Dict[str, Any], domain: str = "") -> str:
-        """Compose expansion passage text with the available ontology context."""
+        """
+        Compose expansion passage text with the available ontology context.
+
+        Args:
+            sample: Expansion record with context, terms, types and initial triples.
+            domain: Optional domain label.
+
+        Returns:
+            Text combining the domain, passage, vocabulary and initial triples.
+        """
         parts = [f"DOMAIN: {domain}"] if domain else []
         parts.extend([
             sample["context"],
@@ -1307,6 +1353,10 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         """
         Retrieve labeled expansion examples, prioritizing those with taxonomy or term-typing triples.
 
+        This method finds training records that resemble a new expansion record. It favors examples from the same domain
+        that actually contain the kinds of triples the model is asked to add, so the demonstrations are as useful as
+        possible.
+
         Args:
             sample: Expansion record containing context, terms, types and initial triples.
             domain: Domain assigned to the sample.
@@ -1319,41 +1369,39 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
 
         Example::
 
-            learner.fit(train_data, task="ontology_expansion", ontologizer=False)
-            domain = learner.classify_domain(sample, task="ontology_expansion")
-            examples = learner.retrieve_expansion_examples(sample, domain)
+            >>> learner.fit([record], task="ontology_expansion", ontologizer=False)
+            >>> sample = {"context": "A bus has wheels.", "terms": [], "types": ["bus", "wheel"], "initial-primitive-ontology-triples": []}
+            >>> examples = learner.retrieve_expansion_examples(sample, "EngineeringAndIndustry")
+            >>> # [{'id': '1', 'context': 'A car has wheels.', ...}]
         """
         task = "ontology_expansion"
         if task not in self._train:
             raise RuntimeError("Call fit() for ontology_expansion first.")
         rows = self._train[task]
         domains = self._train_domains[task]
-        # Original Expansion prioritizes examples containing target is-a or
-        # instance-of triples; non-taxonomic triples do not count here.
+        # Examples containing target is-a or instance-of triples come first; non-taxonomic triples do not count here.
         train_target_counts = [
             sum(
                 rel in {"is-a", "instance-of"}
-                for _head, rel, _tail in self._valid_triples(
-                    row.get("extended-primitive-ontology-triples", []))
+                for _head, rel, _tail in self._valid_triples(row.get("extended-primitive-ontology-triples", []))
             )
             for row in rows
         ]
         item_text = self._build_expansion_retrieval_text(sample, domain)
-        domain_candidates = [
-            idx for idx, dom in enumerate(domains) if dom == domain
-        ]
-        target_rich_domain_candidates = [
-            idx for idx in domain_candidates
-            if idx < len(train_target_counts) and train_target_counts[idx] > 0
-        ]
-        target_rich_candidates = [
-            idx for idx, count in enumerate(train_target_counts) if count > 0
-        ]
+        domain_candidates = [idx for idx, dom in enumerate(domains) if dom == domain]
+        target_rich_domain_candidates = [idx for idx in domain_candidates if idx < len(train_target_counts) and train_target_counts[idx] > 0]
+        target_rich_candidates = [idx for idx, count in enumerate(train_target_counts) if count > 0]
         k = self.expansion_k
         picked = []
 
-        # Fill the example budget from increasingly broad pools without duplicates.
         def add_ranked(candidates: List[int], limit: int) -> None:
+            """
+            Fill the example budget from one retrieval pool without duplicates.
+
+            Args:
+                candidates: Indices of the training examples in the pool.
+                limit: Maximum number of examples to take from the pool.
+            """
             nonlocal picked
             if len(picked) >= k or not candidates:
                 return
@@ -1389,14 +1437,20 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
                 break
         return [rows[i] for i in picked[:k]]
 
-    # Construction surface correction
     def _build_surface_maps(self, train: List[Dict[str, Any]]) -> Dict[Tuple[str, str], Dict[str, str]]:
-        """Build construction label maps from unambiguous training surfaces."""
+        """
+        Build construction label maps from unambiguous training surfaces.
+
+        Args:
+            train: Labeled construction records.
+
+        Returns:
+            Maps from compact labels to surfaces, keyed by relation group and triple position.
+        """
         buckets: Dict[Tuple[str, str], Dict[str, Counter]] = defaultdict(lambda: defaultdict(Counter))
         for item in train:
             for row in item.get("primitive-ontology-triples") or []:
-                if not (isinstance(row, (list, tuple)) and len(row) == 3
-                        and all(isinstance(x, str) and x.strip() for x in row)):
+                if not (isinstance(row, (list, tuple)) and len(row) == 3 and all(isinstance(x, str) and x.strip() for x in row)):
                     continue
                 head, rel, tail = row
                 rel = re.sub(r"\s+", " ", str(rel).strip().lower().replace("_", " "))
@@ -1418,10 +1472,9 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         """
         Canonicalize entity surface forms in ontology construction triples.
 
-        This method uses unambiguous surface mappings derived from training data to correct entity labels according to their relation group and position
-        within a triple. Duplicate triples are removed after canonicalization.
-
-        Fit on labeled construction records first to populate the surface mappings.
+        This method rewrites entity names in predicted triples to the spelling used in the training data, for example
+        fixing spacing or capitalization, whenever the training data shows only one way of writing that entity. Duplicate
+        triples are removed afterwards. Fit on labeled construction records first so the spellings are known.
 
         Args:
             rows: Predicted construction triples.
@@ -1431,14 +1484,14 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
 
         Example::
 
-            learner.fit(train_data, task="ontology_construction", ontologizer=False)
-            triples = learner.canonicalize_construction_surfaces([["redwine", "is-a", "wine"]])
+            >>> learner.fit(train_data, task="ontology_construction", ontologizer=False)
+            >>> learner.canonicalize_construction_surfaces([["redwine", "is-a", "wine"]])
+            >>> # [['Red Wine', 'is-a', 'Wine']]
         """
         triples = []
         seen = set()
         for row in rows:
-            if not (isinstance(row, (list, tuple)) and len(row) == 3
-                    and all(isinstance(x, str) and x.strip() for x in row)):
+            if not (isinstance(row, (list, tuple)) and len(row) == 3 and all(isinstance(x, str) and x.strip() for x in row)):
                 triples.append(row)
                 continue
             head, rel, tail = [str(x).strip() for x in row]
@@ -1461,9 +1514,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
                 seen.add(key)
         return triples
 
-    # Construction relation refinement
     def _construction_judge_json(self, messages: List[Dict[str, str]]) -> Optional[Dict[str, Any]]:
-        """Retry malformed construction judge responses without changing its prompts."""
+        """
+        Retry malformed construction judge responses without changing its prompts.
+
+        Args:
+            messages: Judge chat messages.
+
+        Returns:
+            Parsed JSON object, or ``None`` if every attempt fails.
+        """
         for attempt in range(self.max_retries):
             response = self.call_llm("judge", messages, max_tokens=self.construction_judge_max_tokens)
             payload = self._extract_json(response)
@@ -1474,7 +1534,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return None
 
     def _judge_construction_training_candidates(self, rows: List[Dict[str, Any]], tests: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Verify construction relations observed in training examples."""
+        """
+        Verify construction relations observed in training examples.
+
+        Args:
+            rows: Construction prediction records.
+            tests: Records with sample IDs and source contexts.
+
+        Returns:
+            Prediction records with judge-accepted relations added.
+        """
         train = self._train["ontology_construction"]
         edges = self._construction_non_taxonomic_train_edges_for_judge(train)
         documents = self._construction_non_taxonomic_build_train_candidate_documents(rows, tests, edges)
@@ -1511,7 +1580,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return rows
 
     def _prune_construction_equivalences(self, rows: List[Dict[str, Any]], contexts: Dict[str, str]) -> List[Dict[str, Any]]:
-        """Remove high-confidence false equivalence predictions."""
+        """
+        Remove high-confidence false equivalence predictions.
+
+        Args:
+            rows: Construction prediction records.
+            contexts: Source passages keyed by sample ID.
+
+        Returns:
+            Prediction records without the rejected equivalences.
+        """
         documents = self._construction_non_taxonomic_build_equivalence_prune_documents(rows, contexts)
         dropped = defaultdict(set)
         for document in documents:
@@ -1551,7 +1629,9 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         """
         Refine non-taxonomic construction relations using training patterns and LLM judgments.
 
-        Fit on labeled construction records first and configure a chat backend for the judges.
+        This method improves the non-taxonomic relations of predicted ontologies. It adds relations that the training data
+        supports and the passage confirms, removes ones the passage does not back up, and asks a judge model to check
+        uncertain cases. Fit on labeled construction records first and configure a chat backend for the judges.
 
         Args:
             tests: Records with sample IDs and source contexts.
@@ -1565,8 +1645,11 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
 
         Example::
 
-            learner.fit(train_data, task="ontology_construction", ontologizer=False)
-            refined = learner.refine_construction_non_taxonomic_relations(test_data, predictions)
+            >>> learner.fit(train_data, task="ontology_construction", ontologizer=False)
+            >>> test_data = [{"id": "2", "context": "White wine is a wine."}]
+            >>> predictions = [{"id": "2", "primitive-ontology-triples": [["White Wine", "is-a", "Wine"]]}]
+            >>> learner.refine_construction_non_taxonomic_relations(test_data, predictions)
+            >>> # [{'id': '2', 'primitive-ontology-triples': [['White Wine', 'is-a', 'Wine']]}]
         """
         if "ontology_construction" not in self._train:
             raise RuntimeError("Call fit() for ontology_construction first.")
@@ -1586,9 +1669,19 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         rows = self._prune_construction_equivalences(rows, contexts)
         return self._construction_non_taxonomic_deduplicate_rows(rows)
 
-    # Construction prediction
     def _predict_construction(self, samples: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Generate and refine primitive ontology construction triples."""
+        """
+        Generate and refine primitive ontology construction triples.
+
+        Args:
+            samples: Validated construction records.
+
+        Returns:
+            Prediction records with ``id`` and ``primitive-ontology-triples``.
+
+        Raises:
+            RuntimeError: If the learner has not been fitted for this task.
+        """
         task = "ontology_construction"
         if task not in self._train:
             raise RuntimeError("Call fit() for ontology_construction first.")
@@ -1596,12 +1689,9 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         for sample in samples:
             domain = self.classify_domain(sample)
             shots = self.retrieve_construction_examples(sample, domain)
-            domain_by_id = {
-                row["id"]: label for row, label in
-                zip(self._train[task], self._train_domains[task])
-            }
+            domain_by_id = {row["id"]: label for row, label in zip(self._train[task], self._train_domains[task])}
             demos = [dict(ex, __domain__=domain_by_id[ex["id"]]) for ex in shots]
-            # Preserve the original seven-block ontology construction instruction template.
+            # Build the seven-block ontology construction instruction template.
             messages = self.build_construction_prompt(
                 context=sample["context"],
                 few_shot=demos,
@@ -1609,7 +1699,7 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
                 relation_table=self._construction_relation_table,
                 max_example_triples=self.construction_max_example_triples,
             )
-            # Retry a fully empty response as in the construction runner.
+            # Retry a fully empty response.
             response = ""
             for attempt in range(self.max_retries):
                 response = self.call_llm("construction", messages)
@@ -1629,17 +1719,11 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
                 seen.add(row)
                 normalized.append(list(row))
             relation_order = {"instance-of": 0, "is-a": 1}
-            normalized.sort(key=lambda row: (
-                relation_order.get(row[1], 2), row[0], row[2]
-            ))
-            predictions.append({
-                "id": sample["id"],
-                "primitive-ontology-triples": self.canonicalize_construction_surfaces(normalized),
-            })
+            normalized.sort(key=lambda row: (relation_order.get(row[1], 2), row[0], row[2]))
+            predictions.append({"id": sample["id"], "primitive-ontology-triples": self.canonicalize_construction_surfaces(normalized)})
         # Preserve the taxonomic predictions while refining non-taxonomic relations.
         taxonomy = {
-            row["id"]: [triple for triple in row["primitive-ontology-triples"]
-                        if triple[1].strip().lower() in {"is-a", "instance-of"}]
+            row["id"]: [triple for triple in row["primitive-ontology-triples"] if triple[1].strip().lower() in {"is-a", "instance-of"}]
             for row in predictions
         }
         refined = self.refine_construction_non_taxonomic_relations(samples, predictions)
@@ -1656,10 +1740,18 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
             row["primitive-ontology-triples"] = merged
         return refined
 
-    # Expansion debate
     @staticmethod
     def _match_candidate_from_response(reply: str, candidates: List[str]) -> Optional[str]:
-        """Resolve a model response to one of the permitted candidate tails."""
+        """
+        Resolve a model response to one of the permitted candidate tails.
+
+        Args:
+            reply: Model response.
+            candidates: Permitted tail labels.
+
+        Returns:
+            Matched candidate, or ``None`` if none is found.
+        """
         text = (reply or "").strip()
         if not text:
             return None
@@ -1669,17 +1761,15 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         if norm(first) in norm_to_surface:
             return norm_to_surface[norm(first)]
         low = text.lower()
-        hits = sorted(
-            (c for c in candidates if norm(c) and norm(c) in low),
-            key=lambda c: len(norm(c)), reverse=True,
-        )
+        hits = sorted((c for c in candidates if norm(c) and norm(c) in low), key=lambda c: len(norm(c)), reverse=True)
         return hits[0] if hits else None
 
     def resolve_expansion_debate(self, sample: Dict[str, Any], head: str, relation: str, candidates: List[str], few_shot: List[Dict[str, Any]], domain: str,) -> str:
         """
         Choose one competing tail using three debaters and an arbiter when needed.
 
-        If a response cannot be matched to a candidate, the original fallback selection is used.
+        This method settles a disagreement about which parent a term should have. Three models each pick a candidate and explain why, then see each other's choices and may
+        change their minds. If they still disagree, an arbiter model makes the final call. When no answer can be matched to a candidate, the usual fallback choice is kept.
 
         Args:
             sample: Expansion record containing context, vocabulary and initial triples.
@@ -1697,10 +1787,10 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
 
         Example::
 
-            sample = {"context": "Dogs are mammals.", "types": ["dog", "mammal", "animal"]}
-            tail = learner.resolve_expansion_debate(
-                sample, "dog", "is-a", ["mammal", "animal"], [], "Biomedical"
-            )
+            >>> learner = GenuineKnowledgePrimitiveLearner(completion_fn=lambda *args: "mammal")
+            >>> sample = {"context": "Dogs are mammals.", "types": ["dog", "mammal", "animal"]}
+            >>> learner.resolve_expansion_debate(sample, "dog", "is-a", ["mammal", "animal"], [], "Biomedical")
+            >>> # 'mammal'
         """
         if not candidates or relation not in {"is-a", "instance-of"}:
             raise ValueError("Debate requires candidate tails and a taxonomic relation.")
@@ -1726,10 +1816,7 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
             }
             blocks.append(f"Example {len(blocks) + 1}:\n{json.dumps(block, ensure_ascii=False, indent=2)}")
         fewshot_block = "\n\n".join(blocks)
-        fewshot_prefix = (
-            f"Retrieved training examples (same-domain analogies):\n{fewshot_block}\n\n"
-            if fewshot_block else ""
-        )
+        fewshot_prefix = f"Retrieved training examples (same-domain analogies):\n{fewshot_block}\n\n" if fewshot_block else ""
         # Include the document, vocabulary, and initial ontology in the debate.
         context = str(sample.get("context", "") or "")
         terms = "; ".join(sample.get("terms", []) or [])
@@ -1743,10 +1830,7 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         if initial_lines:
             parts.append("INITIAL ONTOLOGY TRIPLES (strong local evidence):\n" + initial_lines)
         context = "\n".join(parts)
-        base_user = self.debate_prompt.format(
-            fewshot_prefix=fewshot_prefix, context=context, head=head, relation=relation,
-            phrase=phrase, numbered=numbered,
-        )
+        base_user = self.debate_prompt.format(fewshot_prefix=fewshot_prefix, context=context, head=head, relation=relation, phrase=phrase, numbered=numbered)
         transcript = []
         debaters = {"A": "debate_a", "B": "debate_b", "C": "debate_c"}
         picks = {label: None for label in debaters}
@@ -1755,25 +1839,17 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         # Agents see earlier choices and rationales before reconsidering their own.
         for rnd in range(self.debate_rounds):
             for label, role in debaters.items():
-                others = [(other, picks[other], just[other]) for other in debaters
-                          if other != label and picks[other] is not None]
+                others = [(other, picks[other], just[other]) for other in debaters if other != label and picks[other] is not None]
                 user = base_user
                 if others:
-                    lines = "\n".join(
-                        f"- Expert {lbl} chose: {pk} (reason: {js})"
-                        for lbl, pk, js in others
-                    )
+                    lines = "\n".join(f"- Expert {lbl} chose: {pk} (reason: {js})" for lbl, pk, js in others)
                     user += self.debate_reconsideration_prompt.format(lines=lines)
-                reply = self.call_llm(role, [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ], max_tokens=self.debate_max_tokens)
+                reply = self.call_llm(role, [{"role": "system", "content": system}, {"role": "user", "content": user}], max_tokens=self.debate_max_tokens)
                 choice = self._match_candidate_from_response(reply, candidates) or picks[label] or candidates[0]
                 picks[label] = choice
                 reply_lines = [ln.strip() for ln in (reply or "").splitlines() if ln.strip()]
                 just[label] = reply_lines[1][:300] if len(reply_lines) > 1 else ""
-                transcript.append({"round": rnd, "model": self._resolve_model(role)[0],
-                                   "tag": label, "pick": choice, "reason": just[label]})
+                transcript.append({"round": rnd, "model": self._resolve_model(role)[0], "tag": label, "pick": choice, "reason": just[label]})
             if len(set(picks.values())) == 1:
                 converged_round = rnd + 1
                 break
@@ -1781,14 +1857,8 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
             return next(iter(picks.values()))
         # Arbitrate only if the agents fail to reach consensus.
         finalists = list(OrderedDict.fromkeys(picks.values()))
-        expert_lines = "\n".join(
-            f"Expert {role} chose: {picks[role]} (reason: {just[role]})"
-            for role in picks
-        )
-        arb_user = self.arbiter_prompt.format(
-            fewshot_prefix=fewshot_prefix, context=context, head=head, relation=relation,
-            phrase=phrase, expert_lines=expert_lines,
-        )
+        expert_lines = "\n".join(f"Expert {role} chose: {picks[role]} (reason: {just[role]})" for role in picks)
+        arb_user = self.arbiter_prompt.format(fewshot_prefix=fewshot_prefix, context=context, head=head, relation=relation, phrase=phrase, expert_lines=expert_lines)
         arb_reply = self.call_llm("debate_arbiter", [
             {"role": "system", "content": system},
             {"role": "user", "content": arb_user},
@@ -1797,9 +1867,17 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
                 or self._match_candidate_from_response(arb_reply, candidates)
                 or finalists[0])
 
-    # Expansion taxonomy prediction
     def _postprocess_expansion_term_typing_and_taxonomy(self, triples: List[List[str]], item: Dict[str, Any]) -> Tuple[List[List[str]], List[List[str]], List[List[str]], List[List[str]]]:
-        """Normalize expansion predictions and separate validation subsets."""
+        """
+        Normalize expansion predictions and separate validation subsets.
+
+        Args:
+            triples: Parsed generator triples.
+            item: Expansion record with terms, types and initial triples.
+
+        Returns:
+            Raw, strict, medium and medium-plus-non-taxonomic triple lists.
+        """
         types = {self._normalize_text(x) for x in item.get("types", []) or []}
         entity_vocab = {self._normalize_text(x) for x in item.get("terms", []) or [] if self._normalize_text(x)}
         initial = {
@@ -1844,7 +1922,15 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return raw, strict, medium, plus_nontax
 
     def _group_expansion_predictions_by_head_relation(self, run_rows: List[List[List[str]]]) -> OrderedDict[Tuple[str, str], Dict[str, Any]]:
-        """Group competing expansion predictions by head and relation."""
+        """
+        Group competing expansion predictions by head and relation.
+
+        Args:
+            run_rows: Triples predicted by each generator run.
+
+        Returns:
+            Groups keyed by normalized head and relation, holding tail surfaces and the runs that proposed them.
+        """
         groups: OrderedDict[Tuple[str, str], Dict[str, Any]] = OrderedDict()
         for run_idx, rows in enumerate(run_rows):
             for h, r, t in rows:
@@ -1852,10 +1938,7 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
                 key = (re.sub(r"\s+", " ", h.strip().lower()), rel)
                 group = groups.get(key)
                 if group is None:
-                    group = {
-                        "head": h.strip(), "relation": rel,
-                        "tails": OrderedDict(), "sources": {},
-                    }
+                    group = {"head": h.strip(), "relation": rel, "tails": OrderedDict(), "sources": {}}
                     groups[key] = group
                 nt = re.sub(r"\s+", " ", t.strip().lower())
                 group["tails"].setdefault(nt, t.strip())
@@ -1866,8 +1949,9 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         """
         Generate missing term-typing and taxonomy triples with the three-model ensemble.
 
-        Competing tails are resolved by debate when enabled. Supply examples directly
-        or retrieve them after fitting; this method itself does not require fit().
+        This method asks three models to suggest new type and subclass links for an expansion record, keeps only those that
+        fit the record's vocabulary, and settles conflicting suggestions by debate when it is enabled. Supply examples
+        directly or retrieve them after fitting; this method itself does not require ``fit()``.
 
         Args:
             sample: Expansion record with context, terms, types and initial triples.
@@ -1879,8 +1963,10 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
 
         Example::
 
-            domain = learner.classify_domain(sample, task="ontology_expansion")
-            triples = learner.predict_expansion_term_typing_and_taxonomy(sample, domain, [])
+            >>> learner = GenuineKnowledgePrimitiveLearner(completion_fn=lambda *args: '[["dog", "is-a", "mammal"]]')
+            >>> sample = {"context": "Dogs are mammals.", "terms": [], "types": ["dog", "mammal", "animal"], "initial-primitive-ontology-triples": []}
+            >>> learner.predict_expansion_term_typing_and_taxonomy(sample, "Biomedical", [])
+            >>> # [['dog', 'is-a', 'mammal']]
         """
         messages = self.build_expansion_prompt(
             sample, few_shot, domain,
@@ -1892,9 +1978,7 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
             response = self.call_llm(role, messages)
             # The debate merge consumes medium-filtered predictions,
             # not the unconstrained raw generator triples.
-            _raw, _strict, medium, _plus_nontax = self._postprocess_expansion_term_typing_and_taxonomy(
-                self.parse_triples(response), sample
-            )
+            _raw, _strict, medium, _plus_nontax = self._postprocess_expansion_term_typing_and_taxonomy(self.parse_triples(response), sample)
             run_rows.append(medium)
 
         # Group by head and relation so each group receives one chosen tail.
@@ -1906,22 +1990,19 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
             if len(candidates) == 1 or not self.debate_enabled:
                 chosen = candidates[0]
             else:
-                chosen = self.resolve_expansion_debate(
-                    sample, head, relation, candidates, few_shot, domain
-                )
+                chosen = self.resolve_expansion_debate(sample, head, relation, candidates, few_shot, domain)
             resolved.append([head, relation, chosen])
         order = {"instance-of": 0, "is-a": 1}
-        resolved.sort(key=lambda row: (order.get(row[1], 9), row[1],
-                                       row[0].lower(), row[2].lower()))
+        resolved.sort(key=lambda row: (order.get(row[1], 9), row[1], row[0].lower(), row[2].lower()))
         term, tax, _ = self.canonicalize_expansion_taxonomy(resolved, sample)
         return self._expansion_postprocess_deduplicate_sorted_exact(term + tax)
 
-    # Expansion relation verification
     def score_expansion_non_taxonomic_relation(self, sample: Dict[str, Any], candidate: Dict[str, str]) -> int:
         """
         Score a candidate non-taxonomic relation using the configured verifier.
 
-        No fitted training data is required; the model uses local taxonomy context.
+        This method asks a verifier model how plausible a proposed relation between two entities is, giving it the nearby
+        taxonomy as context. Higher scores mean stronger support. No fitted training data is required.
 
         Args:
             sample: Expansion record containing initial ontology triples.
@@ -1932,19 +2013,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
 
         Example::
 
-            candidate = {"head": "car", "relation": "has part", "tail": "wheel"}
-            score = learner.score_expansion_non_taxonomic_relation(sample, candidate)
+            >>> learner = GenuineKnowledgePrimitiveLearner(completion_fn=lambda *args: '{"score": 9}')
+            >>> sample = {"initial-primitive-ontology-triples": []}
+            >>> candidate = {"head": "car", "relation": "has part", "tail": "wheel"}
+            >>> learner.score_expansion_non_taxonomic_relation(sample, candidate)
         """
         head, tail, relation = candidate["head"], candidate["tail"], candidate["relation"]
         tax = self._expansion_non_taxonomic_initial_taxonomy_edges(sample)
         hk, tk = self._expansion_non_taxonomic_compact(head), self._expansion_non_taxonomic_compact(tail)
-        context = [f"{h} is-a {t}" for hkey, tkey, h, t in tax
-                   if hkey in (hk, tk) or tkey in (hk, tk)][:8]
-        prompt = (
-            self.expansion_non_taxonomic_verify_prompt.format(
-            head=head, tail=tail, relation=relation, context=context or "(none)",
-        )
-        )
+        context = [f"{h} is-a {t}" for hkey, tkey, h, t in tax if hkey in (hk, tk) or tkey in (hk, tk)][:8]
+        prompt = self.expansion_non_taxonomic_verify_prompt.format(head=head, tail=tail, relation=relation, context=context or "(none)")
         for attempt in range(self.max_retries):
             try:
                 response = self._extract_json(self.call_llm("non_tax", [
@@ -1963,30 +2041,28 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         """
         Score whether a type is abstract enough to support a reflexive annotation.
 
+        This method asks a verifier model how general a type is, using its parents and children in the initial taxonomy
+        as context. Only sufficiently abstract types are allowed to carry self-referencing annotations such as ``is defined by``.
+
         Args:
             sample: Expansion record containing initial ontology triples.
-            candidate: Candidate containing key, surface and relation.
-                The key is the lowercase surface label with non-alphanumeric
-                characters removed.
+            candidate: Candidate containing key, surface and relation. The key is the lowercase surface label with non-alphanumeric characters removed.
 
         Returns:
             Integer abstractness score, or -1 after unsuccessful parsing or retries.
 
         Example::
 
-            candidate = {"key": "agent", "surface": "agent", "relation": "is defined by"}
-            score = learner.score_expansion_class_abstractness(sample, candidate)
+            >>> learner = GenuineKnowledgePrimitiveLearner(completion_fn=lambda *args: '{"score": 9}')
+            >>> sample = {"initial-primitive-ontology-triples": []}
+            >>> candidate = {"key": "agent", "surface": "agent", "relation": "is defined by"}
+            >>> learner.score_expansion_class_abstractness(sample, candidate)
         """
         key = candidate["key"]
         tax = self._expansion_non_taxonomic_initial_taxonomy_edges(sample)
         parents = [parent for childkey, _parentkey, _child, parent in tax if childkey == key][:6]
         children = [child for _childkey, parentkey, child, _parent in tax if parentkey == key][:6]
-        prompt = (
-            self.expansion_abstractness_score_prompt.format(
-            surface=candidate["surface"], relation=candidate["relation"],
-            parents=parents or "(none)", children=children or "(none)",
-        )
-        )
+        prompt = self.expansion_abstractness_score_prompt.format(surface=candidate["surface"], relation=candidate["relation"], parents=parents or "(none)", children=children or "(none)")
         for attempt in range(self.max_retries):
             try:
                 response = self._extract_json(self.call_llm("non_tax", [
@@ -2005,7 +2081,9 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         """
         Predict new non-taxonomic triples from fitted relation patterns and optional LLM verification.
 
-        Eligible self-loops are gated by training frequency or class abstractness.
+        This method proposes non-taxonomic relations for an expansion record based on relations seen during training,
+        optionally asks a verifier model to confirm the uncertain ones, and keeps self-referencing annotations only when
+        they are common in training or the type is abstract enough.
 
         Args:
             sample: Expansion record with terms, types and initial triples.
@@ -2018,17 +2096,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
 
         Example::
 
-            learner.fit(train_data, task="ontology_expansion", ontologizer=False)
-            triples = learner.predict_expansion_non_taxonomic_relations(sample)
+            >>> learner.fit([record], task="ontology_expansion", ontologizer=False)
+            >>> sample = {"context": "A car has wheels.", "terms": [], "types": ["car", "wheel"], "initial-primitive-ontology-triples": []}
+            >>> learner.predict_expansion_non_taxonomic_relations(sample)
+            >>> # [['car', 'has part', 'wheel']]
         """
         if "ontology_expansion" not in self._train:
             raise RuntimeError("Call fit() for ontology_expansion first.")
         profile = self._expansion_non_taxonomic_profile
         initial = self._expansion_non_taxonomic_initial_keys(sample)
-        accepted, _ = self._expansion_non_taxonomic_predict_item(
-            sample, profile, fuzzy_threshold=self.expansion_fuzzy_threshold,
-            train_fuzzy_mode=self.expansion_train_fuzzy_mode
-        )
+        accepted, _ = self._expansion_non_taxonomic_predict_item(sample, profile, fuzzy_threshold=self.expansion_fuzzy_threshold, train_fuzzy_mode=self.expansion_train_fuzzy_mode)
         # Verify exact training pairs lacking strong structural evidence.
         if self.non_taxonomic_llm:
             for candidate in self._build_expansion_non_taxonomic_candidates(sample, profile):
@@ -2047,9 +2124,19 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
                 unique.setdefault(key, [surfaces[key[0]], relation, surfaces[key[2]]])
         return list(unique.values())
 
-    # Expansion prediction
     def _predict_expansion(self, samples: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Combine expansion taxonomy, term typing, and non-taxonomic predictions."""
+        """
+        Combine expansion taxonomy, term typing, and non-taxonomic predictions.
+
+        Args:
+            samples: Validated expansion records.
+
+        Returns:
+            Prediction records with ``id`` and ``extended-primitive-ontology-triples``.
+
+        Raises:
+            RuntimeError: If the learner has not been fitted for this task.
+        """
         task = "ontology_expansion"
         if task not in self._train:
             raise RuntimeError("Call fit() for ontology_expansion first.")
@@ -2066,23 +2153,21 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
                 if key not in seen:
                     seen.add(key)
                     triples.append(triple)
-            triples.sort(key=lambda row: (self._expansion_postprocess_relation_order.get(row[1], 9),
-                                          row[1], row[0], row[2]))
-            predictions.append({
-                "id": sample["id"],
-                "extended-primitive-ontology-triples": triples,
-            })
+            triples.sort(key=lambda row: (self._expansion_postprocess_relation_order.get(row[1], 9), row[1], row[0], row[2]))
+            predictions.append({"id": sample["id"], "extended-primitive-ontology-triples": triples})
         return predictions
 
-    # Construction prompt building
     def build_relation_table(self, train_data: list, min_relation_count: Optional[int] = None, min_reflex_count: Optional[int] = None) -> dict:
         """
         Build frequency-ranked inventories of non-taxonomic and reflexive relations.
 
+        This method counts how often each relation appears in the labeled training data and keeps the common ones, along
+        with an example for each. The result tells the construction model which relation names it should use.
+
         Args:
             train_data: Labeled construction records.
-            min_relation_count: Minimum count for non-taxonomic relations; None uses the configured limit.
-            min_reflex_count: Minimum count for reflexive relations, including taxonomic ones; None uses the configured limit.
+            min_relation_count: Minimum count for non-taxonomic relations; ``None`` uses the configured limit.
+            min_reflex_count: Minimum count for reflexive relations, including taxonomic ones; ``None`` uses the configured limit.
 
         Returns:
             Dictionary with non_tax and reflex inventories, counts and example pairs.
@@ -2092,7 +2177,7 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
             >>> learner = GenuineKnowledgePrimitiveLearner()
             >>> records = [{"primitive-ontology-triples": [["car", "has part", "wheel"]]}]
             >>> learner.build_relation_table(records, min_relation_count=1)["non_tax"][0]["relation"]
-            'has part'
+            >>> # 'has part'
         """
         min_relation_count = self.min_relation_count if min_relation_count is None else min_relation_count
         min_reflex_count = self.min_reflex_count if min_reflex_count is None else min_reflex_count
@@ -2134,7 +2219,15 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return {'non_tax': non_tax, 'reflex': reflex}
 
     def _construction_format_relation_table(self, relation_table: dict) -> str:
-        """Format the frequency-ranked relation inventory for prompting."""
+        """
+        Format the frequency-ranked relation inventory for prompting.
+
+        Args:
+            relation_table: Relation inventory from ``build_relation_table``.
+
+        Returns:
+            Relation block text, or an empty string.
+        """
         if not relation_table:
             return ''
         refl_lines = []
@@ -2148,12 +2241,20 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
             ex_str = f'  e.g. ("{ex[0]}", "{ex[1]}")' if ex else ''
             nontax_lines.append(f'''  - "{row['relation']}"  (train count: {row['count']}, reflex: {row['reflex_count']}){ex_str}''')
         return self.construction_relation_prompt.format(
-            reflexive_relations="\n".join(refl_lines),
-            non_taxonomic_relations="\n".join(nontax_lines),
+            reflexive_relations="\n".join(refl_lines), non_taxonomic_relations="\n".join(nontax_lines)
         )
 
     def _construction_format_triple_block(self, triples: list, max_triples: int=0) -> str:
-        """Format a set of ontology triples as a prompt example."""
+        """
+        Format a set of ontology triples as a prompt example.
+
+        Args:
+            triples: Example triples.
+            max_triples: Maximum number of triples to show (0 for all).
+
+        Returns:
+            Formatted triple block.
+        """
         rows = []
         bucket = {'instance-of': 0, 'is-a': 1}
         triples_sorted = sorted(triples or [], key=lambda x: (bucket.get(x[1] if len(x) == 3 else '', 2),))
@@ -2168,8 +2269,17 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
             return '[]'
         return '[\n' + ',\n'.join(rows) + '\n]'
 
-    def _construction_format_examples(self, few_shot: list, max_example_triples: int=0) -> str:
-        """Format the retrieved few-shot examples for prompting."""
+    def _construction_format_examples(self, few_shot: list, max_example_triples: int = 0) -> str:
+        """
+        Format the retrieved few-shot examples for prompting.
+
+        Args:
+            few_shot: Retrieved labeled examples.
+            max_example_triples: Maximum triples per example (0 for all).
+
+        Returns:
+            Examples block text, or an empty string.
+        """
         if not few_shot:
             return ''
         parts = ['============================================================', 'EXAMPLES (retrieved from same-domain training set by similarity)', '============================================================']
@@ -2188,7 +2298,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return '\n'.join(parts)
 
     def _construction_format_domain_block(self, domain: str | None, neighbour_domains: list[str] | None) -> str:
-        """Format a domain hint and retrieved-example domain counts."""
+        """
+        Format a domain hint and retrieved-example domain counts.
+
+        Args:
+            domain: Domain assigned to the passage.
+            neighbour_domains: Domains of the retrieved examples.
+
+        Returns:
+            Domain block text, or an empty string.
+        """
         if not domain:
             return ''
         same = neighbour_domains.count(domain) if neighbour_domains else 0
@@ -2197,8 +2316,20 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
             extras = f'  Of the {len(neighbour_domains)} retrieved few-shot examples, {same} share this domain.\n'
         return self.construction_domain_prompt.format(domain=domain, extras=extras)
 
-    def _construction_build_user_prompt(self, context: str, few_shot: list, domain: str | None=None, relation_table: dict | None=None, max_example_triples: int=0) -> str:
-        """Assemble the construction extraction prompt."""
+    def _construction_build_user_prompt(self, context: str, few_shot: list, domain: str | None = None, relation_table: dict | None = None, max_example_triples: int = 0) -> str:
+        """
+        Assemble the construction extraction prompt.
+
+        Args:
+            context: Text from which to extract triples.
+            few_shot: Labeled examples.
+            domain: Optional domain label.
+            relation_table: Optional relation inventory.
+            max_example_triples: Maximum triples per example (0 for all).
+
+        Returns:
+            User prompt text.
+        """
         header = self.construction_header
         neighbour_domains = [ex.get('__domain__') for ex in few_shot or [] if ex.get('__domain__')]
         domain_block = self._construction_format_domain_block(domain, neighbour_domains)
@@ -2211,7 +2342,8 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         """
         Build the retrieval-augmented construction chat prompt.
 
-        The construction task template is combined with the configured rule, relation, hygiene, domain and demonstration blocks.
+        This method assembles the messages sent to the construction model: the instructions, the allowed relations, an
+        optional domain hint, the retrieved example passages with their triples, and finally the passage to process.
 
         Args:
             context: Text from which to extract triples.
@@ -2228,13 +2360,20 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
             >>> learner = GenuineKnowledgePrimitiveLearner()
             >>> messages = learner.build_construction_prompt("Dogs are animals.", [])
             >>> [message["role"] for message in messages]
-            ['system', 'user']
+            >>> # ['system', 'user']
         """
         return [{'role': 'system', 'content': self.construction_system_prompt}, {'role': 'user', 'content': self._construction_build_user_prompt(context, few_shot, domain, relation_table, max_example_triples)}]
 
-    # Expansion prompt building
     def _expansion_prompt_valid_triples(self, rows) -> list[list[str]]:
-        """Validate triples included in expansion prompt examples."""
+        """
+        Validate triples included in expansion prompt examples.
+
+        Args:
+            rows: Candidate triples.
+
+        Returns:
+            Three-element triples of stripped strings.
+        """
         out: list[list[str]] = []
         for row in rows or []:
             if isinstance(row, (list, tuple)) and len(row) == 3:
@@ -2244,12 +2383,30 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return out
 
     def _expansion_prompt_candidate_pairs(self, types: list[str]) -> list[list[str]]:
-        """Enumerate valid pairs of candidate taxonomy types."""
+        """
+        Enumerate valid pairs of candidate taxonomy types.
+
+        Args:
+            types: Type vocabulary.
+
+        Returns:
+            Ordered pairs of distinct types.
+        """
         clean = [str(x).strip() for x in types or [] if str(x).strip()]
         return [[h, t] for h in clean for t in clean if h != t]
 
     def _expansion_prompt_format_examples(self, few_shot: list[dict], few_shot_domains: list[str] | None, max_example_triples: int) -> str:
-        """Format labeled expansion examples for the extraction prompt."""
+        """
+        Format labeled expansion examples for the extraction prompt.
+
+        Args:
+            few_shot: Labeled expansion examples.
+            few_shot_domains: Optional domain labels for the examples.
+            max_example_triples: Maximum target triples per example (0 for all).
+
+        Returns:
+            Examples block text, or an empty string.
+        """
         if not few_shot:
             return ''
         domain_list = list(few_shot_domains or [])
@@ -2263,12 +2420,12 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
             blocks.append(f'Example {i}:\n{json.dumps(block, ensure_ascii=False, indent=2)}')
         return '\n\n'.join(blocks)
 
-    def build_expansion_prompt(self, item: dict, few_shot: list[dict], item_domain: str, few_shot_domains: list[str] | None=None, max_example_triples: int = 0) -> list[dict]:
+    def build_expansion_prompt(self, item: dict, few_shot: list[dict], item_domain: str, few_shot_domains: list[str] | None = None, max_example_triples: int = 0) -> list[dict]:
         """
         Build the closed-vocabulary expansion chat prompt from ``expansion_prompt``.
 
-        The template receives the domain, formatted demonstrations and serialized
-        input record with candidate pairs. Escape literal braces as doubled braces.
+        This method assembles the messages sent to the expansion models: the domain, a few labeled examples, and the record to extend
+        together with every pair of its types that could be linked. Escape literal braces in a custom template as doubled braces.
 
         Args:
             item: Record with context, terms, types and initial triples.
@@ -2286,7 +2443,7 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
             >>> item = {"context": "Dogs are animals.", "terms": [], "types": ["dog", "animal"]}
             >>> messages = learner.build_expansion_prompt(item, [], "Biomedical")
             >>> [message["role"] for message in messages]
-            ['system', 'user']
+            >>> # ['system', 'user']
         """
         terms = [str(x).strip() for x in item.get('terms', []) if str(x).strip()]
         types = [str(x).strip() for x in item.get('types', []) if str(x).strip()]
@@ -2294,19 +2451,31 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         examples = self._expansion_prompt_format_examples(few_shot, few_shot_domains, max_example_triples)
         task = {'domain': item_domain, 'context': item.get('context', ''), 'terms': terms, 'types': types, 'initial-primitive-ontology-triples': [tri for tri in self._expansion_prompt_valid_triples(item.get('initial-primitive-ontology-triples', [])) if tri[1] in {'is-a', 'instance-of'}], 'candidate is-a type pairs [head, tail]': candidate_pairs, 'candidate instance-of pairs [head, tail]': [[term, typ] for term in terms for typ in types]}
         # Render the configurable template with the closed-vocabulary candidate payload.
-        user = self.expansion_prompt.format(
-            item_domain=item_domain, examples=examples or "(none)",
-            task=json.dumps(task, ensure_ascii=False, indent=2),
-        )
+        user = self.expansion_prompt.format(item_domain=item_domain, examples=examples or "(none)", task=json.dumps(task, ensure_ascii=False, indent=2))
         return [{'role': 'system', 'content': self.expansion_system_prompt}, {'role': 'user', 'content': user}]
 
-    # Expansion taxonomy canonicalization
     def _expansion_postprocess_compact(self, value: Any) -> str:
-        """Normalize an ontology label for comparison."""
+        """
+        Normalize an ontology label for comparison.
+
+        Args:
+            value: Label to normalize.
+
+        Returns:
+            Lowercase key containing only letters and digits.
+        """
         return re.sub('[^a-z0-9]+', '', str(value or '').lower())
 
     def _expansion_postprocess_normalize_relation(self, value: Any) -> str:
-        """Map relation aliases to canonical taxonomy relation names."""
+        """
+        Map relation aliases to canonical taxonomy relation names.
+
+        Args:
+            value: Relation label.
+
+        Returns:
+            Canonical relation name, or the stripped label.
+        """
         rel = self._expansion_postprocess_compact(value)
         if rel in {'isa', 'subclassof'}:
             return self._expansion_postprocess_taxonomy_relation
@@ -2315,7 +2484,15 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return str(value or '').strip()
 
     def _expansion_postprocess_valid_triples(self, rows: Any) -> list[list[str]]:
-        """Validate triples before expansion post-processing."""
+        """
+        Validate triples before expansion post-processing.
+
+        Args:
+            rows: Candidate triples.
+
+        Returns:
+            Three-element triples of non-empty stripped strings.
+        """
         out: list[list[str]] = []
         for row in rows or []:
             if not isinstance(row, (list, tuple)) or len(row) != 3:
@@ -2326,15 +2503,39 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return out
 
     def _expansion_postprocess_triple_compact(self, row: list[str] | tuple[str, str, str]) -> tuple[str, str, str]:
-        """Compute a normalized triple key for comparison."""
+        """
+        Compute a normalized triple key for comparison.
+
+        Args:
+            row: Triple to normalize.
+
+        Returns:
+            Compact head, canonical relation and compact tail.
+        """
         return (self._expansion_postprocess_compact(row[0]), self._expansion_postprocess_normalize_relation(row[1]), self._expansion_postprocess_compact(row[2]))
 
     def _expansion_postprocess_triple_literal_key(self, row: list[str] | tuple[str, str, str]) -> tuple[str, str, str]:
-        """Compute a relation-sensitive triple key."""
+        """
+        Compute a relation-sensitive triple key.
+
+        Args:
+            row: Triple to normalize.
+
+        Returns:
+            Compact head, original relation and compact tail.
+        """
         return (self._expansion_postprocess_compact(row[0]), str(row[1]).strip(), self._expansion_postprocess_compact(row[2]))
 
     def _expansion_postprocess_deduplicate_sorted(self, rows: list[list[str]]) -> list[list[str]]:
-        """Remove normalized duplicates and sort predicted triples."""
+        """
+        Remove normalized duplicates and sort predicted triples.
+
+        Args:
+            rows: Predicted triples.
+
+        Returns:
+            Sorted triples without normalized duplicates.
+        """
         seen: set[tuple[str, str, str]] = set()
         out: list[list[str]] = []
         for row in self._expansion_postprocess_valid_triples(rows):
@@ -2347,7 +2548,15 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return out
 
     def _expansion_postprocess_deduplicate_sorted_exact(self, rows: list[list[str]]) -> list[list[str]]:
-        """Remove exact duplicates and sort predicted triples."""
+        """
+        Remove exact duplicates and sort predicted triples.
+
+        Args:
+            rows: Predicted triples.
+
+        Returns:
+            Sorted triples without relation-sensitive duplicates.
+        """
         seen: set[tuple[str, str, str]] = set()
         out: list[list[str]] = []
         for row in self._expansion_postprocess_valid_triples(rows):
@@ -2360,15 +2569,39 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return out
 
     def _expansion_postprocess_initial_compact_set(self, item: dict[str, Any]) -> set[tuple[str, str, str]]:
-        """Collect normalized initial-ontology triples."""
+        """
+        Collect normalized initial-ontology triples.
+
+        Args:
+            item: Expansion record.
+
+        Returns:
+            Normalized keys of the initial triples.
+        """
         return {self._expansion_postprocess_triple_compact(row) for row in self._expansion_postprocess_valid_triples(item.get(self._expansion_postprocess_initial_triples_key, [])) if self._expansion_postprocess_normalize_relation(row[1]) in {self._expansion_postprocess_term_relation, self._expansion_postprocess_taxonomy_relation}}
 
     def _expansion_postprocess_initial_literal_set(self, item: dict[str, Any]) -> set[tuple[str, str, str]]:
-        """Collect relation-sensitive initial-ontology triples."""
+        """
+        Collect relation-sensitive initial-ontology triples.
+
+        Args:
+            item: Expansion record.
+
+        Returns:
+            Relation-sensitive keys of the initial triples.
+        """
         return {self._expansion_postprocess_triple_literal_key(row) for row in self._expansion_postprocess_valid_triples(item.get(self._expansion_postprocess_initial_triples_key, []))}
 
     def _expansion_postprocess_surface_map(self, values: Any) -> dict[str, str]:
-        """Build a map of normalized labels to original surfaces."""
+        """
+        Build a map of normalized labels to original surfaces.
+
+        Args:
+            values: Labels to index.
+
+        Returns:
+            First surface seen for each compact label.
+        """
         out: dict[str, str] = {}
         for value in values or []:
             surface = str(value).strip()
@@ -2381,9 +2614,9 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         """
         Normalize relation aliases and map taxonomy labels to the supplied type vocabulary.
 
-        Taxonomy self-loops and out-of-vocabulary taxonomy edges are removed.
-        Term-typing triples retain their surfaces; vocabulary filtering for those
-        triples is performed earlier in the prediction pipeline.
+        This method tidies predicted expansion triples. Different spellings of the same relation are unified, and taxonomy
+        labels are matched back to the record's own type names; links that point to themselves or to unknown types are
+        dropped. Term-typing triples keep their labels, since they are filtered earlier in prediction.
 
         Args:
             rows: Predicted term-typing and taxonomy triples.
@@ -2397,7 +2630,7 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
             >>> learner = GenuineKnowledgePrimitiveLearner()
             >>> item = {"types": ["Dog", "Animal"], "initial-primitive-ontology-triples": []}
             >>> learner.canonicalize_expansion_taxonomy([["dog", "isa", "animal"]], item)[1]
-            [['Dog', 'is-a', 'Animal']]
+            >>> # [['Dog', 'is-a', 'Animal']]
         """
         types = self._expansion_postprocess_surface_map(item.get('types', []))
         initial = self._expansion_postprocess_initial_compact_set(item)
@@ -2429,28 +2662,67 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
                 stats['dropped_relation'] += 1
         return (self._expansion_postprocess_deduplicate_sorted_exact(term_rows), self._expansion_postprocess_deduplicate_sorted(tax_rows), stats)
 
-    # Construction non-taxonomic rules
     def _construction_non_taxonomic_compact(self, value: Any) -> str:
-        """Create a compact comparison key for an ontology label."""
+        """
+        Create a compact comparison key for an ontology label.
+
+        Args:
+            value: Label to normalize.
+
+        Returns:
+            Lowercase key containing only letters and digits.
+        """
         return ''.join((ch for ch in str(value or '').lower() if ch.isalnum()))
 
     def _construction_non_taxonomic_relation_family(self, value: Any) -> str:
-        """Identify a normalized non-taxonomic relation family."""
+        """
+        Identify a normalized non-taxonomic relation family.
+
+        Args:
+            value: Relation label.
+
+        Returns:
+            Relation family key.
+        """
         raw = self._construction_non_taxonomic_compact(value)
         if raw in {'sameas', 'exactmatch'}:
             return 'equivalentclass'
         return raw
 
     def _construction_non_taxonomic_surface(self, value: Any) -> str:
-        """Normalize whitespace in a relation or entity label."""
+        """
+        Normalize whitespace in a relation or entity label.
+
+        Args:
+            value: Label to normalize.
+
+        Returns:
+            Label with collapsed whitespace.
+        """
         return re.sub('\\s+', ' ', str(value or '').strip())
 
     def _construction_non_taxonomic_valid_triple(self, row: Any) -> bool:
-        """Validate a three-element ontology triple."""
+        """
+        Validate a three-element ontology triple.
+
+        Args:
+            row: Candidate triple.
+
+        Returns:
+            ``True`` if the triple has three non-empty strings.
+        """
         return isinstance(row, list) and len(row) == 3 and all((isinstance(x, str) and x.strip() for x in row))
 
     def _build_construction_relation_map(self, train_rows: list) -> dict[str, str]:
-        """Choose canonical relation labels from training frequencies."""
+        """
+        Choose canonical relation labels from training frequencies.
+
+        Args:
+            train_rows: Labeled construction records.
+
+        Returns:
+            Most frequent surface for each relation family.
+        """
         seen: dict[str, Counter] = defaultdict(Counter)
         for row in train_rows or []:
             for tr in row.get('primitive-ontology-triples', []) or []:
@@ -2463,7 +2735,15 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return {fam: counter.most_common(1)[0][0] for fam, counter in seen.items()}
 
     def _build_symmetric_relations(self, train_rows: list) -> set[str]:
-        """Find relation families supported in both directions."""
+        """
+        Find relation families supported in both directions.
+
+        Args:
+            train_rows: Labeled construction records.
+
+        Returns:
+            Relation families observed in both directions.
+        """
         edges: set[tuple[str, str, str]] = set()
         for row in train_rows or []:
             for tr in row.get('primitive-ontology-triples', []) or []:
@@ -2476,11 +2756,27 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return {r for h, r, t in edges if h != t and (t, r, h) in edges}
 
     def _construction_non_taxonomic_row_key(self, tr: list[str] | tuple[str, str, str]) -> tuple[str, str, str]:
-        """Compute the normalized comparison key for a triple."""
+        """
+        Compute the normalized comparison key for a triple.
+
+        Args:
+            tr: Triple to normalize.
+
+        Returns:
+            Compact head, relation family and compact tail.
+        """
         return (self._construction_non_taxonomic_compact(tr[0]), self._construction_non_taxonomic_relation_family(tr[1]), self._construction_non_taxonomic_compact(tr[2]))
 
     def _construction_non_taxonomic_expanded_triples(self, triples: Iterable[list[str] | tuple[str, str, str]]) -> set[tuple[str, str, str]]:
-        """Include reverse edges for symmetric relation families."""
+        """
+        Include reverse edges for symmetric relation families.
+
+        Args:
+            triples: Triples to index.
+
+        Returns:
+            Normalized keys, with reverse keys for symmetric relations.
+        """
         out: set[tuple[str, str, str]] = set()
         for tr in triples:
             if len(tr) != 3:
@@ -2494,7 +2790,15 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return out
 
     def _construction_non_taxonomic_deduplicate_rows(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Remove duplicate ontology triples from prediction records."""
+        """
+        Remove duplicate ontology triples from prediction records.
+
+        Args:
+            rows: Construction prediction records.
+
+        Returns:
+            Prediction records without duplicate triples.
+        """
         out = []
         for row in rows:
             seen = set()
@@ -2511,7 +2815,15 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return out
 
     def _construction_non_taxonomic_row_surfaces(self, triples: list[list[str]]) -> dict[str, str]:
-        """Collect the preferred surface form for each predicted entity."""
+        """
+        Collect the preferred surface form for each predicted entity.
+
+        Args:
+            triples: Predicted triples.
+
+        Returns:
+            First surface seen for each compact entity label.
+        """
         out: dict[str, str] = {}
         for tr in triples:
             if self._construction_non_taxonomic_valid_triple(tr):
@@ -2519,8 +2831,17 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
                 out.setdefault(self._construction_non_taxonomic_compact(tr[2]), self._construction_non_taxonomic_surface(tr[2]))
         return out
 
-    def _construction_non_taxonomic_row_existing(self, triples: list[list[str]], *, expand_symmetric: bool=True) -> set[tuple[str, str, str]]:
-        """Collect existing triple keys with optional symmetric expansion."""
+    def _construction_non_taxonomic_row_existing(self, triples: list[list[str]], *, expand_symmetric: bool = True) -> set[tuple[str, str, str]]:
+        """
+        Collect existing triple keys with optional symmetric expansion.
+
+        Args:
+            triples: Predicted triples.
+            expand_symmetric: Whether to add reverse keys for symmetric relations.
+
+        Returns:
+            Normalized keys of the existing triples.
+        """
         out = set()
         for tr in triples:
             if not self._construction_non_taxonomic_valid_triple(tr):
@@ -2532,7 +2853,17 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return out
 
     def _construction_non_taxonomic_add_triple(self, triples: list[list[str]], existing: set[tuple[str, str, str]], triple: list[str]) -> bool:
-        """Append a valid triple unless an equivalent edge already exists."""
+        """
+        Append a valid triple unless an equivalent edge already exists.
+
+        Args:
+            triples: Triples to extend in place.
+            existing: Normalized keys of the existing triples, updated in place.
+            triple: Triple to add.
+
+        Returns:
+            ``True`` if the triple was added.
+        """
         key = self._construction_non_taxonomic_row_key(triple)
         if not key[0] or not key[1] or (not key[2]) or (key in existing):
             return False
@@ -2543,13 +2874,29 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return True
 
     def _construction_non_taxonomic_label_regex(self, label: str) -> str:
-        """Build a boundary-aware pattern for an entity label."""
+        """
+        Build a boundary-aware pattern for an entity label.
+
+        Args:
+            label: Entity label.
+
+        Returns:
+            Regular expression matching the label as whole words.
+        """
         parts = [re.escape(''.join((ch for ch in part if ch.isalnum()))) for part in re.split('[\\W_]+', str(label or '').lower())]
         parts = [part for part in parts if part]
         return '\\b' + '[\\s_\\-]*'.join(parts) + '\\b' if parts else re.escape(str(label or '').lower())
 
     def _construction_non_taxonomic_title_content(self, context: str) -> tuple[str, str]:
-        """Separate document title and content for evidence checks."""
+        """
+        Separate document title and content for evidence checks.
+
+        Args:
+            context: Source passage.
+
+        Returns:
+            Title and content; the title is empty if the passage has none.
+        """
         text = re.sub('\\s+', ' ', context or '').strip()
         match = re.search('title:\\s*(.*?)\\s*content:\\s*(.*)', text, flags=re.I | re.S)
         if not match:
@@ -2557,16 +2904,43 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return (match.group(1), match.group(2))
 
     def _construction_non_taxonomic_content_has_label(self, context: str, label: str) -> bool:
-        """Check whether a label appears in the document body."""
+        """
+        Check whether a label appears in the document body.
+
+        Args:
+            context: Source passage.
+            label: Entity label.
+
+        Returns:
+            ``True`` if the label occurs in the content.
+        """
         _, content = self._construction_non_taxonomic_title_content(context)
         return re.search(self._construction_non_taxonomic_label_regex(label), content.lower(), flags=re.I) is not None
 
     def _construction_non_taxonomic_has_label(self, context: str, label: str) -> bool:
-        """Check whether a label appears in the source context."""
+        """
+        Check whether a label appears in the source context.
+
+        Args:
+            context: Source passage.
+            label: Entity label.
+
+        Returns:
+            ``True`` if the label occurs in the passage.
+        """
         return re.search(self._construction_non_taxonomic_label_regex(label), str(context or '').lower(), flags=re.I) is not None
 
     def _construction_non_taxonomic_same_sentence(self, context: str, labels: list[str]) -> str:
-        """Find the nearest sentence containing the target labels."""
+        """
+        Find the nearest sentence containing the target labels.
+
+        Args:
+            context: Source passage.
+            labels: Entity labels to locate.
+
+        Returns:
+            First sentence with all labels, else one with any label, else the start of the passage.
+        """
         text = re.sub('\\s+', ' ', context or '').strip()
         sentences = re.split('(?<=[.!?])\\s+', text)
         for sent in sentences:
@@ -2578,11 +2952,31 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return text[:260]
 
     def _construction_non_taxonomic_matches_any_pattern(self, patterns: list[str], text: str) -> bool:
-        """Check whether text matches any supplied regular expression."""
+        """
+        Check whether text matches any supplied regular expression.
+
+        Args:
+            patterns: Regular expressions.
+            text: Text to search.
+
+        Returns:
+            ``True`` if any pattern matches.
+        """
         return any((re.search(pattern, text, flags=re.I) for pattern in patterns))
 
-    def _construction_non_taxonomic_definition_grounding(self, rows: list[dict[str, Any]], contexts: dict[str, str]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        """Remove unsupported self-definition relations."""
+    def _construction_non_taxonomic_definition_grounding(
+        self, rows: list[dict[str, Any]], contexts: dict[str, str]
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """
+        Remove unsupported self-definition relations.
+
+        Args:
+            rows: Construction prediction records.
+            contexts: Source passages keyed by sample ID.
+
+        Returns:
+            Filtered prediction records and removal statistics.
+        """
         out = []
         dropped = []
         for row in rows:
@@ -2598,7 +2992,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return (out, {'dropped': len(dropped), 'dropped_examples': dropped[:80]})
 
     def _construction_non_taxonomic_train_exact_edges(self, train_rows: list[dict[str, Any]], allowed: set[str]) -> list[dict[str, str]]:
-        """Extract distinct training relation edges from allowed families."""
+        """
+        Extract distinct training relation edges from allowed families.
+
+        Args:
+            train_rows: Labeled construction records.
+            allowed: Relation families to keep.
+
+        Returns:
+            Distinct edges with compact labels, surfaces and relation family.
+        """
         seen = set()
         out = []
         for row in train_rows:
@@ -2619,7 +3022,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return out
 
     def _recover_structural_relations(self, rows: list[dict[str, Any]], train_rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        """Restore training-supported equivalence and structural edges."""
+        """
+        Restore training-supported equivalence and structural edges.
+
+        Args:
+            rows: Construction prediction records.
+            train_rows: Labeled construction records.
+
+        Returns:
+            Prediction records with recovered edges and addition statistics.
+        """
         edges = self._construction_non_taxonomic_train_exact_edges(train_rows, {'equivalentclass', 'partof', 'treeview'})
         out = []
         added = []
@@ -2638,7 +3050,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return (out, {'added': len(added), 'added_by_relation': dict(Counter((item['relation'] for item in added))), 'added_examples': added[:80]})
 
     def _construction_non_taxonomic_drop_type_class(self, rows: list[dict[str, Any]], contexts: dict[str, str]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        """Remove unsupported type-to-class annotations."""
+        """
+        Remove unsupported type-to-class annotations.
+
+        Args:
+            rows: Construction prediction records.
+            contexts: Source passages keyed by sample ID.
+
+        Returns:
+            Filtered prediction records and removal statistics.
+        """
         out = []
         removed = []
         for row in rows:
@@ -2658,7 +3079,15 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return (out, {'removed': len(removed), 'removed_examples': removed[:80]})
 
     def _construction_non_taxonomic_train_self_definition_edges(self, train_rows: list[dict[str, Any]]) -> set[tuple[str, str, str]]:
-        """Collect observed reflexive definition triples from training."""
+        """
+        Collect observed reflexive definition triples from training.
+
+        Args:
+            train_rows: Labeled construction records.
+
+        Returns:
+            Normalized keys of reflexive definition triples.
+        """
         seen = set()
         for row in train_rows:
             for tr in row.get('primitive-ontology-triples', []) or []:
@@ -2669,7 +3098,15 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return seen
 
     def _construction_non_taxonomic_taxonomy_incoming(self, triples: list[list[str]]) -> Counter[str]:
-        """Count incoming hierarchical edges for each ontology entity."""
+        """
+        Count incoming hierarchical edges for each ontology entity.
+
+        Args:
+            triples: Predicted triples.
+
+        Returns:
+            Number of taxonomic children per compact entity label.
+        """
         incoming: Counter[str] = Counter()
         for tr in triples:
             if self._construction_non_taxonomic_valid_triple(tr):
@@ -2679,7 +3116,17 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return incoming
 
     def _definition_shape_drop_reason(self, tr: list[str], incoming: Counter[str], train_self: set[tuple[str, str, str]]) -> str:
-        """Determine whether a reflexive definition has an invalid shape."""
+        """
+        Determine whether a reflexive definition has an invalid shape.
+
+        Args:
+            tr: Triple to check.
+            incoming: Taxonomic child counts per entity.
+            train_self: Reflexive definition keys observed in training.
+
+        Returns:
+            Reasons joined by ``+``, or an empty string if the triple is kept.
+        """
         h, r, t = self._construction_non_taxonomic_row_key(tr)
         if r != 'isdefinedby' or h != t or (h, r, t) in train_self:
             return ''
@@ -2694,7 +3141,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return '+'.join(reasons)
 
     def _construction_non_taxonomic_definition_shape(self, rows: list[dict[str, Any]], train_rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        """Remove reflexive definitions rejected by shape constraints."""
+        """
+        Remove reflexive definitions rejected by shape constraints.
+
+        Args:
+            rows: Construction prediction records.
+            train_rows: Labeled construction records.
+
+        Returns:
+            Filtered prediction records and removal statistics.
+        """
         train_self = self._construction_non_taxonomic_train_self_definition_edges(train_rows)
         out = []
         removed = []
@@ -2714,12 +3170,30 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return (out, {'train_self_isdef_edges': len(train_self), 'removed': len(removed), 'removed_by_reason': dict(counts), 'removed_examples': removed[:80]})
 
     def _construction_non_taxonomic_label_whitespace_pattern(self, label: str) -> str:
-        """Build a whitespace-tolerant regex for an ontology label."""
+        """
+        Build a whitespace-tolerant regex for an ontology label.
+
+        Args:
+            label: Entity label.
+
+        Returns:
+            Regular expression allowing any whitespace between words.
+        """
         parts = [re.escape(part) for part in re.split('\\s+', self._construction_non_taxonomic_surface(label).lower()) if part]
         return '\\s+'.join(parts)
 
     def _construction_non_taxonomic_same_sentence_pair(self, context: str, head: str, tail: str) -> str:
-        """Find a sentence containing both ontology labels."""
+        """
+        Find a sentence containing both ontology labels.
+
+        Args:
+            context: Source passage.
+            head: Head label.
+            tail: Tail label.
+
+        Returns:
+            Matching lowercase sentence, or an empty string.
+        """
         h = self._construction_non_taxonomic_label_whitespace_pattern(head)
         t = self._construction_non_taxonomic_label_whitespace_pattern(tail)
         for sent in re.split('(?<=[.!?])\\s+', (context or '').lower()):
@@ -2728,7 +3202,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return ''
 
     def _construction_non_taxonomic_disjoint_veto_reason(self, context: str, triple: list[str]) -> str | None:
-        """Identify contexts that invalidate a disjointness relation."""
+        """
+        Identify contexts that invalidate a disjointness relation.
+
+        Args:
+            context: Source passage.
+            triple: Disjointness triple.
+
+        Returns:
+            Veto reason, or ``None`` if the triple is kept.
+        """
         head, rel, tail = triple
         if self._construction_non_taxonomic_relation_family(rel) != 'disjointwith':
             return None
@@ -2757,7 +3240,15 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return None
 
     def _construction_non_taxonomic_train_disjoint_edges(self, train_rows: list[dict[str, Any]]) -> dict[tuple[str, str], list[dict[str, str]]]:
-        """Index labeled disjointness edges by entity pair."""
+        """
+        Index labeled disjointness edges by entity pair.
+
+        Args:
+            train_rows: Labeled construction records.
+
+        Returns:
+            Disjointness edges keyed by sorted compact entity pair.
+        """
         by_endpoint: dict[tuple[str, str], list[dict[str, str]]] = defaultdict(list)
         seen = set()
         for row in train_rows:
@@ -2775,7 +3266,17 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return by_endpoint
 
     def _construction_non_taxonomic_train_seen_disjoint(self, rows: list[dict[str, Any]], train_rows: list[dict[str, Any]], contexts: dict[str, str]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        """Recover eligible train-seen disjointness relations."""
+        """
+        Recover eligible train-seen disjointness relations.
+
+        Args:
+            rows: Construction prediction records.
+            train_rows: Labeled construction records.
+            contexts: Source passages keyed by sample ID.
+
+        Returns:
+            Prediction records with recovered disjointness edges and recovery statistics.
+        """
         edges_by_endpoint = self._construction_non_taxonomic_train_disjoint_edges(train_rows)
         out = []
         added = []
@@ -2809,7 +3310,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return (out, {'train_endpoint_buckets': len(edges_by_endpoint), 'added': len(added), 'vetoed': len(vetoed), 'skipped_existing': skipped_existing, 'vetoed_by_reason': dict(Counter((item['reason'] for item in vetoed))), 'added_examples': added[:80], 'vetoed_examples': vetoed[:80]})
 
     def _construction_non_taxonomic_common_prefix_length(self, a: str, b: str) -> int:
-        """Count matching characters at the start of two strings."""
+        """
+        Count matching characters at the start of two strings.
+
+        Args:
+            a: First string.
+            b: Second string.
+
+        Returns:
+            Length of the common prefix.
+        """
         n = 0
         for ca, cb in zip(a, b):
             if ca != cb:
@@ -2818,7 +3328,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return n
 
     def _construction_non_taxonomic_common_suffix_length(self, a: str, b: str) -> int:
-        """Count matching characters at the end of two strings."""
+        """
+        Count matching characters at the end of two strings.
+
+        Args:
+            a: First string.
+            b: Second string.
+
+        Returns:
+            Length of the common suffix.
+        """
         n = 0
         for ca, cb in zip(reversed(a), reversed(b)):
             if ca != cb:
@@ -2827,7 +3346,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return n
 
     def _construction_non_taxonomic_is_simple_ing_variant(self, a: str, b: str) -> bool:
-        """Detect simple verb and gerund variants."""
+        """
+        Detect simple verb and gerund variants.
+
+        Args:
+            a: First label.
+            b: Second label.
+
+        Returns:
+            ``True`` if one label is the ``-ing`` form of the other.
+        """
         ca, cb = (self._construction_non_taxonomic_compact(a), self._construction_non_taxonomic_compact(b))
         if not ca or not cb or ca == cb:
             return False
@@ -2843,7 +3371,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return False
 
     def _construction_non_taxonomic_close_modifier_variant(self, a: str, b: str) -> bool:
-        """Detect closely related entity modifiers."""
+        """
+        Detect closely related entity modifiers.
+
+        Args:
+            a: First label.
+            b: Second label.
+
+        Returns:
+            ``True`` if the labels differ only by a close modifier.
+        """
         aw, bw = (self._construction_non_taxonomic_tokenize_words(a), self._construction_non_taxonomic_tokenize_words(b))
         if len(aw) == len(bw) and len(aw) >= 2:
             diffs = [(x, y) for x, y in zip(aw, bw) if x != y]
@@ -2857,7 +3394,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return False
 
     def _construction_non_taxonomic_lexical_alias_shape(self, a: str, b: str) -> bool:
-        """Recognize lexical shapes compatible with equivalence."""
+        """
+        Recognize lexical shapes compatible with equivalence.
+
+        Args:
+            a: First label.
+            b: Second label.
+
+        Returns:
+            ``True`` if the labels look like lexical aliases.
+        """
         ca, cb = (self._construction_non_taxonomic_compact(a), self._construction_non_taxonomic_compact(b))
         if not ca or not cb:
             return False
@@ -2869,7 +3415,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return False
 
     def _construction_non_taxonomic_same_head_subtype_modifier(self, a: str, b: str) -> bool:
-        """Check whether phrases differ in a related modifier."""
+        """
+        Check whether phrases differ in a related modifier.
+
+        Args:
+            a: First label.
+            b: Second label.
+
+        Returns:
+            ``True`` if the labels share a head word but differ in a modifier.
+        """
         aw, bw = (self._construction_non_taxonomic_tokenize_words(a), self._construction_non_taxonomic_tokenize_words(b))
         if len(aw) != 2 or len(bw) != 2 or aw[1] != bw[1] or (aw[0] == bw[0]):
             return False
@@ -2877,7 +3432,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return x.endswith(y) and len(x) > len(y) + 1 or (y.endswith(x) and len(y) > len(x) + 1)
 
     def _construction_non_taxonomic_shape_reason_drop(self, cand: dict[str, Any], reason: str) -> bool:
-        """Check whether a model judgment justifies removing equivalence."""
+        """
+        Check whether a model judgment justifies removing equivalence.
+
+        Args:
+            cand: Equivalence candidate with head and tail.
+            reason: Judge's reason for dropping it.
+
+        Returns:
+            ``True`` if the equivalence should be removed.
+        """
         head, tail = (str(cand.get('head', '')), str(cand.get('tail', '')))
         text = reason.lower()
         if self._construction_non_taxonomic_is_simple_ing_variant(head, tail):
@@ -2893,7 +3457,17 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return False
 
     def _construction_non_taxonomic_equivalence_same_sentence(self, context: str, head: str, tail: str) -> list[str]:
-        """Collect sentences supporting a proposed equivalence."""
+        """
+        Collect sentences supporting a proposed equivalence.
+
+        Args:
+            context: Source passage.
+            head: Head label.
+            tail: Tail label.
+
+        Returns:
+            Up to three sentences mentioning both labels.
+        """
         text = re.sub('\\s+', ' ', context or '').strip()
         hpat = self._construction_non_taxonomic_label_regex(head)
         tpat = self._construction_non_taxonomic_label_regex(tail)
@@ -2904,7 +3478,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return out[:3]
 
     def _construction_non_taxonomic_build_equivalence_prune_documents(self, rows: list[dict[str, Any]], contexts: dict[str, str]) -> list[dict[str, Any]]:
-        """Build equivalence candidates and graph evidence for judging."""
+        """
+        Build equivalence candidates and graph evidence for judging.
+
+        Args:
+            rows: Construction prediction records.
+            contexts: Source passages keyed by sample ID.
+
+        Returns:
+            Judge documents with context and numbered equivalence candidates.
+        """
         docs = []
         for row in rows:
             sid = str(row['id'])
@@ -2934,11 +3517,27 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return docs
 
     def _construction_non_taxonomic_tokenize_words(self, value: str) -> list[str]:
-        """Tokenize a string into lowercase ontology words."""
+        """
+        Tokenize a string into lowercase ontology words.
+
+        Args:
+            value: Text to tokenize.
+
+        Returns:
+            Lowercase word tokens.
+        """
         return re.findall('[A-Za-z0-9]+', str(value or '').lower())
 
     def _construction_non_taxonomic_train_edges_for_judge(self, train_rows: list[dict[str, Any]]) -> list[tuple[str, str, str]]:
-        """Collect training-supported relations for verification."""
+        """
+        Collect training-supported relations for verification.
+
+        Args:
+            train_rows: Labeled construction records.
+
+        Returns:
+            Distinct compact head, relation family and compact tail edges.
+        """
         seen = set()
         out = []
         for row in train_rows:
@@ -2959,7 +3558,17 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return out
 
     def _construction_non_taxonomic_build_train_candidate_documents(self, rows: list[dict[str, Any]], test_rows: list[dict[str, Any]], train_edges: list[tuple[str, str, str]]) -> list[dict[str, Any]]:
-        """Assemble passage-specific train-seen relation candidates."""
+        """
+        Assemble passage-specific train-seen relation candidates.
+
+        Args:
+            rows: Construction prediction records.
+            test_rows: Records with sample IDs and source contexts.
+            train_edges: Training-supported edges from ``_construction_non_taxonomic_train_edges_for_judge``.
+
+        Returns:
+            Judge documents with context and numbered relation candidates.
+        """
         contexts = {str(row['id']): str(row.get('context', '')) for row in test_rows}
         docs = []
         for idx, row in enumerate(rows):
@@ -2978,29 +3587,68 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
                 docs.append({'idx': idx, 'id': str(row['id']), 'context': contexts.get(str(row['id']), ''), 'candidates': candidates})
         return docs
 
-    # Expansion non-taxonomic rules
     def _expansion_non_taxonomic_compact(self, value: Any) -> str:
-        """Create a compact comparison key for an ontology label."""
+        """
+        Create a compact comparison key for an ontology label.
+
+        Args:
+            value: Label to normalize.
+
+        Returns:
+            Lowercase key containing only letters and digits.
+        """
         return re.sub('[\\W_]+', '', str(value or '').lower(), flags=re.UNICODE)
 
     def _expansion_non_taxonomic_normalize_words(self, value: Any) -> str:
-        """Normalize casing, underscores, and whitespace in a label."""
+        """
+        Normalize casing, underscores, and whitespace in a label.
+
+        Args:
+            value: Label to normalize.
+
+        Returns:
+            Lowercase label with single spaces.
+        """
         return re.sub('\\s+', ' ', str(value or '').strip().lower().replace('_', ' ')).strip()
 
     def _expansion_non_taxonomic_normalize_relation(self, value: Any) -> str:
-        """Canonicalize an ontology relation using training labels."""
+        """
+        Canonicalize an ontology relation using training labels.
+
+        Args:
+            value: Relation label.
+
+        Returns:
+            Canonical relation surface, or the stripped label.
+        """
         key = self._expansion_non_taxonomic_compact(value)
         return self._expansion_relation_surfaces.get(key, str(value or '').strip())
 
     def _expansion_non_taxonomic_relation_kind(self, value: Any) -> str:
-        """Distinguish taxonomic from non-taxonomic relations."""
+        """
+        Distinguish taxonomic from non-taxonomic relations.
+
+        Args:
+            value: Relation label.
+
+        Returns:
+            ``"tax"`` or ``"non-tax"``.
+        """
         rel = self._expansion_non_taxonomic_normalize_relation(value)
         if self._expansion_non_taxonomic_compact(rel) in self._expansion_taxonomy_relations:
             return 'tax'
         return 'non-tax'
 
     def _expansion_non_taxonomic_valid_triples(self, rows: Any) -> list[list[str]]:
-        """Filter invalid or incomplete ontology triples."""
+        """
+        Filter invalid or incomplete ontology triples.
+
+        Args:
+            rows: Candidate triples.
+
+        Returns:
+            Three-element triples of non-empty stripped strings.
+        """
         out: list[list[str]] = []
         for row in rows or []:
             if not isinstance(row, (list, tuple)) or len(row) != 3:
@@ -3011,7 +3659,15 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return out
 
     def _expansion_non_taxonomic_type_surfaces(self, item: dict[str, Any]) -> dict[str, str]:
-        """Map normalized ontology types to their original labels."""
+        """
+        Map normalized ontology types to their original labels.
+
+        Args:
+            item: Expansion record.
+
+        Returns:
+            Type surfaces keyed by compact label.
+        """
         out: dict[str, str] = {}
         for value in item.get('types', []) or []:
             surface = str(value).strip()
@@ -3021,7 +3677,15 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return out
 
     def _expansion_non_taxonomic_term_type_surfaces(self, item: dict[str, Any]) -> dict[str, str]:
-        """Map normalized terms and types to their original labels."""
+        """
+        Map normalized terms and types to their original labels.
+
+        Args:
+            item: Expansion record.
+
+        Returns:
+            Term and type surfaces keyed by compact label.
+        """
         out = self._expansion_non_taxonomic_type_surfaces(item)
         for value in item.get('terms', []) or []:
             surface = str(value).strip()
@@ -3031,14 +3695,30 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return out
 
     def _expansion_non_taxonomic_initial_keys(self, item: dict[str, Any]) -> set[tuple[str, str, str]]:
-        """Collect normalized triples from the initial ontology."""
+        """
+        Collect normalized triples from the initial ontology.
+
+        Args:
+            item: Expansion record.
+
+        Returns:
+            Normalized keys of the initial triples.
+        """
         out: set[tuple[str, str, str]] = set()
         for head, rel, tail in self._expansion_non_taxonomic_valid_triples(item.get(self._expansion_postprocess_initial_triples_key, [])):
             out.add((self._expansion_non_taxonomic_compact(head), self._expansion_non_taxonomic_normalize_relation(rel), self._expansion_non_taxonomic_compact(tail)))
         return out
 
     def _expansion_non_taxonomic_initial_taxonomy_edges(self, item: dict[str, Any]) -> list[tuple[str, str, str, str]]:
-        """Extract initial taxonomy edges with original label surfaces."""
+        """
+        Extract initial taxonomy edges with original label surfaces.
+
+        Args:
+            item: Expansion record.
+
+        Returns:
+            Compact child, compact parent, child surface and parent surface per edge.
+        """
         edges: list[tuple[str, str, str, str]] = []
         for head, rel, tail in self._expansion_non_taxonomic_valid_triples(item.get(self._expansion_postprocess_initial_triples_key, [])):
             if self._expansion_non_taxonomic_compact(rel) in {'isa', 'subclassof'}:
@@ -3046,7 +3726,15 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return edges
 
     def _expansion_non_taxonomic_initial_definition_self_loop_seeds(self, item: dict[str, Any]) -> list[str]:
-        """Collect reflexive definition labels from the initial ontology."""
+        """
+        Collect reflexive definition labels from the initial ontology.
+
+        Args:
+            item: Expansion record.
+
+        Returns:
+            Normalized labels of initial reflexive definitions.
+        """
         seeds: list[str] = []
         for head, rel, tail in self._expansion_non_taxonomic_valid_triples(item.get(self._expansion_postprocess_initial_triples_key, [])):
             if self._expansion_non_taxonomic_normalize_relation(rel) == 'is defined by' and self._expansion_non_taxonomic_compact(head) == self._expansion_non_taxonomic_compact(tail):
@@ -3054,7 +3742,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return seeds
 
     def _expansion_non_taxonomic_initial_points_to_type(self, item: dict[str, Any], target_key: str) -> bool:
-        """Check whether initial triples point to a given ontology type."""
+        """
+        Check whether initial triples point to a given ontology type.
+
+        Args:
+            item: Expansion record.
+            target_key: Compact type label.
+
+        Returns:
+            ``True`` if an initial taxonomic triple from another entity has the type as its tail.
+        """
         for head, rel, tail in self._expansion_non_taxonomic_valid_triples(item.get(self._expansion_postprocess_initial_triples_key, [])):
             if self._expansion_non_taxonomic_compact(tail) != target_key or self._expansion_non_taxonomic_compact(head) == target_key:
                 continue
@@ -3063,20 +3760,53 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return False
 
     def _expansion_non_taxonomic_token_list(self, value: str) -> list[str]:
-        """Split a normalized entity label into lexical tokens."""
+        """
+        Split a normalized entity label into lexical tokens.
+
+        Args:
+            value: Entity label.
+
+        Returns:
+            Lowercase tokens.
+        """
         return [tok for tok in re.split('[^a-z0-9]+', self._expansion_non_taxonomic_normalize_words(value)) if tok]
 
     def _expansion_non_taxonomic_last_token(self, value: str) -> str:
-        """Return the final normalized token of an ontology label."""
+        """
+        Return the final normalized token of an ontology label.
+
+        Args:
+            value: Entity label.
+
+        Returns:
+            Last token, or an empty string.
+        """
         toks = self._expansion_non_taxonomic_token_list(value)
         return toks[-1] if toks else ''
 
     def _expansion_non_taxonomic_token_set(self, value: str) -> set[str]:
-        """Return the unique lexical tokens in an ontology label."""
+        """
+        Return the unique lexical tokens in an ontology label.
+
+        Args:
+            value: Entity label.
+
+        Returns:
+            Set of lowercase tokens.
+        """
         return set(self._expansion_non_taxonomic_token_list(value))
 
     def _expansion_non_taxonomic_token_subset(self, left: str, right: str) -> bool:
-        """Check whether one label token set contains the other."""
+        """
+        Check whether one label token set contains the other.
+
+        Args:
+            left: First label.
+            right: Second label.
+
+        Returns:
+            ``True`` if either token set contains the other.
+        """
         left_tokens = self._expansion_non_taxonomic_token_set(left)
         right_tokens = self._expansion_non_taxonomic_token_set(right)
         if not left_tokens or not right_tokens:
@@ -3084,13 +3814,31 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return left_tokens <= right_tokens or right_tokens <= left_tokens
 
     def _expansion_non_taxonomic_is_regulation_of(self, head: str, tail: str) -> bool:
-        """Recognize the regulation-of lexical pattern."""
+        """
+        Recognize the regulation-of lexical pattern.
+
+        Args:
+            head: Head label.
+            tail: Tail label.
+
+        Returns:
+            ``True`` if the head names a regulation of the tail.
+        """
         head_text = self._expansion_non_taxonomic_normalize_words(head)
         prefix = 'regulation of '
         return head_text.startswith(prefix) and head_text[len(prefix):] == self._expansion_non_taxonomic_normalize_words(tail)
 
     def _expansion_non_taxonomic_is_compositional_has_part(self, head: str, tail: str) -> bool:
-        """Recognize the compositional part relation."""
+        """
+        Recognize the compositional part relation.
+
+        Args:
+            head: Head label.
+            tail: Tail label.
+
+        Returns:
+            ``True`` if the tail's words all appear in the longer head label.
+        """
         head_tokens = self._expansion_non_taxonomic_token_list(head)
         tail_tokens = self._expansion_non_taxonomic_token_list(tail)
         if len(tail_tokens) < 2 or len(head_tokens) <= len(tail_tokens):
@@ -3098,7 +3846,17 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return set(tail_tokens) <= set(head_tokens)
 
     def _expansion_non_taxonomic_structural_relation_supported(self, head: str, rel: str, tail: str) -> bool:
-        """Validate non-taxonomic relations using structural rules."""
+        """
+        Validate non-taxonomic relations using structural rules.
+
+        Args:
+            head: Head label.
+            rel: Relation label.
+            tail: Tail label.
+
+        Returns:
+            ``True`` if the relation is supported by the labels' structure.
+        """
         if self._expansion_non_taxonomic_is_self_loop(head, tail):
             return False
         if rel == 'regulates':
@@ -3110,15 +3868,41 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return False
 
     def _expansion_non_taxonomic_surface_similarity(self, left: str, right: str) -> float:
-        """Compute fuzzy similarity between two ontology labels."""
+        """
+        Compute fuzzy similarity between two ontology labels.
+
+        Args:
+            left: First label.
+            right: Second label.
+
+        Returns:
+            Similarity score from 0 to 100.
+        """
         return float(fuzz.ratio(self._expansion_non_taxonomic_normalize_words(left), self._expansion_non_taxonomic_normalize_words(right)))
 
     def _expansion_non_taxonomic_is_self_loop(self, head: str, tail: str) -> bool:
-        """Check whether a relation connects an entity to itself."""
+        """
+        Check whether a relation connects an entity to itself.
+
+        Args:
+            head: Head label.
+            tail: Tail label.
+
+        Returns:
+            ``True`` if both labels normalize to the same key.
+        """
         return self._expansion_non_taxonomic_compact(head) == self._expansion_non_taxonomic_compact(tail)
 
     def _build_expansion_fuzzy_profile(self, train_items: list[dict[str, Any]]) -> dict[str, Any]:
-        """Index fuzzy non-taxonomic patterns from labeled records."""
+        """
+        Index fuzzy non-taxonomic patterns from labeled records.
+
+        Args:
+            train_items: Labeled expansion records.
+
+        Returns:
+            Training pairs by relation, exact triple keys, reflexive labels and the triple count.
+        """
         by_relation: dict[str, list[tuple[str, str, str, str]]] = defaultdict(list)
         exact_keys: set[tuple[str, str, str]] = set()
         self_loop_labels: dict[str, set[str]] = defaultdict(set)
@@ -3139,18 +3923,43 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return {'by_relation': dict(by_relation), 'exact_keys': exact_keys, 'self_loop_labels': dict(self_loop_labels), 'non_tax_train_triples': len(seen)}
 
     def _expansion_non_taxonomic_parent_has_child(self, parent_key: str, tax_edges: list[tuple[str, str, str, str]]) -> bool:
-        """Check whether a taxonomy parent has an observed child."""
+        """
+        Check whether a taxonomy parent has an observed child.
+
+        Args:
+            parent_key: Compact parent label.
+            tax_edges: Initial taxonomy edges.
+
+        Returns:
+            ``True`` if the parent has a child.
+        """
         return any((tail == parent_key for _head, tail, _head_surface, _tail_surface in tax_edges))
 
     def _expansion_non_taxonomic_add_candidate(self, rows: list[dict[str, Any]], item: dict[str, Any], head: str, rel: str, tail: str, rule: str, detail: str) -> None:
-        """Append a training-supported relation candidate."""
+        """
+        Append a training-supported relation candidate.
+
+        Args:
+            rows: Candidates to extend in place.
+            item: Expansion record.
+            head: Head label.
+            rel: Relation label.
+            tail: Tail label.
+            rule: Name of the rule that proposed the candidate.
+            detail: Short explanation of the rule.
+        """
         key = (self._expansion_non_taxonomic_compact(head), self._expansion_non_taxonomic_normalize_relation(rel), self._expansion_non_taxonomic_compact(tail))
         if key in self._expansion_non_taxonomic_initial_keys(item):
             return
         rows.append({'triple': [head, rel, tail], 'rule': rule, 'detail': detail})
 
     def _expansion_non_taxonomic_build_relation_tables(self, train_items: list[dict[str, Any]]) -> None:
-        """Build canonical non-taxonomic relation labels."""
+        """
+        Build canonical non-taxonomic relation labels.
+
+        Args:
+            train_items: Labeled expansion records.
+        """
         surface_freq: dict[str, Counter] = defaultdict(Counter)
         for item in train_items:
             for _head, rel, _tail in self._expansion_non_taxonomic_valid_triples(item.get(self._expansion_postprocess_extension_triples_key, [])):
@@ -3166,7 +3975,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
             self._expansion_fuzzy_relations.add(surface)
 
     def _expansion_non_taxonomic_self_loop_candidates(self, item: dict[str, Any], profile: dict[str, Any]) -> list[dict[str, str]]:
-        """Collect eligible reflexive non-taxonomic candidates."""
+        """
+        Collect eligible reflexive non-taxonomic candidates.
+
+        Args:
+            item: Expansion record.
+            profile: Fitted non-taxonomic profile.
+
+        Returns:
+            Candidates with key, surface and relation.
+        """
         type_only = self._expansion_non_taxonomic_type_surfaces(item)
         tax_edges = self._expansion_non_taxonomic_initial_taxonomy_edges(item)
         initial = self._expansion_non_taxonomic_initial_keys(item)
@@ -3184,7 +4002,16 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return out
 
     def _build_expansion_non_taxonomic_candidates(self, item: dict[str, Any], profile: dict[str, Any]) -> list[dict[str, str]]:
-        """Select non-taxonomic candidates requiring model verification."""
+        """
+        Select non-taxonomic candidates requiring model verification.
+
+        Args:
+            item: Expansion record.
+            profile: Fitted non-taxonomic profile.
+
+        Returns:
+            Candidates with head, relation and tail.
+        """
         surfaces = self._expansion_non_taxonomic_term_type_surfaces(item)
         exact_keys: set[tuple[str, str, str]] = profile.get('exact_keys', set())
         nodes = list(surfaces.items())
@@ -3208,7 +4035,17 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
         return out
 
     def _add_training_fuzzy_candidates(self, rows: list[dict[str, Any]], item: dict[str, Any], surfaces: dict[str, str], train_profile: dict[str, Any], threshold: float, mode: str) -> None:
-        """Add normalized training-relation candidates under a chosen mode."""
+        """
+        Add normalized training-relation candidates under a chosen mode.
+
+        Args:
+            rows: Candidates to extend in place.
+            item: Expansion record.
+            surfaces: Term and type surfaces keyed by compact label.
+            train_profile: Fitted non-taxonomic profile.
+            threshold: Minimum fuzzy similarity for raw self-loop candidates.
+            mode: Training candidate mode.
+        """
         if mode == 'off':
             return
         by_relation: dict[str, list[tuple[str, str, str, str]]] = train_profile.get('by_relation', {})
@@ -3241,8 +4078,23 @@ As a neutral arbiter, output only the single correct tail verbatim on the first 
                 if best >= threshold:
                     self._expansion_non_taxonomic_add_candidate(rows, item, node_surface, rel_surface, node_surface, 'train_fuzzy_self_loop_0.90', f'best_train={best_train} score={best:.1f}')
 
-    def _expansion_non_taxonomic_predict_item(self, item: dict[str, Any], train_profile: dict[str, Any], fuzzy_threshold: float=90.0, use_train_fuzzy: bool=True, train_fuzzy_mode: str='guarded') -> tuple[list[list[str]], dict[str, Any]]:
-        """Apply source-derived non-taxonomic relation rules to an item."""
+    def _expansion_non_taxonomic_predict_item(self, item: dict[str, Any], train_profile: dict[str, Any], fuzzy_threshold: float = 90.0, use_train_fuzzy: bool = True, train_fuzzy_mode: str = 'guarded') -> tuple[list[list[str]], dict[str, Any]]:
+        """
+        Apply source-derived non-taxonomic relation rules to an item.
+
+        Args:
+            item: Expansion record.
+            train_profile: Fitted non-taxonomic profile.
+            fuzzy_threshold: Minimum fuzzy similarity for raw self-loop candidates.
+            use_train_fuzzy: Whether to add training-relation candidates.
+            train_fuzzy_mode: Training candidate mode.
+
+        Returns:
+            Accepted triples and an audit of the applied rules.
+
+        Raises:
+            ValueError: If ``train_fuzzy_mode`` is unknown.
+        """
         if not use_train_fuzzy:
             train_fuzzy_mode = 'off'
         if train_fuzzy_mode not in self._expansion_train_fuzzy_modes:

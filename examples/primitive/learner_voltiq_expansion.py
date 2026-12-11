@@ -8,8 +8,6 @@ from ontolearner.evaluation import evaluation_report
 # Your keys (do not commit them)
 api_key = ""   # OpenAI API key
 hf_token = ""  # Hugging Face token, if the model needs one
-if not api_key:
-    raise ValueError("Set api_key at the top of this script.")
 
 # 1) Load & split (FOAF taxonomy only, to keep it quick)
 ontology = FOAF()
@@ -49,26 +47,11 @@ learner = VoltIQPrimitiveLearner(expansion_method="obo_foodon_to_terms_only")
 
 # 5) Train + predict
 learner.load()
-learner.fit(
-    train_data=train_data,
-    task=task,
-    ontologizer=True,
-)
-predictions = learner.predict(
-    eval_data=test_data,
-    task=task,
-    ontologizer=True,
-)
+learner.fit(train_data=train_data,task=task,ontologizer=True)
+predictions = learner.predict(eval_data=test_data,task=task,ontologizer=True)
 
 # 6) Evaluate
-truth = learner.tasks_ground_truth_former(
-    data=test_data,
-    task=task,
-)
-metrics = evaluation_report(
-    y_true=truth,
-    y_pred=predictions,
-    task=task,
-)
+truth = learner.tasks_ground_truth_former(data=test_data,task=task)
+metrics = evaluation_report(y_true=truth,y_pred=predictions,task=task)
 
 print("Metrics:", metrics)

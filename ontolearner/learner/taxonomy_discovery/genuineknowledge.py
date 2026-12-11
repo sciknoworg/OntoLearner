@@ -1,4 +1,4 @@
-# Copyright (c) 2025 SciKnowOrg
+# Copyright (c) 2026 SciKnowOrg
 #
 # Licensed under the MIT License (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from __future__ import annotations
-
 import hashlib
 import json
 import os
@@ -25,39 +23,30 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
-
 import networkx as nx
-
 from ...base import AutoLearner
-
 
 class GenuineKnowledgeBaseTaxonomyLearner(AutoLearner):
     """
     Shared base class for the GenuineKnowledge taxonomy discovery learners.
 
-    The learners are training-free: given only the type labels of a target
-    ontology and a short domain hint, they induce direct is-a edges with an
-    OpenAI-compatible chat completion endpoint. This class provides the
-    common chat completion access, JSON edge parsing, disk caching, label
-    normalization, and graph post-processing (deduplication, cycle removal,
-    optional transitive reduction and sorting). Subclasses implement ``induce_taxonomy_edges()``.
+    These learners need no training: given only the type labels of a target ontology and a short domain hint, they
+    ask a chat model which labels are direct subtypes of which. This class holds what the learners share: model
+    access, reading edges from model answers, caching, label clean-up and the final tidy-up of the taxonomy, which
+    removes duplicates and loops. Subclasses implement ``induce_taxonomy_edges()``.
 
     Configure ``OPENAI_API_KEY`` and ``OPENAI_BASE_URL`` (or pass ``api_key``,
     ``base_url`` or a preconfigured ``client``) before live inference.
-    ``get_config()`` returns the current settings.
     """
 
     def __init__(
         self,
-        # Model and domain
         model_id: str = "claude-opus-4-7",
         target_domain: Optional[str] = None,
         domain_hint: Optional[str] = None,
         domain_hints: Optional[Dict[str, str]] = None,
-        # Generation and post-processing
         temperature: float = 0.0,
         transitive_reduction: bool = False,
-        # Cache and model access
         cache_dir: Optional[str | Path] = None,
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
@@ -69,10 +58,10 @@ class GenuineKnowledgeBaseTaxonomyLearner(AutoLearner):
         Initialize the shared model access and domain settings.
 
         Args:
-            model_id: Chat completion model used by every LLM stage.
+            model_id: Chat completion model used by every LLM step.
             target_domain: Optional named target domain (a key of domain_hints) whose preset defaults are used.
-            domain_hint: Short natural-language description of the target ontology. ``None`` uses the target_domain hint.
-            domain_hints: Preset domain hints keyed by target domain. ``None`` uses the defaults for Archeon, Hylex, Biora and Phyra.
+            domain_hint: Short natural-language description of the target ontology; ``None`` uses the target_domain hint.
+            domain_hints: Preset domain hints keyed by target domain; ``None`` uses the defaults for Archeon, Hylex, Biora and Phyra.
             temperature: Generation temperature for all LLM calls.
             transitive_reduction: Whether to remove transitive edges after cycle removal.
             cache_dir: Optional directory for caching LLM responses; ``None`` disables disk caching.
@@ -137,7 +126,21 @@ class GenuineKnowledgeBaseTaxonomyLearner(AutoLearner):
 
     @staticmethod
     def _check_template(name: str, template: str, allowed: Sequence[str], required: Sequence[str] = ()) -> str:
-        """Return the template if its placeholders are allowed and include the required ones."""
+        """
+        Return the template if its placeholders are allowed and include the required ones.
+
+        Args:
+            name: Parameter name used in error messages.
+            template: Prompt template to check.
+            allowed: Placeholder names the template may use.
+            required: Placeholder names the template must use.
+
+        Returns:
+            The unchanged template.
+
+        Raises:
+            ValueError: If the template is malformed, uses an unknown placeholder or misses a required one.
+        """
         try:
             fields = {field for _, field, _, _ in string.Formatter().parse(template) if field is not None}
         except ValueError as exc:
@@ -157,7 +160,8 @@ class GenuineKnowledgeBaseTaxonomyLearner(AutoLearner):
         """
         Configure the chat completion model and prepare the cache directory.
 
-        API clients are created lazily on the first LLM call.
+        This method gets the learner ready for prediction. It can switch the chat model and creates the cache folder
+        when caching is turned on. The connection to the model is opened later, on the first request.
 
         Args:
             model_id: Optional model identifier overriding ``model_id``.
@@ -168,17 +172,24 @@ class GenuineKnowledgeBaseTaxonomyLearner(AutoLearner):
             >>> learner = GenuineKnowledgeSingleShotLearner(target_domain="Archeon")
             >>> learner.load(model_id="claude-opus-4-7")
             >>> learner.model_id
-            'claude-opus-4-7'
+            >>> # 'claude-opus-4-7'
         """
         if model_id:
             self.model_id = model_id
         if self.cache_dir:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
 
-    # Task hooks
-
     def _taxonomy_discovery(self, data: Any, test: bool = False) -> Optional[List[Dict[str, str]]]:
-        """Skip training or predict taxonomy relations for the type labels."""
+        """
+        Skip training or predict taxonomy relations for the type labels.
+
+        Args:
+            data: Type labels, or OntologyData whose type labels are extracted.
+            test: If ``True`` predict relations; otherwise do nothing, since the learners need no training.
+
+        Returns:
+            Relations with parent and child keys when ``test`` is ``True``, else ``None``.
+        """
         # The pipeline is training-free, so training data is not used.
         if not test:
             return None
@@ -191,8 +202,9 @@ class GenuineKnowledgeBaseTaxonomyLearner(AutoLearner):
         """
         Induce, filter, and post-process is-a edges for a list of type labels.
 
-        Labels are lowercased for induction, and predicted edges are mapped
-        back to their original surface forms.
+        This method builds the taxonomy for a list of type labels. It asks the model for parent-child links, keeps only
+        links between the given labels, removes duplicates and loops, and returns the result using the labels' original
+        spelling.
 
         Args:
             types: Type labels of the target ontology.
@@ -202,12 +214,9 @@ class GenuineKnowledgeBaseTaxonomyLearner(AutoLearner):
 
         Example::
 
-            >>> learner = GenuineKnowledgeSingleShotLearner(
-            ...     domain_hint="Food taxonomy.",
-            ...     completion_fn=lambda role, model, messages, kwargs: '[{"parent": "fruit", "child": "apple"}]',
-            ... )
+            >>> learner = GenuineKnowledgeSingleShotLearner(target_domain="Archeon")
             >>> learner.predict_taxonomy(["Fruit", "Apple"])
-            [{'parent': 'Fruit', 'child': 'Apple'}]
+            >>> # [{'parent': 'Fruit', 'child': 'Apple'}]
         """
         terms, original_labels = self.normalize_type_labels(types)
         if not terms:
@@ -217,21 +226,32 @@ class GenuineKnowledgeBaseTaxonomyLearner(AutoLearner):
         edges = {(parent, child) for parent, child in self.induce_taxonomy_edges(terms) if parent in term_set and child in term_set}
         relations = self.clean_taxonomy_edges(edges)
         return [
-            {"parent": original_labels.get(row["parent"], row["parent"]),
-             "child": original_labels.get(row["child"], row["child"])}
+            {"parent": original_labels.get(row["parent"], row["parent"]), "child": original_labels.get(row["child"], row["child"])}
             for row in relations
         ]
 
     def induce_taxonomy_edges(self, terms: List[str]) -> Set[Tuple[str, str]]:
-        """Induce raw ``(parent, child)`` edges among normalized terms."""
-        raise NotImplementedError("induce_taxonomy_edges() must be implemented by the learner.")
+        """
+        Induce raw ``(parent, child)`` edges among normalized terms.
 
-    # Term normalization
+        Args:
+            terms: Normalized type labels.
+
+        Returns:
+            Set of ``(parent, child)`` edges.
+
+        Raises:
+            NotImplementedError: Always; subclasses implement this method.
+        """
+        raise NotImplementedError("induce_taxonomy_edges() must be implemented by the learner.")
 
     @staticmethod
     def normalize_type_labels(types: Iterable[str]) -> Tuple[List[str], Dict[str, str]]:
         """
         Lowercase, strip, deduplicate, and sort type labels.
+
+        This method puts type labels into one consistent form so that the same label written differently is treated as
+        one term, and remembers each label's original spelling so results can be shown as written.
 
         Args:
             types: Type labels in their original surface forms.
@@ -242,7 +262,7 @@ class GenuineKnowledgeBaseTaxonomyLearner(AutoLearner):
         Example::
 
             >>> GenuineKnowledgeBaseTaxonomyLearner.normalize_type_labels(["Model ", "model", "Process"])
-            (['model', 'process'], {'model': 'Model ', 'process': 'Process'})
+            >>> # (['model', 'process'], {'model': 'Model ', 'process': 'Process'})
         """
         original_labels: Dict[str, str] = {}
         for label in types:
@@ -251,16 +271,15 @@ class GenuineKnowledgeBaseTaxonomyLearner(AutoLearner):
             original_labels.setdefault(label.strip().lower(), label)
         return sorted(original_labels), original_labels
 
-    # Model access
-
     def call_llm(self, role: str, messages: List[Dict[str, str]], max_tokens: int) -> str:
         """
-        Send one chat completion request for a pipeline stage.
+        Send one chat completion request for a pipeline step.
 
-        Retries are handled by each pipeline stage.
+        This method sends a chat conversation to the configured model and returns its answer. Each step of the learners
+        calls the model through this method; retrying failed requests is left to the step that asked.
 
         Args:
-            role: Pipeline stage name, such as ``induction``, ``pattern``, ``qualifier``, ``substitution``, ``extraction`` or ``verification``.
+            role: Pipeline step name, such as ``induction``, ``pattern``, ``qualifier``, ``substitution``, ``extraction`` or ``verification``.
             messages: Chat messages containing role and content fields.
             max_tokens: Response token limit.
 
@@ -268,13 +287,14 @@ class GenuineKnowledgeBaseTaxonomyLearner(AutoLearner):
             Model response text.
 
         Raises:
+            TypeError: If ``completion_fn`` does not return a string.
             EnvironmentError: If no API key or client is configured for live inference.
 
         Example::
 
-            >>> learner = GenuineKnowledgeSingleShotLearner(completion_fn=lambda *args: "[]")
+            >>> learner = GenuineKnowledgeSingleShotLearner(target_domain="Archeon")
             >>> learner.call_llm("induction", [{"role": "user", "content": "List edges."}], max_tokens=16)
-            '[]'
+            >>> # '[]'
         """
         kwargs = dict(model=self.model_id, messages=messages, max_tokens=max_tokens, temperature=self.temperature)
         if self.completion_fn is not None:
@@ -287,7 +307,20 @@ class GenuineKnowledgeBaseTaxonomyLearner(AutoLearner):
         return result.choices[0].message.content or ""
 
     def _with_retries(self, fn: Callable[[], Any], attempts: int, backoff_cap: float = 20.0) -> Any:
-        """Run a stage step, retrying any failure with exponential backoff."""
+        """
+        Run a step, retrying any failure with exponential backoff.
+
+        Args:
+            fn: Step to run.
+            attempts: Maximum number of attempts.
+            backoff_cap: Maximum wait in seconds between attempts.
+
+        Returns:
+            The step's result.
+
+        Raises:
+            RuntimeError: If every attempt fails.
+        """
         last_error = None
         for attempt in range(attempts):
             try:
@@ -299,7 +332,15 @@ class GenuineKnowledgeBaseTaxonomyLearner(AutoLearner):
         raise RuntimeError(f"All {attempts} attempts failed: {last_error}") from last_error
 
     def _get_client(self) -> Any:
-        """Return the configured client or lazily build an OpenAI client."""
+        """
+        Return the configured client or lazily build an OpenAI client.
+
+        Returns:
+            OpenAI-compatible chat completion client.
+
+        Raises:
+            EnvironmentError: If no client or API key is configured.
+        """
         if self._client is None:
             from openai import OpenAI
             api_key = self.api_key or os.getenv("OPENAI_API_KEY")
@@ -308,12 +349,13 @@ class GenuineKnowledgeBaseTaxonomyLearner(AutoLearner):
             self._client = OpenAI(api_key=api_key, base_url=self.base_url or os.getenv("OPENAI_BASE_URL") or None)
         return self._client
 
-    # Response parsing
-
     @staticmethod
     def parse_taxonomy_edges(text: str, term_set: Set[str], strict: bool = False) -> Set[Tuple[str, str]]:
         """
         Parse a JSON array of parent/child objects into in-vocabulary edges.
+
+        This method reads a model answer and pulls out the parent-child links it lists, keeping only links whose two
+        labels both belong to the given vocabulary.
 
         Args:
             text: Model response containing a JSON array.
@@ -328,11 +370,8 @@ class GenuineKnowledgeBaseTaxonomyLearner(AutoLearner):
 
         Example::
 
-            >>> GenuineKnowledgeBaseTaxonomyLearner.parse_taxonomy_edges(
-            ...     'Edges: [{"parent": "Fruit", "child": "apple"}, {"parent": "x", "child": "apple"}]',
-            ...     {"fruit", "apple"},
-            ... )
-            {('fruit', 'apple')}
+            >>> GenuineKnowledgeBaseTaxonomyLearner.parse_taxonomy_edges('[{"parent": "Fruit", "child": "apple"}]', {"fruit", "apple"})
+            >>> # {('fruit', 'apple')}
         """
         text = (text or "").strip()
         start, end = text.find("["), text.rfind("]")
@@ -358,16 +397,32 @@ class GenuineKnowledgeBaseTaxonomyLearner(AutoLearner):
 
     @staticmethod
     def _extract_json(text: str) -> Any:
-        """Strip Markdown code fences and decode a JSON payload."""
+        """
+        Strip Markdown code fences and decode a JSON payload.
+
+        Args:
+            text: Model response, optionally fenced.
+
+        Returns:
+            Decoded JSON value.
+        """
         raw = (text or "").strip()
         raw = re.sub(r"^```(?:json)?", "", raw).strip()
         raw = re.sub(r"```$", "", raw).strip()
         return json.loads(raw)
 
-    # Disk cache
-
     def _cache_path(self, stage: str, payload: Any, suffix: str = ".json") -> Optional[Path]:
-        """Return a cache file keyed by the stage, model, and request payload."""
+        """
+        Return a cache file keyed by the step, model, and request payload.
+
+        Args:
+            stage: Pipeline step name used as the file prefix.
+            payload: Request payload hashed into the file name.
+            suffix: File extension.
+
+        Returns:
+            Cache file path, or ``None`` when caching is disabled.
+        """
         if self.cache_dir is None:
             return None
         digest = hashlib.sha256(
@@ -377,7 +432,15 @@ class GenuineKnowledgeBaseTaxonomyLearner(AutoLearner):
 
     @staticmethod
     def _read_cache(path: Optional[Path]) -> Optional[Any]:
-        """Read a JSON cache file when it exists."""
+        """
+        Read a JSON cache file when it exists.
+
+        Args:
+            path: Cache file path, or ``None``.
+
+        Returns:
+            Cached data, or ``None`` if the file is missing or unreadable.
+        """
         if path is None or not path.is_file():
             return None
         try:
@@ -387,20 +450,24 @@ class GenuineKnowledgeBaseTaxonomyLearner(AutoLearner):
 
     @staticmethod
     def _write_cache(path: Optional[Path], data: Any) -> None:
-        """Write a JSON cache file when caching is enabled."""
+        """
+        Write a JSON cache file when caching is enabled.
+
+        Args:
+            path: Cache file path, or ``None`` to skip writing.
+            data: JSON-serializable data to store.
+        """
         if path is None:
             return
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Graph post-processing
-
     def clean_taxonomy_edges(self, edges: Iterable[Tuple[str, str]]) -> List[Dict[str, str]]:
         """
         Deduplicate edges, remove cycles, optionally apply transitive reduction, and sort the edges.
 
-        Each cycle is broken by removing its lowest-weight edge, with ties
-        broken lexicographically.
+        This method turns a raw list of parent-child links into a clean taxonomy. Repeated links are merged, loops are
+        broken by dropping their weakest link, shortcut links can optionally be removed, and the result is sorted.
 
         Args:
             edges: ``(parent, child)`` edges, possibly with duplicates and cycles.
@@ -412,7 +479,7 @@ class GenuineKnowledgeBaseTaxonomyLearner(AutoLearner):
 
             >>> learner = GenuineKnowledgeSingleShotLearner()
             >>> learner.clean_taxonomy_edges([("a", "b"), ("b", "a"), ("b", "c")])
-            [{'parent': 'b', 'child': 'a'}, {'parent': 'b', 'child': 'c'}]
+            >>> # [{'parent': 'b', 'child': 'a'}, {'parent': 'b', 'child': 'c'}]
         """
         graph = nx.DiGraph()
         for parent, child in edges:
@@ -427,51 +494,38 @@ class GenuineKnowledgeBaseTaxonomyLearner(AutoLearner):
             for component in list(nx.strongly_connected_components(graph)):
                 if len(component) <= 1:
                     continue
-                candidates = sorted(
-                    graph.subgraph(component).edges(data=True),
-                    key=lambda edge: (edge[2]["weight"], edge[0], edge[1]),
-                )
+                candidates = sorted(graph.subgraph(component).edges(data=True), key=lambda edge: (edge[2]["weight"], edge[0], edge[1]))
                 graph.remove_edge(candidates[0][0], candidates[0][1])
                 changed = True
                 break
         if self.transitive_reduction:
             graph = nx.transitive_reduction(graph)
-        return sorted(
-            ({"parent": parent, "child": child} for parent, child in graph.edges()),
-            key=lambda row: (row["parent"], row["child"]),
-        )
-
+        return sorted(({"parent": parent, "child": child} for parent, child in graph.edges()), key=lambda row: (row["parent"], row["child"]))
 
 class GenuineKnowledgeSingleShotLearner(GenuineKnowledgeBaseTaxonomyLearner):
     """
     Single-shot LLM taxonomy induction for small type inventories.
 
-    The complete term list is placed in the system prompt so the model can
-    reason over every sibling at once, and a single call returns a JSON array
-    of direct is-a edges. The Archeon and Hylex presets use this learner.
+    This learner shows the model the complete list of type labels at once, so it can compare every label with its siblings,
+    and asks for all direct is-a links in a single answer. The Archeon and Hylex presets use this learner.
+    ``build_induction_prompt(types)`` shows the prompt for a type list.
 
     Example::
 
-        learner = GenuineKnowledgeSingleShotLearner(target_domain="Archeon")
-        learner.load()
-        learner.fit(train_data, task="taxonomy-discovery")
-        predictions = learner.predict(test_data, task="taxonomy-discovery")
-
-    ``get_config()`` returns the current settings, and ``build_induction_prompt(types)`` shows the prompt for a type list.
+        >>> learner = GenuineKnowledgeSingleShotLearner(target_domain="Archeon")
+        >>> learner.load()
+        >>> learner.fit(train_data, task="taxonomy-discovery")
+        >>> predictions = learner.predict(test_data, task="taxonomy-discovery")
     """
 
     def __init__(
         self,
-        # Model and domain
         model_id: str = "claude-opus-4-7",
         target_domain: Optional[str] = None,
         domain_hint: Optional[str] = None,
-        # Induction
         edge_count_range: Optional[Tuple[int, int]] = None,
         edge_count_ranges: Optional[Dict[str, Tuple[int, int]]] = None,
         max_tokens: int = 16000,
-        *,
-        # Prompts
         system_prompt: Optional[str] = None,
         user_prompt: Optional[str] = None,
         **kwargs: Any,
@@ -479,19 +533,18 @@ class GenuineKnowledgeSingleShotLearner(GenuineKnowledgeBaseTaxonomyLearner):
         """
         Initialize the single-shot induction learner.
 
+        Literal braces in custom templates must be escaped as ``{{`` and ``}}``.
+
         Args:
             model_id: Chat completion model used for induction.
             target_domain: Optional named target domain whose preset hint and edge count range are used.
-            domain_hint: Short natural-language description of the target ontology. ``None`` uses the target_domain hint.
-            edge_count_range: Approximate minimum and maximum number of edges requested from the model. ``None`` uses the target_domain range, or (150, 250).
-            edge_count_ranges: Preset edge count ranges keyed by target domain. ``None`` uses the defaults for Archeon and Hylex.
+            domain_hint: Short natural-language description of the target ontology; ``None`` uses the target_domain hint.
+            edge_count_range: Approximate minimum and maximum number of edges requested from the model; ``None`` uses the target_domain range, or (150, 250).
+            edge_count_ranges: Preset edge count ranges keyed by target domain; ``None`` uses the defaults for Archeon and Hylex.
             max_tokens: Response token limit for the induction call.
-            system_prompt: System template with ``{domain}`` and ``{terms}``. ``None`` uses the default.
-            user_prompt: User template with ``{min_edges}`` and ``{max_edges}``. ``None`` uses the default.
+            system_prompt: System template with ``{domain}`` and ``{terms}``; ``None`` uses the default.
+            user_prompt: User template with ``{min_edges}`` and ``{max_edges}``; ``None`` uses the default.
             **kwargs: Shared settings passed to GenuineKnowledgeBaseTaxonomyLearner.
-
-        Notes:
-            Literal braces in custom templates must be escaped as ``{{`` and ``}}``.
 
         Raises:
             ValueError: If the edge count range, token limit, or a prompt template is invalid.
@@ -546,6 +599,9 @@ Rules:
         """
         Build the single-shot induction messages for a term list.
 
+        This method assembles the messages sent to the model: the domain description with the complete term list, and
+        the instruction to return all direct is-a links.
+
         Args:
             terms: Type labels of the target ontology; they are lowercased, deduplicated and sorted first.
 
@@ -555,9 +611,8 @@ Rules:
         Example::
 
             >>> learner = GenuineKnowledgeSingleShotLearner(domain_hint="Food taxonomy.")
-            >>> messages = learner.build_induction_prompt(["apple", "fruit"])
-            >>> "- apple" in messages[0]["content"], messages[1]["role"]
-            (True, 'user')
+            >>> [message["role"] for message in learner.build_induction_prompt(["apple", "fruit"])]
+            >>> # ['system', 'user']
         """
         # Normalize labels so standalone calls match the prediction pipeline.
         terms, _ = self.normalize_type_labels(terms)
@@ -572,6 +627,9 @@ Rules:
         """
         Induce direct is-a edges with one LLM call over the complete term list.
 
+        This method asks the model once for all direct is-a links among the terms and keeps the ones between known terms.
+        Answers are cached, so running it again on the same terms does not call the model.
+
         Args:
             terms: Type labels of the target ontology; they are lowercased, deduplicated and sorted first.
 
@@ -583,12 +641,9 @@ Rules:
 
         Example::
 
-            >>> learner = GenuineKnowledgeSingleShotLearner(
-            ...     domain_hint="Food taxonomy.",
-            ...     completion_fn=lambda *args: '[{"parent": "fruit", "child": "apple"}]',
-            ... )
+            >>> learner = GenuineKnowledgeSingleShotLearner(target_domain="Archeon")
             >>> learner.induce_taxonomy_edges(["apple", "fruit"])
-            {('fruit', 'apple')}
+            >>> # {('fruit', 'apple')}
         """
         # Normalize labels so standalone calls match the prediction pipeline.
         terms, _ = self.normalize_type_labels(terms)
@@ -602,7 +657,6 @@ Rules:
         edges = self.parse_taxonomy_edges(self.call_llm("induction", messages, max_tokens=self.max_tokens), set(terms), strict=True)
         self._write_cache(cache_path, {"model": self.model_id, "edges": sorted(edges)})
         return edges
-
 
 class GenuineKnowledgeHybridLearner(GenuineKnowledgeBaseTaxonomyLearner):
     """
@@ -619,37 +673,29 @@ class GenuineKnowledgeHybridLearner(GenuineKnowledgeBaseTaxonomyLearner):
 
     Example::
 
-        learner = GenuineKnowledgeHybridLearner(target_domain="Biora")
-        learner.load()
-        learner.fit(train_data, task="taxonomy-discovery")
-        predictions = learner.predict(test_data, task="taxonomy-discovery")
-
-    ``get_config()`` returns the current settings, and ``generate_rule_candidates(types, patterns)`` shows which rules propose each edge.
+        >>> learner = GenuineKnowledgeHybridLearner(target_domain="Biora")
+        >>> learner.load()
+        >>> learner.fit(train_data, task="taxonomy-discovery")
+        >>> predictions = learner.predict(test_data, task="taxonomy-discovery")
     """
 
     def __init__(
         self,
-        # Model and domain
         model_id: str = "claude-opus-4-7",
         target_domain: Optional[str] = None,
         domain_hint: Optional[str] = None,
-        # Pattern induction and rule engine
         pattern_sample_size: int = 400,
         include_seed_edges: Optional[bool] = None,
-        # Batched extraction and verification
         embedding_model_id: str = "sentence-transformers/all-MiniLM-L6-v2",
         embedding_fn: Optional[Callable[[List[str]], Any]] = None,
         device: Optional[str] = None,
         batch_size: int = 300,
         max_workers: int = 16,
-        # Token limits
         pattern_max_tokens: int = 4096,
         qualifier_max_tokens: int = 800,
         substitution_max_tokens: int = 2000,
         extraction_max_tokens: int = 16000,
         verification_max_tokens: int = 8,
-        *,
-        # Prompts
         pattern_prompt: Optional[str] = None,
         qualifier_prompt: Optional[str] = None,
         substitution_prompt: Optional[str] = None,
@@ -661,12 +707,14 @@ class GenuineKnowledgeHybridLearner(GenuineKnowledgeBaseTaxonomyLearner):
         """
         Initialize the hybrid rule and LLM induction learner.
 
+        Literal braces in templates formatted with ``str.format()`` must be escaped as ``{{`` and ``}}``.
+
         Args:
-            model_id: Chat completion model used by every LLM stage.
+            model_id: Chat completion model used by every LLM step.
             target_domain: Optional named target domain whose preset hint and seed-edge setting are used.
-            domain_hint: Short natural-language description of the target ontology. ``None`` uses the target_domain hint.
+            domain_hint: Short natural-language description of the target ontology; ``None`` uses the target_domain hint.
             pattern_sample_size: Maximum number of terms shown to the pattern inducer.
-            include_seed_edges: Whether to add the LLM hierarchy seed edges directly to the rule candidates. ``None`` enables it only for the Phyra preset.
+            include_seed_edges: Whether to add the LLM hierarchy seed edges directly to the rule candidates; ``None`` enables it only for the Phyra preset.
             embedding_model_id: Sentence embedding model used to cluster terms into batches.
             embedding_fn: Optional callable mapping terms to an embedding matrix, used instead of embedding_model_id.
             device: Optional device for the embedding model; ``None`` selects it automatically.
@@ -677,16 +725,13 @@ class GenuineKnowledgeHybridLearner(GenuineKnowledgeBaseTaxonomyLearner):
             substitution_max_tokens: Response token limit for substitution mining.
             extraction_max_tokens: Response token limit for each extraction batch.
             verification_max_tokens: Response token limit for each edge verification.
-            pattern_prompt: Pattern schema template with ``{domain_hint}`` and ``{term_sample}``. ``None`` uses the default.
-            qualifier_prompt: Qualifier-phrase template with ``{sample_block}``. ``None`` uses the default.
-            substitution_prompt: Substitution template with ``{domain_hint}`` and ``{last_words}``. ``None`` uses the default.
-            extraction_system_prompt: Batch extraction system template with ``{domain}`` and ``{terms}``. ``None`` uses the default.
-            extraction_prompt: Batch extraction user instruction. ``None`` uses the default.
-            verification_prompt: Verification template with ``{domain_hint}``, ``{parent}`` and ``{child}``. ``None`` uses the default.
+            pattern_prompt: Pattern schema template with ``{domain_hint}`` and ``{term_sample}``; ``None`` uses the default.
+            qualifier_prompt: Qualifier-phrase template with ``{sample_block}``; ``None`` uses the default.
+            substitution_prompt: Substitution template with ``{domain_hint}`` and ``{last_words}``; ``None`` uses the default.
+            extraction_system_prompt: Batch extraction system template with ``{domain}`` and ``{terms}``; ``None`` uses the default.
+            extraction_prompt: Batch extraction user instruction; ``None`` uses the default.
+            verification_prompt: Verification template with ``{domain_hint}``, ``{parent}`` and ``{child}``; ``None`` uses the default.
             **kwargs: Shared settings passed to GenuineKnowledgeBaseTaxonomyLearner.
-
-        Notes:
-            Literal braces in templates formatted with ``str.format()`` must be escaped as ``{{`` and ``}}``.
 
         Raises:
             ValueError: If a size, token limit, worker count, or prompt template is invalid.
@@ -694,8 +739,7 @@ class GenuineKnowledgeHybridLearner(GenuineKnowledgeBaseTaxonomyLearner):
         super().__init__(model_id=model_id, target_domain=target_domain, domain_hint=domain_hint, **kwargs)
         if min(pattern_sample_size, batch_size, max_workers) < 1:
             raise ValueError("pattern_sample_size, batch_size and max_workers must be positive.")
-        if min(pattern_max_tokens, qualifier_max_tokens, substitution_max_tokens,
-               extraction_max_tokens, verification_max_tokens) < 1:
+        if min(pattern_max_tokens, qualifier_max_tokens, substitution_max_tokens, extraction_max_tokens, verification_max_tokens) < 1:
             raise ValueError("Token limits must be positive.")
 
         # Pattern induction and rule engine
@@ -873,7 +917,10 @@ Answer:"""
 
     def induce_taxonomy_edges(self, terms: List[str]) -> Set[Tuple[str, str]]:
         """
-        Run the pattern, rule, extraction, and verification stages.
+        Run the pattern, rule, extraction, and verification steps.
+
+        This method proposes links in two ways, from naming rules and from model answers on groups of similar terms, and
+        keeps only the links that the model then confirms one by one.
 
         Args:
             terms: Type labels of the target ontology; they are lowercased, deduplicated and sorted first.
@@ -883,20 +930,14 @@ Answer:"""
 
         Example::
 
-            >>> responses = {"pattern": '{"family_heads": ["process"]}', "qualifier": "[]",
-            ...              "substitution": "[]", "extraction": "[]", "verification": "yes"}
-            >>> learner = GenuineKnowledgeHybridLearner(
-            ...     domain_hint="Biology.",
-            ...     embedding_fn=lambda texts: [[1.0, 0.0]] * len(texts),
-            ...     completion_fn=lambda role, *args: responses[role],
-            ... )
+            >>> learner = GenuineKnowledgeHybridLearner(target_domain="Biora")
             >>> learner.induce_taxonomy_edges(["metabolic process", "process"])
-            {('process', 'metabolic process')}
+            >>> # {('process', 'metabolic process')}
         """
         # Normalize labels so standalone calls match the prediction pipeline.
         terms, _ = self.normalize_type_labels(terms)
         term_set = set(terms)
-        # Stage 0 and 1: induce the pattern schema and apply the surface rules.
+        # Induce the pattern schema and apply the surface rules.
         patterns = self.induce_surface_patterns(terms)
         rule_edges = set(self.generate_rule_candidates(terms, patterns))
         if self.include_seed_edges:
@@ -905,45 +946,36 @@ Answer:"""
                 for child in children:
                     if parent != child and parent in term_set and child in term_set:
                         rule_edges.add((parent.lower(), child.lower()))
-        # Stage 2: extract edges from embedding-clustered batches.
+        # Extract edges from embedding-clustered batches.
         batch_edges = self.extract_cluster_edges(terms)
-        # Stage 3: keep only the candidate edges the model verifies.
+        # Keep only the candidate edges the model verifies.
         candidates = {(p, c) for p, c in rule_edges | batch_edges if p in term_set and c in term_set}
         return self.verify_taxonomy_edges(candidates)
-
-    # Stage 0: pattern induction
 
     def induce_surface_patterns(self, terms: List[str]) -> Dict[str, Any]:
         """
         Induce the surface-pattern schema consumed by the rule engine.
 
-        Three LLM passes are made: the full schema over a stratified term
-        sample, a last-word substitution miner, and a qualifier-phrase miner.
-        Failed passes fall back to empty schema fields.
+        This method asks the model to describe how the ontology names its terms, for example which leading words make a
+        term more specific or which word endings mark a family of terms. It also asks for common specific-to-general word
+        swaps and for connector phrases. If a request fails, the related part of the schema is left empty.
 
         Args:
             terms: Type labels of the target ontology; they are lowercased, deduplicated and sorted first.
 
         Returns:
-            Schema with ``modifiers``, ``family_heads``, ``anchor_suffixes``,
-            ``suffix_to_parent``, ``token_substitutions``, ``hierarchy_seed``,
-            ``single_token_anchor`` and ``qualifier_phrases`` fields.
+            Schema with ``modifiers``, ``family_heads``, ``anchor_suffixes``, ``suffix_to_parent``,
+            ``token_substitutions``, ``hierarchy_seed``, ``single_token_anchor`` and ``qualifier_phrases`` fields.
 
         Example::
 
-            >>> learner = GenuineKnowledgeHybridLearner(
-            ...     domain_hint="Biology.",
-            ...     completion_fn=lambda role, *args: '{"family_heads": ["Process"]}' if role == "pattern" else "[]",
-            ... )
+            >>> learner = GenuineKnowledgeHybridLearner(target_domain="Biora")
             >>> learner.induce_surface_patterns(["metabolic process", "process"])["family_heads"]
-            ['process']
+            >>> # ['process']
         """
         # Normalize labels so standalone calls match the prediction pipeline.
         terms, _ = self.normalize_type_labels(terms)
-        prompt = self.pattern_prompt.format(
-            domain_hint=self.domain_hint,
-            term_sample="\n".join(f"- {term}" for term in self._sample_terms(terms)),
-        )
+        prompt = self.pattern_prompt.format(domain_hint=self.domain_hint, term_sample="\n".join(f"- {term}" for term in self._sample_terms(terms)))
         cache_path = self._cache_path("patterns", [prompt, terms])
         cached = self._read_cache(cache_path)
         if cached is not None:
@@ -968,15 +1000,29 @@ Answer:"""
         return schema
 
     def _request_json(self, role: str, prompt: str, max_tokens: int) -> str:
-        """Send a schema-mining prompt as system message and request JSON."""
-        return self.call_llm(
-            role,
-            [{"role": "system", "content": prompt}, {"role": "user", "content": "Return the JSON now."}],
-            max_tokens=max_tokens,
-        )
+        """
+        Send a schema-mining prompt as system message and request JSON.
+
+        Args:
+            role: Pipeline step name.
+            prompt: Schema-mining prompt.
+            max_tokens: Response token limit.
+
+        Returns:
+            Model response text.
+        """
+        return self.call_llm(role, [{"role": "system", "content": prompt}, {"role": "user", "content": "Return the JSON now."}], max_tokens=max_tokens)
 
     def _sample_terms(self, terms: List[str]) -> List[str]:
-        """Sample terms for pattern induction, favouring short top-level terms."""
+        """
+        Sample terms for pattern induction, favouring short top-level terms.
+
+        Args:
+            terms: Normalized terms.
+
+        Returns:
+            At most ``pattern_sample_size`` terms.
+        """
         k = self.pattern_sample_size
         if len(terms) <= k:
             return list(terms)
@@ -988,7 +1034,15 @@ Answer:"""
         return short + long_terms[::max(1, len(long_terms) // remaining)][:remaining]
 
     def _induce_qualifier_phrases(self, terms: List[str]) -> List[str]:
-        """Mine connector phrases that separate a parent term from a qualifier."""
+        """
+        Mine connector phrases that separate a parent term from a qualifier.
+
+        Args:
+            terms: Normalized terms.
+
+        Returns:
+            Lowercase connector phrases padded with spaces, or an empty list if mining fails.
+        """
         long_terms = [t for t in terms if len(t.split()) >= 5][:150]
         if len(long_terms) < 10:
             return []
@@ -1011,7 +1065,15 @@ Answer:"""
             return []
 
     def _induce_substitutions(self, terms: List[str]) -> List[Dict[str, str]]:
-        """Mine specific-to-general last-word substitutions."""
+        """
+        Mine specific-to-general last-word substitutions.
+
+        Args:
+            terms: Normalized terms.
+
+        Returns:
+            Substitutions with ``from`` and ``to`` keys, or an empty list if mining fails.
+        """
         last_words: Counter[str] = Counter(t.split()[-1] for t in terms if len(t.split()) >= 2)
         top_words = [w for w, n in last_words.most_common(50) if n >= 3]
         if not top_words:
@@ -1035,7 +1097,15 @@ Answer:"""
 
     @staticmethod
     def _coerce_schema(obj: Dict[str, Any]) -> Dict[str, Any]:
-        """Validate and lowercase the LLM pattern schema fields."""
+        """
+        Validate and lowercase the LLM pattern schema fields.
+
+        Args:
+            obj: Raw pattern schema from the model.
+
+        Returns:
+            Schema with validated, lowercased fields.
+        """
         suffix_to_parent: Dict[str, str] = {}
         for key, value in (obj.get("suffix_to_parent", {}) or {}).items():
             if not isinstance(key, str) or not isinstance(value, str):
@@ -1069,33 +1139,37 @@ Answer:"""
 
     @staticmethod
     def _empty_schema() -> Dict[str, Any]:
-        """Return a pattern schema with every field empty."""
+        """
+        Return a pattern schema with every field empty.
+
+        Returns:
+            Empty pattern schema.
+        """
         return {
             "modifiers": [], "family_heads": [], "anchor_suffixes": [], "suffix_to_parent": {},
             "token_substitutions": [], "qualifier_phrases": [], "hierarchy_seed": {}, "single_token_anchor": None,
         }
 
-    # Stage 1: rule engine
-
     def build_surface_rules(self, patterns: Dict[str, Any]) -> List[Tuple[str, Callable[[str, str], Optional[str]]]]:
         """
         Compile the pattern schema into the eight surface rules F1-F8.
 
-        Each rule receives a term pair ``(a, b)`` and returns ``"child"`` when
-        b is-a a, ``"parent"`` when a is-a b, or ``None`` to abstain.
+        This method turns the naming patterns into eight simple rules. Each rule looks at a pair of terms and says which
+        one, if either, is the parent of the other, judging only from how the terms are worded.
 
         Args:
             patterns: Pattern schema returned by ``induce_surface_patterns()``.
 
         Returns:
-            List of rule names and rule callables.
+            List of rule names and rule callables. Each rule receives a term pair ``(a, b)`` and returns ``"child"`` when
+            b is-a a, ``"parent"`` when a is-a b, or ``None`` to abstain.
 
         Example::
 
             >>> learner = GenuineKnowledgeHybridLearner(domain_hint="Biology.")
             >>> rules = dict(learner.build_surface_rules({"modifiers": ["positive regulation of "]}))
             >>> rules["F2_modifier_drop"]("growth", "positive regulation of growth")
-            'child'
+            >>> # 'child'
         """
         modifiers = tuple(patterns.get("modifiers") or ())
         family_heads = set(patterns.get("family_heads") or ())
@@ -1198,7 +1272,16 @@ Answer:"""
         ]
 
     def _iter_candidate_pairs(self, terms: List[str], patterns: Dict[str, Any]) -> Iterator[Tuple[str, str]]:
-        """Yield the term pairs on which the surface rules are evaluated."""
+        """
+        Yield the term pairs on which the surface rules are evaluated.
+
+        Args:
+            terms: Normalized terms.
+            patterns: Pattern schema returned by ``induce_surface_patterns()``.
+
+        Returns:
+            Iterator of ``(a, b)`` term pairs.
+        """
         term_set = set(terms)
         # Head-noun stream: every proper multi-word suffix that is itself a term.
         for term in terms:
@@ -1239,6 +1322,10 @@ Answer:"""
         """
         Apply the surface rules to candidate pairs and aggregate their votes.
 
+        This method runs the naming rules over likely term pairs and collects the links they propose, along with the
+        names of the rules that proposed each one. When a child has two candidate parents and one is a more specific
+        version of the other, only the more specific parent is kept.
+
         Args:
             terms: Type labels of the target ontology; they are lowercased, deduplicated and sorted first.
             patterns: Pattern schema returned by ``induce_surface_patterns()``.
@@ -1250,7 +1337,7 @@ Answer:"""
 
             >>> learner = GenuineKnowledgeHybridLearner(domain_hint="Biology.")
             >>> learner.generate_rule_candidates(["Metabolic Process", "process"], {})
-            {('process', 'metabolic process'): ['F1_head_noun']}
+            >>> # {('process', 'metabolic process'): ['F1_head_noun']}
         """
         # Normalize labels so standalone calls match the prediction pipeline.
         terms, _ = self.normalize_type_labels(terms)
@@ -1275,15 +1362,12 @@ Answer:"""
         }
         return {edge: sources for edge, sources in edges.items() if edge in keep}
 
-    # Stage 2: batched extraction
-
     def cluster_terms(self, terms: List[str]) -> List[List[str]]:
         """
         Group semantically related terms into LLM extraction batches.
 
-        Terms are embedded, clustered with K-Means into about
-        ``len(terms) / batch_size`` clusters, and oversized clusters are
-        split into consecutive chunks.
+        This method puts terms with similar meaning into the same group so the model can compare related terms side by
+        side. Groups that are too large are split so that no batch exceeds ``batch_size`` terms.
 
         Args:
             terms: Type labels of the target ontology; they are lowercased, deduplicated and sorted first.
@@ -1293,13 +1377,9 @@ Answer:"""
 
         Example::
 
-            >>> vectors = {"a": [0.0], "b": [1.0], "c": [10.0]}
-            >>> learner = GenuineKnowledgeHybridLearner(
-            ...     domain_hint="Biology.", batch_size=2,
-            ...     embedding_fn=lambda texts: [vectors[text] for text in texts],
-            ... )
-            >>> sorted(learner.cluster_terms(["a", "b", "c"]))
-            [['a', 'b'], ['c']]
+            >>> learner = GenuineKnowledgeHybridLearner(target_domain="Biora", batch_size=2)
+            >>> learner.cluster_terms(["growth", "metabolic process", "process"])
+            >>> # [['metabolic process', 'process'], ['growth']]
         """
         # Normalize labels so standalone calls match the prediction pipeline.
         terms, _ = self.normalize_type_labels(terms)
@@ -1313,20 +1393,18 @@ Answer:"""
             labels = [0] * len(terms)
         else:
             vectors = np.asarray(self.encode_terms(terms), dtype=np.float32)
-            labels = KMeans(n_clusters=n_clusters, random_state=20260705,
-                            n_init=10).fit_predict(vectors)
+            labels = KMeans(n_clusters=n_clusters, random_state=20260705, n_init=10).fit_predict(vectors)
         groups: Dict[int, List[str]] = {}
         for term, label in zip(terms, labels):
             groups.setdefault(int(label), []).append(term)
-        return [
-            members[i:i + self.batch_size]
-            for _, members in sorted(groups.items())
-            for i in range(0, len(members), self.batch_size)
-        ]
+        return [members[i:i + self.batch_size] for _, members in sorted(groups.items()) for i in range(0, len(members), self.batch_size)]
 
     def encode_terms(self, terms: List[str]) -> Any:
         """
         Encode terms into normalized sentence embeddings.
+
+        This method turns each term into a vector so that terms with similar meaning end up close together, which is
+        what the grouping step relies on.
 
         Args:
             terms: Terms to encode.
@@ -1336,26 +1414,23 @@ Answer:"""
 
         Example::
 
-            >>> learner = GenuineKnowledgeHybridLearner(domain_hint="Biology.", embedding_fn=lambda texts: [[1.0]] * len(texts))
-            >>> learner.encode_terms(["process"])
-            [[1.0]]
+            >>> learner = GenuineKnowledgeHybridLearner(target_domain="Biora")
+            >>> learner.encode_terms(["process"]).shape
+            >>> # (1, 384)
         """
         if self.embedding_fn is not None:
             return self.embedding_fn(terms)
         if self._embedding_model is None:
             from sentence_transformers import SentenceTransformer
             self._embedding_model = SentenceTransformer(self.embedding_model_id, device=self.device)
-        return self._embedding_model.encode(
-            terms, batch_size=256, show_progress_bar=False,
-            convert_to_numpy=True, normalize_embeddings=True,
-        )
+        return self._embedding_model.encode(terms, batch_size=256, show_progress_bar=False, convert_to_numpy=True, normalize_embeddings=True)
 
     def extract_cluster_edges(self, terms: List[str]) -> Set[Tuple[str, str]]:
         """
         Extract direct is-a edges from each embedding-clustered term batch.
 
-        Batches run concurrently; a batch that fails after all retries
-        contributes no edges.
+        This method asks the model for direct is-a links within each group of similar terms. Groups are processed in
+        parallel, and a group whose request keeps failing contributes no links.
 
         Args:
             terms: Type labels of the target ontology; they are lowercased, deduplicated and sorted first.
@@ -1365,13 +1440,9 @@ Answer:"""
 
         Example::
 
-            >>> learner = GenuineKnowledgeHybridLearner(
-            ...     domain_hint="Biology.",
-            ...     embedding_fn=lambda texts: [[1.0, 0.0]] * len(texts),
-            ...     completion_fn=lambda *args: '[{"parent": "process", "child": "growth"}]',
-            ... )
+            >>> learner = GenuineKnowledgeHybridLearner(target_domain="Biora")
             >>> learner.extract_cluster_edges(["growth", "process"])
-            {('process', 'growth')}
+            >>> # {('process', 'growth')}
         """
         # Normalize labels so standalone calls match the prediction pipeline.
         terms, _ = self.normalize_type_labels(terms)
@@ -1385,7 +1456,16 @@ Answer:"""
         return edges
 
     def _extract_cluster(self, members: List[str], term_set: Set[str]) -> Set[Tuple[str, str]]:
-        """Extract and cache edges for one term batch."""
+        """
+        Extract and cache edges for one term batch.
+
+        Args:
+            members: Terms in the batch.
+            term_set: Normalized terms allowed as edge endpoints.
+
+        Returns:
+            Edges extracted from the batch, or an empty set if every attempt fails.
+        """
         messages = [
             {"role": "system", "content": self.extraction_system_prompt.format(
                 domain=self.domain_hint, terms="\n".join(f"- {term}" for term in members))},
@@ -1405,14 +1485,12 @@ Answer:"""
         self._write_cache(cache_path, {"members": members, "edges": sorted(edges)})
         return edges
 
-    # Stage 3: per-edge verification
-
     def verify_taxonomy_edge(self, parent: str, child: str) -> bool:
         """
         Ask whether a parent is the most specific direct is-a parent of a child.
 
-        Verdicts are cached in memory and, when ``cache_dir`` is set, in a
-        JSONL file. A request that fails after all retries counts as "no".
+        This method puts one yes/no question to the model about a proposed link. Answers are remembered, and saved to disk
+        when a cache folder is set, so the same link is never asked twice. A request that keeps failing counts as "no".
 
         Args:
             parent: Candidate parent term.
@@ -1423,9 +1501,9 @@ Answer:"""
 
         Example::
 
-            >>> learner = GenuineKnowledgeHybridLearner(domain_hint="Biology.", completion_fn=lambda *args: "Yes.")
+            >>> learner = GenuineKnowledgeHybridLearner(target_domain="Biora")
             >>> learner.verify_taxonomy_edge("process", "metabolic process")
-            True
+            >>> # True
         """
         # Normalize labels so standalone calls match the prediction pipeline.
         parent, child = parent.strip().lower(), child.strip().lower()
@@ -1448,6 +1526,8 @@ Answer:"""
         """
         Keep the candidate edges that the model confirms as direct is-a edges.
 
+        This method checks many proposed links in parallel with ``verify_taxonomy_edge()`` and keeps the ones the modelconfirms.
+
         Args:
             edges: Candidate ``(parent, child)`` edges.
 
@@ -1456,12 +1536,9 @@ Answer:"""
 
         Example::
 
-            >>> learner = GenuineKnowledgeHybridLearner(
-            ...     domain_hint="Biology.",
-            ...     completion_fn=lambda role, model, messages, kwargs: "yes" if "parent: process" in messages[0]["content"] else "no",
-            ... )
+            >>> learner = GenuineKnowledgeHybridLearner(target_domain="Biora")
             >>> learner.verify_taxonomy_edges([("process", "growth"), ("growth", "process")])
-            {('process', 'growth')}
+            >>> # {('process', 'growth')}
         """
         # Normalize labels so standalone calls match the prediction pipeline.
         edges = list(dict.fromkeys((parent.strip().lower(), child.strip().lower()) for parent, child in edges))
@@ -1470,7 +1547,12 @@ Answer:"""
         return {edge for edge, keep in zip(edges, verdicts) if keep}
 
     def _verdict_cache_path(self) -> Optional[Path]:
-        """Return the JSONL verdict cache for the current model and domain."""
+        """
+        Return the JSONL verdict cache for the current model and domain.
+
+        Returns:
+            Verdict cache path, or ``None`` when caching is disabled.
+        """
         return self._cache_path("verify", [self.verification_prompt, self.domain_hint], suffix=".jsonl")
 
     def _load_verdicts(self) -> None:
@@ -1489,7 +1571,14 @@ Answer:"""
                         self._verdicts[(row["parent"], row["child"])] = row["verdict"]
 
     def _store_verdict(self, parent: str, child: str, verdict: str) -> None:
-        """Record a verdict in memory and append it to the JSONL cache."""
+        """
+        Record a verdict in memory and append it to the JSONL cache.
+
+        Args:
+            parent: Candidate parent term.
+            child: Child term.
+            verdict: ``"yes"`` or ``"no"``.
+        """
         with self._verdict_lock:
             if (parent, child) in self._verdicts:
                 return

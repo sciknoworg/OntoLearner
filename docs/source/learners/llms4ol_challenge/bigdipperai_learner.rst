@@ -11,7 +11,7 @@ The **BigDipperAI** team participated in the LLMs4OL 2026 Challenge, addressing 
 
 .. note::
 
-   Read more about the model at `BigDipperAI at LLMs4OL 2026 Task Flagship: Structured Generation of Primitive Ontology Triples with Schema-Aligned Auxiliary Supervision <https://www.tib-op.org/ojs/index.php/ocp/article/view/3657>`_.
+   Read more about the methodology at `BigDipperAI at LLMs4OL 2026 Task Flagship: Structured Generation of Primitive Ontology Triples with Schema-Aligned Auxiliary Supervision <https://www.tib-op.org/ojs/index.php/ocp/article/view/3657>`_.
 
 .. hint::
 
@@ -30,7 +30,7 @@ Overview
    </div>
    <br>
 
-The BigDipperAI methodology consists of three main stages: **model adaptation**, **direct generation**, and **output processing**. The model adaptation stage combines ontology construction and auxiliary expansion training data to prepare the language model for structured ontology learning. During direct generation, the adapted model extracts candidate ontology triples from raw text. Finally, the output processing stage recovers, refines, and validates the generated triples to produce the required structured output.
+The BigDipperAI methodology consists of three main stages: **model adaptation**, **direct generation**, and **output processing**. The model adaptation stage combines ontology construction and auxiliary expansion training data to prepare the language model for structured ontology learning. During direct generation, the adapted model extracts candidate ontology triples from raw text. Finally, the output processing stage recovers, refines, and validates the generated triples to produce the required structured output [#BigDipperAI]_.
 
 Methodological Summary:
 
@@ -201,6 +201,11 @@ Alternatively, use ``LearnerPipeline`` to fit, predict, and evaluate Ontology Co
 
    print("Predictions:", outputs["predictions"])
    print("Metrics:", outputs["metrics"])
+
+References
+----------
+
+.. [#BigDipperAI] Zhao, G., Tang, Y., & Li, Z. (2026). BigDipperAI at LLMs4OL 2026 Task Flagship: Structured Generation of Primitive Ontology Triples with Schema-Aligned Auxiliary Supervision. Open Conference Proceedings, 11. Available at: https://doi.org/10.52825/ocp.v11i.3657
 
 .. hint::
 

@@ -7,8 +7,6 @@ from ontolearner.learner.primitive import BigDipperAIPrimitiveLearner
 # Your keys (do not commit them)
 api_key = ""   # OpenAI API key
 hf_token = ""  # Hugging Face token, if the model needs one
-if not api_key:
-    raise ValueError("Set api_key at the top of this script.")
 
 # 1) Load & split (FOAF taxonomy only, to keep it quick)
 ontology = FOAF()
@@ -66,11 +64,7 @@ learner = BigDipperAIPrimitiveLearner(
 )
 
 # 5) Build pipeline
-pipeline = LearnerPipeline(
-    llm=learner,
-    llm_id="Qwen/Qwen3-8B",  # label for bookkeeping
-    ontologizer_data=False,  # records go to the learner as they are
-)
+pipeline = LearnerPipeline(llm=learner,llm_id="Qwen/Qwen3-8B",ontologizer_data=False)
 
 # 6) Train + predict + evaluate
 outputs = pipeline(

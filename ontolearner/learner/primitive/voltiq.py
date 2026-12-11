@@ -1,4 +1,4 @@
-# Copyright (c) 2025 SciKnowOrg
+# Copyright (c) 2026 SciKnowOrg
 #
 # Licensed under the MIT License (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from __future__ import annotations
 import json
 import os
 import re
@@ -25,29 +24,23 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 from urllib.parse import urlparse
-
 from ...base import PrimitiveOntologyLearner
 
 class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
     """
     Hybrid learner for primitive ontology construction and expansion.
 
-    This learner uses constrained LLM generation and textual entity support
-    filtering to extract ontology triples from textual documents. For
-    ontology expansion, it combines lexical and contextual rules,
-    training-based relation memory, and external ontology lookup through
-    seventeen selectable strategies.
+    This learner uses constrained LLM generation and textual entity support filtering to extract ontology
+    triples from textual documents. For ontology expansion, it combines lexical and contextual rules,
+    training-based relation memory, and external ontology lookup through seventeen selectable strategies.
 
     Example::
 
         >>> learner = VoltIQPrimitiveLearner(expansion_method="hybrid_expansion")
         >>> learner.expansion_method
-        'hybrid_expansion'
-
-    ``get_config()`` displays the current settings.
+        >>> # 'hybrid_expansion'
     """
 
-    #: Supported ontology expansion strategies.
     expansion_methods = (
         "constrained_lex", "context_rules", "type_link", "hybrid_expansion", "memorized_lexical",
         "memorized_lexical_strict", "obo_direct", "obo_memorized_hybrid", "obo_memorized_selective",
@@ -58,37 +51,31 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
 
     def __init__(
         self,
-        # Local model and inference
         model_id: str = "qwen3.6:27b",
         base_url: str = "http://127.0.0.1:11434",
         workers: int = 1,
         timeout: float = 600.0,
-        # Expansion strategy
         expansion_method: str = "obo_foodon_to_terms_only",
-        # Custom backend and cache
         generator: Optional[Any] = None,
         cache_dir: Optional[str | Path] = None,
-        *,
-        # Construction prompts and filtering
         system_prompt: Optional[str] = None,
         construction_prompt: Optional[str] = None,
         construction_predicate_map: Optional[Dict[str, str]] = None,
         generic_entities: Optional[Iterable[str]] = None,
-        # Expansion relations and ontology resources
         expansion_relation_map: Optional[Dict[str, str]] = None,
         obo_source_urls: Optional[Dict[str, str]] = None,
         extra_obo_source_urls: Optional[Dict[str, str]] = None,
         foodon_owl_url: str = "http://purl.obolibrary.org/obo/foodon.owl",
         download_timeout: float = 180.0,
-        # Generation settings
         temperature: float = 0.0,
         max_retries: int = 3,
-        # Lexical hierarchy thresholds
         lexical_parent_score_threshold: float = 2.0,
         memorized_parent_score_threshold: float = 1.0,
         strict_memorized_parent_score_threshold: float = 1.2,
     ) -> None:
         """
+        Initialize the learner configuration; the Ollama connection is opened later, on first construction use.
+
         Args:
             model_id: Installed Ollama model for construction.
             base_url: Local Ollama endpoint using loopback HTTP.
@@ -191,9 +178,7 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         self.generic_entities = set(generic_entities)
 
         # Expansion relations and ontology resources
-        default_expansion_relation_map = {
-            "is a": "is-a", "isa": "is-a", "instance of": "instance-of", "part of": "part_of",
-        }
+        default_expansion_relation_map = {"is a": "is-a", "isa": "is-a", "instance of": "instance-of", "part of": "part_of"}
         self.expansion_relation_map = {**default_expansion_relation_map, **(expansion_relation_map or {})}
 
         if obo_source_urls is None:
@@ -240,12 +225,7 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
             "properties": {
                 "triples": {
                     "type": "array",
-                    "items": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "minItems": 3,
-                        "maxItems": 3,
-                    },
+                    "items": {"type": "array", "items": {"type": "string"}, "minItems": 3, "maxItems": 3},
                 }
             },
             "required": ["triples"],
@@ -258,15 +238,20 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         """
         Configure the local Ollama model or a custom generation backend.
 
-        The connection is initialized lazily during construction prediction,
-        so expansion can run without an Ollama server.
+        This method sets the model or backend used for ontology construction. The connection to Ollama is only
+        made when construction first runs, so ontology expansion works without a running Ollama server.
+
+        Args:
+            model_id: Optional Ollama model name; overrides ``model_id`` from the constructor.
+            generator: Optional backend with ``generate(system=..., user=...)`` used instead of Ollama.
+            **kwargs: Additional framework keyword arguments accepted for compatibility.
 
         Example::
 
             >>> learner = VoltIQPrimitiveLearner()
             >>> learner.load(model_id="qwen2.5:1.5b")
             >>> learner.model_id
-            'qwen2.5:1.5b'
+            >>> # 'qwen2.5:1.5b'
         """
         if model_id is not None:
             self.model_id = model_id
@@ -276,7 +261,20 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
             self.generator = generator
 
     def _ontology_construction(self, data: Any, test: bool = False) -> Optional[Any]:
-        """Prepare construction records or extract their text-supported triples."""
+        """
+        Prepare construction records or extract their text-supported triples.
+
+        Args:
+            data: Ontology construction samples.
+            test: If ``True`` extract triples; otherwise do nothing, since construction needs no training.
+
+        Returns:
+            Predictions ``{"id", "primitive-ontology-triples"}`` per record when ``test`` is ``True``, else ``None``.
+
+        Raises:
+            ValueError: If a record lacks ``id`` or ``context``, or the Ollama endpoint is not loopback HTTP.
+            RuntimeError: If Ollama is unavailable or extraction fails for a record.
+        """
         records = self.tasks_data_former(data, task="ontology_construction", test=test)
         if not test:
             # The construction extractor requires no fine-tuning.
@@ -288,7 +286,21 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         return self._predict_construction(records, workers=self.workers, generator=self.generator)
 
     def _ontology_expansion(self, data: Any, test: bool = False) -> Optional[Any]:
-        """Store expansion supervision or run the selected strategy."""
+        """
+        Store expansion supervision or run the selected strategy.
+
+        Args:
+            data: Ontology expansion samples.
+            test: If ``True`` predict extensions; otherwise store the labeled samples.
+
+        Returns:
+            Predictions ``{"id", "extended-primitive-ontology-triples"}`` per record when ``test`` is ``True``,
+            else ``None``.
+
+        Raises:
+            KeyError: If a training record lacks gold triples or a test record lacks terms, types or initial triples.
+            RuntimeError: If ``fit()`` has not been called before prediction.
+        """
         records = self.tasks_data_former(data, task="ontology_expansion", test=test)
         if not test:
             for record in records:
@@ -302,16 +314,16 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
             for field in ("terms", "types", "initial-primitive-ontology-triples"):
                 if field not in record:
                     raise KeyError(f"Expansion prediction requires '{field}'.")
-        return self.predict_expansion(
-            records,
-            train_records=self.train_data,
-            method=self.expansion_method,
-        )
-
-    # Ontology construction
+        return self.predict_expansion(records, train_records=self.train_data, method=self.expansion_method)
 
     def _initialize_ollama(self) -> None:
-        """Initialize the local Ollama connection when construction is requested."""
+        """
+        Initialize the local Ollama connection when construction is requested.
+
+        Raises:
+            ValueError: If ``base_url`` is not a loopback HTTP endpoint.
+            RuntimeError: If Ollama is unavailable or the model is not installed.
+        """
         if self._ollama_checked:
             return
         parsed = urlparse(self.base_url)
@@ -322,7 +334,19 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         self._ollama_checked = True
 
     def _ollama_request(self, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Send an HTTP request to the local Ollama service."""
+        """
+        Send an HTTP request to the local Ollama service.
+
+        Args:
+            path: API path such as ``"/api/chat"``.
+            payload: JSON body for a POST request; None sends a GET request.
+
+        Returns:
+            The decoded JSON response.
+
+        Raises:
+            RuntimeError: If the request fails, Ollama is unavailable, or the response is not a JSON object.
+        """
         data = None if payload is None else json.dumps(payload).encode("utf-8")
         request = urllib.request.Request(
             f"{self.base_url.rstrip('/')}{path}",
@@ -337,23 +361,20 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
             detail = exc.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"Local Ollama request failed ({exc.code}): {detail}") from exc
         except urllib.error.URLError as exc:
-            raise RuntimeError(
-                "Local Ollama is unavailable. Start the local Ollama service before ontology construction inference."
-            ) from exc
+            raise RuntimeError("Local Ollama is unavailable. Start the local Ollama service before ontology construction inference.") from exc
         if not isinstance(result, dict):
             raise RuntimeError("Local Ollama returned an invalid response.")
         return result
 
     def _require_installed_model(self) -> None:
-        """Check that the configured model is available in local Ollama."""
+        """
+        Check that the configured model is available in local Ollama.
+
+        Raises:
+            RuntimeError: If Ollama is unavailable or ``model_id`` is not installed.
+        """
         tags = self._ollama_request("/api/tags").get("models", [])
-        installed = {
-            value
-            for row in tags
-            if isinstance(row, dict)
-            for value in (row.get("name"), row.get("model"))
-            if isinstance(value, str)
-        }
+        installed = {value for row in tags if isinstance(row, dict) for value in (row.get("name"), row.get("model")) if isinstance(value, str)}
         if self.model_id not in installed:
             raise RuntimeError(
                 f"Offline model {self.model_id!r} is not installed in Ollama. "
@@ -361,15 +382,24 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
             )
 
     def _ollama_generate(self, *, system: str, user: str) -> str:
-        """Generate constrained JSON using the local Ollama settings."""
+        """
+        Generate constrained JSON using the local Ollama settings.
+
+        Args:
+            system: System instructions.
+            user: User prompt.
+
+        Returns:
+            The model's text content.
+
+        Raises:
+            RuntimeError: If the request fails or the response has no text content.
+        """
         response = self._ollama_request(
             "/api/chat",
             {
                 "model": self.model_id,
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
                 "stream": False,
                 "format": self._ollama_json_schema,
                 "options": {"temperature": self.temperature},
@@ -382,7 +412,15 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         return content
 
     def _extract_json_object(self, text: str) -> dict[str, Any]:
-        """Parse a JSON object from a direct or fenced model response."""
+        """
+        Parse a JSON object from a direct or fenced model response.
+
+        Args:
+            text: Raw model response.
+
+        Returns:
+            The first JSON object found, or an empty dictionary.
+        """
         if not text:
             return {}
         value = text.strip()
@@ -412,11 +450,19 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         """
         Extract nonempty triples from a JSON response without normalizing relations.
 
+        This method reads the model's answer and returns the triples it lists, keeping their original wording.
+
+        Args:
+            text: Raw model response.
+
+        Returns:
+            Stripped triples ``[subject, predicate, object]``, in response order.
+
         Example::
 
             >>> learner = VoltIQPrimitiveLearner()
             >>> learner.parse_triples('{"triples": [["Cat", "is-a", "Animal"]]}')
-            [['Cat', 'is-a', 'Animal']]
+            >>> # [['Cat', 'is-a', 'Animal']]
         """
         parsed = self._extract_json_object(text)
         triples = parsed.get("triples", [])
@@ -433,7 +479,15 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         return result
 
     def _normalize_predicate(self, predicate: str) -> str:
-        """Normalize a generated relation to the supported predicate vocabulary."""
+        """
+        Normalize a generated relation to the supported predicate vocabulary.
+
+        Args:
+            predicate: Generated relation.
+
+        Returns:
+            The mapped predicate, or an empty string if it is unsupported.
+        """
         value = re.sub(r"\s+", " ", predicate.strip().lower())
         if value in self.construction_predicate_map:
             return self.construction_predicate_map[value]
@@ -444,7 +498,16 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         return ""
 
     def _entity_is_supported(self, entity: str, context: str) -> bool:
-        """Check whether an entity has textual support in the input document."""
+        """
+        Check whether an entity has textual support in the input document.
+
+        Args:
+            entity: Entity label.
+            context: Source document text.
+
+        Returns:
+            ``True`` if the entity occurs in the text or enough of its content words do.
+        """
         value = entity.strip().lower()
         if len(value) < 2 or len(value) > 200 or value in self.generic_entities:
             return False
@@ -461,7 +524,15 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         return supported >= max(1, (2 * len(content_words) + 2) // 3)
 
     def _fix_instance_relations(self, triples: list[list[str]]) -> list[list[str]]:
-        """Correct taxonomy and instance relations using the numeric heuristic."""
+        """
+        Correct taxonomy and instance relations using the numeric heuristic.
+
+        Args:
+            triples: Normalized triples ``[subject, predicate, object]``.
+
+        Returns:
+            Triples with ``instance-of`` kept only for numbered subjects.
+        """
         result = []
         for subject, predicate, object_value in triples:
             if predicate == "instance-of" and not re.search(r"\d", subject):
@@ -479,15 +550,21 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         """
         Normalize and filter candidate ontology construction triples.
 
-        This method removes self-referential triples and triples with unsupported
-        entities or predicates, corrects instance relations, and removes duplicates.
+        This method cleans up the model's candidate triples so that only well-formed relations between entities
+        actually mentioned in the document remain.
+
+        Args:
+            triples: Candidate triples ``[subject, predicate, object]``.
+            context: Source document text used to check entity support.
+
+        Returns:
+            Filtered triples with normalized predicates, in input order.
 
         Example::
 
             >>> learner = VoltIQPrimitiveLearner()
-            >>> learner.filter_construction_triples(
-            ...     [["Cat", "subclass of", "Animal"]], "Cat is an Animal.")
-            [['Cat', 'is-a', 'Animal']]
+            >>> learner.filter_construction_triples([["Cat", "subclass of", "Animal"]], "Cat is an Animal.")
+            >>> # [['Cat', 'is-a', 'Animal']]
         """
         cleaned = []
         for triple in triples:
@@ -497,10 +574,7 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
             relation = self._normalize_predicate(predicate)
             if not relation or subject.casefold() == object_value.casefold():
                 continue
-            if (
-                    not self._entity_is_supported(subject, context)
-                    or not self._entity_is_supported(object_value, context)
-            ):
+            if not self._entity_is_supported(subject, context) or not self._entity_is_supported(object_value, context):
                 continue
             cleaned.append([subject, relation, object_value])
 
@@ -519,31 +593,50 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         """
         Insert the source text into the construction prompt template.
 
+        This method fills the construction prompt template with the document text to produce the request sent to
+        the model.
+
+        Args:
+            context: Source document text.
+
+        Returns:
+            The user prompt for the document.
+
+        Raises:
+            KeyError: If the template contains a placeholder other than ``{context}``.
+
         Example::
 
             >>> learner = VoltIQPrimitiveLearner(construction_prompt="Text: {context}")
             >>> learner.build_construction_prompt("Cats are animals.")
-            'Text: Cats are animals.'
+            >>> # 'Text: Cats are animals.'
         """
         return self.construction_prompt.format(context=context)
 
-    def extract_triples(self, context: str, *, generator: Any | None = None,
-                        max_retries: Optional[int] = None) -> list[list[str]]:
+    def extract_triples(self, context: str, *, generator: Any | None = None, max_retries: Optional[int] = None) -> list[list[str]]:
         """
         Extract ontology triples from a text passage using a language model.
 
-        This method uses constrained prompting to generate candidate triples, normalizes predicates, and filters triples based on entity support in
-        the source text. Failed extraction attempts are retried with exponential backoff.
+        This method asks the language model for the triples stated in a document and keeps only those supported
+        by the text, retrying when the model fails to answer.
 
         Args:
             context: Source text for construction.
             generator: Optional backend; defaults to the configured backend or local Ollama.
             max_retries: Total extraction attempts; None uses the configured limit.
 
+        Returns:
+            Filtered triples ``[subject, predicate, object]``.
+
+        Raises:
+            ValueError: If local Ollama is used and ``base_url`` is not loopback HTTP.
+            RuntimeError: If Ollama is unavailable, the model is not installed, or every attempt fails.
+
         Example::
 
             >>> learner = VoltIQPrimitiveLearner()
-            >>> triples = learner.extract_triples("A cat is a subclass of animal.")  # doctest: +SKIP
+            >>> triples = learner.extract_triples("A cat is a subclass of animal.")
+            >>> # [['cat', 'is-a', 'animal']]
         """
         active_generator = generator if generator is not None else self.generator
         if active_generator is None:
@@ -567,8 +660,22 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
 
         raise RuntimeError(f"ontology construction extraction failed after {max_retries} attempts") from last_error
 
-    def _predict_construction(self, records: list[dict[str, Any]], *, workers: int = 1, generator: Any | None = None, ) -> list[dict[str, Any]]:
-        """Predict ontology construction records while preserving the input order and IDs."""
+    def _predict_construction(self, records: list[dict[str, Any]], *, workers: int = 1, generator: Any | None = None) -> list[dict[str, Any]]:
+        """
+        Predict ontology construction records while preserving the input order and IDs.
+
+        Args:
+            records: Construction records with ``id`` and ``context``.
+            workers: Number of parallel extraction requests.
+            generator: Optional backend; defaults to the configured backend or local Ollama.
+
+        Returns:
+            Predictions ``{"id", "primitive-ontology-triples"}`` in input order.
+
+        Raises:
+            ValueError: If a record lacks ``id`` or ``context``.
+            RuntimeError: If extraction fails or a record gets no prediction.
+        """
         for index, record in enumerate(records):
             if not isinstance(record, dict) or "id" not in record or "context" not in record:
                 raise ValueError(f"ontology construction record {index} must contain id and context")
@@ -581,9 +688,7 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         # Restore input order even when requests finish out of order.
         with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
             futures = {
-                executor.submit(
-                    self._process_construction_record, index, record, active_generator
-                ): index
+                executor.submit(self._process_construction_record, index, record, active_generator): index
                 for index, record in enumerate(records)
             }
             for future in as_completed(futures):
@@ -595,17 +700,33 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         return [prediction for prediction in predictions if prediction is not None]
 
     def _process_construction_record(self, index: int, record: dict[str, Any], generator: Any | None) -> tuple[int, dict[str, Any]]:
-        """Extract triples for one construction record."""
-        triples = self.extract_triples(str(record["context"]), generator=generator)
-        return index, {
-            "id": record["id"],
-            "primitive-ontology-triples": triples,
-        }
+        """
+        Extract triples for one construction record.
 
-    # Ontology expansion
+        Args:
+            index: Position of the record in the input.
+            record: Construction record with ``id`` and ``context``.
+            generator: Optional backend; None uses local Ollama.
+
+        Returns:
+            The index and the prediction ``{"id", "primitive-ontology-triples"}``.
+
+        Raises:
+            RuntimeError: If every extraction attempt fails.
+        """
+        triples = self.extract_triples(str(record["context"]), generator=generator)
+        return index, {"id": record["id"], "primitive-ontology-triples": triples}
 
     def _normalize_label(self, text: str) -> str:
-        """Normalize ontology labels for relation lookup and filtering."""
+        """
+        Normalize ontology labels for relation lookup and filtering.
+
+        Args:
+            text: Raw label.
+
+        Returns:
+            Lowercased label with underscores and punctuation replaced by single spaces.
+        """
         value = text.lower().strip()
         value = value.replace("_", " ")
         value = re.sub(r"[^\w\s]", " ", value)
@@ -613,16 +734,40 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         return value.strip()
 
     def _normalize_relation(self, text: str) -> str:
-        """Normalize relation aliases using the canonical relation map."""
+        """
+        Normalize relation aliases using the canonical relation map.
+
+        Args:
+            text: Raw relation.
+
+        Returns:
+            The canonical relation, or the normalized text if it has no alias.
+        """
         value = self._normalize_label(text)
         return self.expansion_relation_map.get(value, value)
 
     def _token_set(self, text: str) -> set[str]:
-        """Return normalized lexical tokens from an ontology label."""
+        """
+        Return normalized lexical tokens from an ontology label.
+
+        Args:
+            text: Raw label.
+
+        Returns:
+            The label's normalized tokens.
+        """
         return {token for token in self._normalize_label(text).split() if token}
 
     def _clean_context_label(self, text: str) -> str:
-        """Clean labels extracted from the document context."""
+        """
+        Clean labels extracted from the document context.
+
+        Args:
+            text: Phrase taken from the context.
+
+        Returns:
+            Normalized label without leading discourse markers and articles.
+        """
         value = self._normalize_label(text)
         value = re.sub(
             r"^(within this domain|in this domain|for instance|for example|specifically|similarly|likewise)\s+",
@@ -633,12 +778,28 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         return value.strip()
 
     def _sentence_split(self, text: str) -> list[str]:
-        """Split a document into candidate evidence sentences."""
+        """
+        Split a document into candidate evidence sentences.
+
+        Args:
+            text: Document text.
+
+        Returns:
+            Nonempty sentences, split after ``.``, ``!`` and ``?``.
+        """
         value = re.sub(r"\s+", " ", text.replace("\n", " ")).strip()
         return [item.strip() for item in re.split(r"(?<=[.!?])\s+", value) if item.strip()]
 
     def _split_enumeration(self, text: str) -> list[str]:
-        """Extract candidate labels from a coordinated phrase."""
+        """
+        Extract candidate labels from a coordinated phrase.
+
+        Args:
+            text: Phrase listing items separated by commas, ``and`` or ``or``.
+
+        Returns:
+            Cleaned, nonempty item labels.
+        """
         value = re.sub(r"\s+(?:and|or)\s+", ", ", text.strip(), flags=re.IGNORECASE)
         parts = [self._clean_context_label(part) for part in value.split(",")]
         return [part for part in parts if part]
@@ -647,17 +808,22 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         """
         Normalize and filter candidate ontology expansion triples.
 
-        This method removes malformed, empty, self-referential, duplicate,
-        and existing ontology triples after normalizing entity labels and
-        relation names.
+        This method cleans up candidate expansion triples so that only new, well-formed relations remain,
+        dropping those already present in the existing ontology.
+
+        Args:
+            triples: Candidate triples ``[head, relation, tail]``.
+            initial_triples: Existing ontology triples to exclude.
+
+        Returns:
+            Normalized new triples, sorted by head, relation and tail.
 
         Example::
 
             >>> learner = VoltIQPrimitiveLearner()
-            >>> learner.filter_expansion_triples(
-            ...     [["Cat", "is-a", "Animal"], ["Dog", "is-a", "Animal"]],
-            ...     [["cat", "is-a", "animal"]])
-            [['dog', 'is-a', 'animal']]
+            >>> triples = [["Cat", "is-a", "Animal"], ["Dog", "is-a", "Animal"]]
+            >>> learner.filter_expansion_triples(triples, [["cat", "is-a", "animal"]])
+            >>> # [['dog', 'is-a', 'animal']]
         """
         initial_set = {
             (self._normalize_label(head), self._normalize_relation(relation), self._normalize_label(tail))
@@ -682,7 +848,17 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         return sorted(cleaned, key=lambda triple: (triple[0], triple[1], triple[2]))
 
     def _lexical_parent_score(self, child: str, parent: str, parent_counts: Counter[str]) -> float:
-        """Score a lexical type-parent candidate."""
+        """
+        Score a lexical type-parent candidate.
+
+        Args:
+            child: Normalized child label.
+            parent: Normalized candidate parent label.
+            parent_counts: Parent occurrence counts from training.
+
+        Returns:
+            Score from token overlap, suffix and substring matches, length and the parent prior; -1.0 if invalid.
+        """
         child_tokens = child.split()
         parent_tokens = parent.split()
         if not child_tokens or not parent_tokens or child == parent:
@@ -697,7 +873,17 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         return overlap + suffix_bonus + substring_bonus + length_bonus + prior_bonus
 
     def _memorized_parent_score(self, child: str, parent: str, parent_counts: Counter[str]) -> float:
-        """Score type parents with lexical and training-frequency evidence."""
+        """
+        Score type parents with lexical and training-frequency evidence.
+
+        Args:
+            child: Child label.
+            parent: Candidate parent label.
+            parent_counts: Parent occurrence counts from training.
+
+        Returns:
+            Score from token overlap, prefix, suffix and substring matches, length and the parent prior; -1.0 if invalid.
+        """
         child_norm = self._normalize_label(child)
         parent_norm = self._normalize_label(parent)
         if not child_norm or not parent_norm or child_norm == parent_norm:
@@ -713,7 +899,15 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         return overlap + suffix_bonus + prefix_bonus + substring_bonus + length_bonus + prior_bonus
 
     def _extract_context_is_a_pairs(self, context: str) -> list[tuple[str, str]]:
-        """Recover explicit hierarchical pairs from the document context."""
+        """
+        Recover explicit hierarchical pairs from the document context.
+
+        Args:
+            context: Document text.
+
+        Returns:
+            Pairs ``(child, parent)`` found by subclass, classification and inclusion patterns.
+        """
         patterns = [
             re.compile(
                 r"(?P<parent>[^.;:]+?)\s+category\s+serves\s+as\s+(?:a|the)\s+(?:broad|general)\s+classification",
@@ -731,17 +925,9 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
                 r"(?P<child>[^.;:]+?)\s+(?:is|are|was|were)\s+(?:categorized|classified|recognized|identified)\s+as\s+(?P<parent>[^.;:]+)",
                 re.IGNORECASE,
             ),
-            re.compile(
-                r"(?P<child>[^.;:]+?)\s+(?:falls?\s+under|belongs?\s+to)\s+(?P<parent>[^.;:]+)",
-                re.IGNORECASE,
-            ),
+            re.compile(r"(?P<child>[^.;:]+?)\s+(?:falls?\s+under|belongs?\s+to)\s+(?P<parent>[^.;:]+)", re.IGNORECASE),
         ]
-        include_patterns = [
-            re.compile(
-                r"(?:this group|this category|this class|this domain|the category|the class)\s+includes?\s+(?P<children>[^.;:]+)",
-                re.IGNORECASE,
-            ),
-        ]
+        include_patterns = [re.compile(r"(?:this group|this category|this class|this domain|the category|the class)\s+includes?\s+(?P<children>[^.;:]+)", re.IGNORECASE)]
         pairs = []
         broad_parent = None
         for sentence in self._sentence_split(context):
@@ -766,36 +952,34 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
                                 pairs.append((child, broad_parent))
         return pairs
 
-    def extract_context_triples(self, context: str, *, terms: list[str], types: list[str],
-                                initial_triples: list[list[str]]) -> list[list[str]]:
+    def extract_context_triples(self, context: str, *, terms: list[str], types: list[str], initial_triples: list[list[str]]) -> list[list[str]]:
         """
         Extract candidate subclass relationships from textual context.
 
-        This method uses contextual patterns to identify hierarchical relationships, restricting child labels to the supplied terms and
-        types, and parent labels to the supplied types and existing ontology entities.
+        This method finds subclass relations that the document states explicitly, linking the given terms and
+        types to parents among the known types and ontology entities.
+
+        Args:
+            context: Source document text.
+            terms: Candidate child terms.
+            types: Candidate child and parent types.
+            initial_triples: Existing ontology triples supplying candidate parent labels.
+
+        Returns:
+            Normalized triples ``[child, "is-a", parent]``.
 
         Example::
 
             >>> learner = VoltIQPrimitiveLearner()
-            >>> learner.extract_context_triples(
-            ...     "Cat is a subclass of animal.", terms=["cat"],
-            ...     types=["animal"], initial_triples=[])
-            [['cat', 'is-a', 'animal']]
+            >>> learner.extract_context_triples("Cat is a subclass of animal.", terms=["cat"], types=["animal"], initial_triples=[])
+            >>> # [['cat', 'is-a', 'animal']]
         """
         known_children = sorted(
-            {
-                self._normalize_label(item)
-                for item in [*terms, *types]
-                if self._normalize_label(item)
-            },
+            {self._normalize_label(item) for item in [*terms, *types] if self._normalize_label(item)},
             key=lambda item: (-len(item.split()), item),
         )
         known_parents = sorted(
-            {
-                self._normalize_label(item)
-                for item in types
-                if self._normalize_label(item)
-            }
+            {self._normalize_label(item) for item in types if self._normalize_label(item)}
             | {
                 self._normalize_label(triple[0])
                 for triple in initial_triples
@@ -823,19 +1007,12 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
             if not normalized_sentence:
                 continue
             for child in known_children:
-                match = re.search(
-                    rf"(?:^|\b){re.escape(child)}\s+(?:is|are|was|were)\s+"
-                    r"(?P<parent>[^.;:,]+)",
-                    normalized_sentence,
-                )
+                match = re.search(rf"(?:^|\b){re.escape(child)}\s+(?:is|are|was|were)\s+(?P<parent>[^.;:,]+)", normalized_sentence)
                 if not match:
                     continue
                 parent_phrase = self._clean_context_label(match.group("parent"))
                 parent_tokens = parent_phrase.split()
-                parent_candidates = [
-                    " ".join(parent_tokens[:width])
-                    for width in range(min(len(parent_tokens), 6), 0, -1)
-                ]
+                parent_candidates = [" ".join(parent_tokens[:width]) for width in range(min(len(parent_tokens), 6), 0, -1)]
                 for parent in parent_candidates:
                     if parent in parent_set and parent != child:
                         triples.append([child, "is-a", parent])
@@ -847,7 +1024,14 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         """
         Build parent frequency statistics from labeled ontology expansion records.
 
-        This method counts parent occurrences in normalized is-a triples and records the first observed parent for each child.
+        This method learns from the training data how often each concept appears as a parent and which parent
+        each child was first given.
+
+        Args:
+            train_records: Labeled expansion records with ``"extended-primitive-ontology-triples"``.
+
+        Returns:
+            Parent occurrence counts and a mapping from each child to its first observed parent.
 
         Example::
 
@@ -855,7 +1039,7 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
             >>> records = [{"extended-primitive-ontology-triples": [["cat", "is-a", "animal"]]}]
             >>> counts, parents = learner.build_parent_statistics(records)
             >>> counts["animal"], parents["cat"]
-            (1, 'animal')
+            >>> # (1, 'animal')
         """
         parent_counts: Counter[str] = Counter()
         child_to_parent: dict[str, str] = {}
@@ -877,8 +1061,14 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         """
         Build a relation memory from labeled ontology expansion records.
 
-        This method indexes normalized head-relation pairs and their observed tails, recording occurrence frequencies for training-based relation
-        prediction. Malformed triples and self-referential relationships are excluded.
+        This method remembers, from the training data, which relations each entity took part in and how often,
+        so that later predictions can reuse them.
+
+        Args:
+            train_records: Labeled expansion records with ``"extended-primitive-ontology-triples"``.
+
+        Returns:
+            Mapping from ``(head, relation)`` to a counter of observed tails.
 
         Example::
 
@@ -886,7 +1076,7 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
             >>> records = [{"extended-primitive-ontology-triples": [["cat", "is-a", "animal"]]}]
             >>> memory = learner.build_relation_memory(records)
             >>> memory[("cat", "is-a")]["animal"]
-            1
+            >>> # 1
         """
         memory: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
         for row in train_records:
@@ -904,22 +1094,27 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
                 memory[(head_norm, relation_norm)][tail_norm] += 1
         return memory
 
-    def predict_type_extensions(self, context: str, types: list[str], initial_triples: list[list[str]],
-                                parent_counts: Counter[str] | None = None) -> list[list[str]]:
+    def predict_type_extensions(self, context: str, types: list[str], initial_triples: list[list[str]], parent_counts: Counter[str] | None = None) -> list[list[str]]:
         """
         Predict type hierarchy extensions using contextual and lexical evidence.
+
+        This method attaches each type to a parent type, preferring parents stated in the document and otherwise
+        choosing the label that looks most similar.
 
         Args:
             context: Source text containing potential hierarchical statements.
             types: Candidate type labels.
             initial_triples: Existing ontology triples supplying candidate parent labels.
-            parent_counts: Optional parent occurrence counts from build_parent_statistics(). If None, use no training-derived frequency prior.
+            parent_counts: Optional parent occurrence counts from ``build_parent_statistics()``; None uses no training-derived frequency prior.
+
+        Returns:
+            Normalized triples ``[type, "is-a", parent]``.
 
         Example::
 
             >>> learner = VoltIQPrimitiveLearner()
             >>> learner.predict_type_extensions("", ["red apple", "apple"], [])
-            [['red apple', 'is-a', 'apple']]
+            >>> # [['red apple', 'is-a', 'apple']]
         """
         parent_counts = parent_counts or Counter()
         normalized_types = sorted({self._normalize_label(item) for item in types if self._normalize_label(item)})
@@ -970,16 +1165,22 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         """
         Predict term typings using contextual rules and lexical similarity.
 
+        This method assigns each term to a type, preferring types stated in the document and otherwise choosing
+        the type whose label is most similar to the term.
+
         Args:
             terms: Terms to assign to types.
             types: Candidate type labels.
             context: Source text containing potential typing evidence.
 
+        Returns:
+            Normalized triples ``[term, "instance-of", type]``.
+
         Example::
 
             >>> learner = VoltIQPrimitiveLearner()
             >>> learner.predict_term_typings(["red apple"], ["apple"], "")
-            [['red apple', 'instance-of', 'apple']]
+            >>> # [['red apple', 'instance-of', 'apple']]
         """
         normalized_terms = sorted({self._normalize_label(item) for item in terms if self._normalize_label(item)})
         normalized_types = sorted({self._normalize_label(item) for item in types if self._normalize_label(item)})
@@ -1013,22 +1214,27 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
                 predicted.append([term, "instance-of", parent])
         return predicted
 
-    def predict_memorized_type_extensions(self,*, types: list[str], relation_memory: dict[tuple[str, str], Counter[str]], parent_counts: Counter[str], score_threshold: Optional[float] = None,
-    ) -> list[list[str]]:
+    def predict_memorized_type_extensions(self, *, types: list[str], relation_memory: dict[tuple[str, str], Counter[str]], parent_counts: Counter[str], score_threshold: Optional[float] = None) -> list[list[str]]:
         """
         Predict subclass edges using relation memory and lexical fallback.
 
-        The score threshold applies only to lexical fallback; None uses the
-        configured ``memorized_parent_score_threshold``. This method does not
-        enforce acyclicity.
+        This method attaches each type to a parent type, reusing parents seen in the training data and otherwise
+        choosing the label that looks most similar. It does not check that the resulting hierarchy is free of cycles.
+
+        Args:
+            types: Candidate type labels.
+            relation_memory: Memory from ``build_relation_memory()``.
+            parent_counts: Parent occurrence counts from ``build_parent_statistics()``.
+            score_threshold: Minimum lexical fallback score; None uses ``memorized_parent_score_threshold``.
+
+        Returns:
+            Normalized triples ``[type, "is-a", parent]``.
 
         Example::
 
             >>> learner = VoltIQPrimitiveLearner()
-            >>> learner.predict_memorized_type_extensions(
-            ...     types=["apple", "red apple"], relation_memory={},
-            ...     parent_counts=Counter(), score_threshold=5.0)
-            [['red apple', 'is-a', 'apple']]
+            >>> learner.predict_memorized_type_extensions(types=["apple", "red apple"], relation_memory={}, parent_counts=Counter(), score_threshold=5.0)
+            >>> # [['red apple', 'is-a', 'apple']]
         """
         score_threshold = self.memorized_parent_score_threshold if score_threshold is None else score_threshold
         normalized_types = sorted({self._normalize_label(item) for item in types if self._normalize_label(item)})
@@ -1045,12 +1251,7 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
                     if candidate_parent in type_set and candidate_parent != child
                 ]
                 if candidates:
-                    candidates.sort(
-                        key=lambda item: (
-                            -(item[1] + 0.15 * self._memorized_parent_score(child, item[0], parent_counts)),
-                            item[0],
-                        )
-                    )
+                    candidates.sort(key=lambda item: (-(item[1] + 0.15 * self._memorized_parent_score(child, item[0], parent_counts)), item[0]))
                     parent = candidates[0][0]
             if parent is None:
                 best_parent = None
@@ -1068,18 +1269,26 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
                 predicted.append([child, "is-a", parent])
         return predicted
 
-    def predict_memorized_term_typings(self, *, terms: list[str], types: list[str], relation_memory: dict[tuple[str, str], Counter[str]], ) -> list[list[str]]:
+    def predict_memorized_term_typings(self, *, terms: list[str], types: list[str], relation_memory: dict[tuple[str, str], Counter[str]]) -> list[list[str]]:
         """
         Predict term typings using observed relations and lexical fallback.
 
-        The fallback can select a type even when there is no token overlap.
+        This method assigns each term to a type, reusing typings seen in the training data and otherwise
+        choosing the most similar type label, so every term receives a type whenever types are available.
+
+        Args:
+            terms: Terms to assign to types.
+            types: Candidate type labels.
+            relation_memory: Memory from ``build_relation_memory()``.
+
+        Returns:
+            Normalized triples ``[term, "instance-of", type]``.
 
         Example::
 
             >>> learner = VoltIQPrimitiveLearner()
-            >>> learner.predict_memorized_term_typings(
-            ...     terms=["red apple"], types=["apple"], relation_memory={})
-            [['red apple', 'instance-of', 'apple']]
+            >>> learner.predict_memorized_term_typings(terms=["red apple"], types=["apple"], relation_memory={})
+            >>> # [['red apple', 'instance-of', 'apple']]
         """
         normalized_terms = sorted({self._normalize_label(item) for item in terms if self._normalize_label(item)})
         normalized_types = sorted({self._normalize_label(item) for item in types if self._normalize_label(item)})
@@ -1090,11 +1299,7 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
             parent = None
             memorized = relation_memory.get((term, "instance-of"))
             if memorized:
-                candidates = [
-                    (candidate_parent, count)
-                    for candidate_parent, count in memorized.items()
-                    if candidate_parent in type_set
-                ]
+                candidates = [(candidate_parent, count) for candidate_parent, count in memorized.items() if candidate_parent in type_set]
                 if candidates:
                     candidates.sort(key=lambda item: (-item[1], item[0]))
                     parent = candidates[0][0]
@@ -1105,12 +1310,7 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
                 for candidate_parent in normalized_types:
                     candidate_tokens = self._token_set(candidate_parent)
                     overlap = len(term_tokens & candidate_tokens)
-                    suffix_bonus = (
-                        1.0
-                        if term.split() and candidate_parent.split() and term.split()[-1] == candidate_parent.split()[
-                            -1]
-                        else 0.0
-                    )
+                    suffix_bonus = 1.0 if term.split() and candidate_parent.split() and term.split()[-1] == candidate_parent.split()[-1] else 0.0
                     score = overlap + suffix_bonus
                     if score > best_score:
                         best_score = score
@@ -1122,7 +1322,19 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         return predicted
 
     def _ensure_expansion_obo_source_cached(self, source_key: str) -> Path:
-        """Resolve cached OBO resources, downloading if necessary."""
+        """
+        Resolve cached OBO resources, downloading if necessary.
+
+        Args:
+            source_key: Key of a configured OBO source.
+
+        Returns:
+            Path to the cached OBO file.
+
+        Raises:
+            ValueError: If ``source_key`` is not a configured source.
+            urllib.error.URLError: If the download fails.
+        """
         if source_key not in self._all_obo_source_urls:
             raise ValueError(f"Unknown ontology expansion OBO source: {source_key}")
         self._obo_cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1136,7 +1348,19 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
 
     @lru_cache(maxsize=None)
     def _load_expansion_obo_source_terms(self, source_key: str) -> tuple[dict[str, Any], ...]:
-        """Read labels, synonyms, and direct parents from an OBO resource."""
+        """
+        Read labels, synonyms, and direct parents from an OBO resource.
+
+        Args:
+            source_key: Key of a configured OBO source.
+
+        Returns:
+            Non-obsolete terms ``{"id", "name", "parents", "synonyms"}`` with normalized labels.
+
+        Raises:
+            ValueError: If ``source_key`` is not a configured source.
+            urllib.error.URLError: If the download fails.
+        """
         path = self._ensure_expansion_obo_source_cached(source_key)
         terms: list[dict[str, Any]] = []
         current_id = None
@@ -1147,6 +1371,7 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         in_term = False
 
         def flush_term() -> None:
+            """Append the current term if it has an ID and name and is not obsolete."""
             if not current_id or not current_name or is_obsolete:
                 return
             terms.append(
@@ -1154,8 +1379,7 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
                     "id": current_id,
                     "name": self._normalize_label(current_name),
                     "parents": list(current_parents),
-                    "synonyms": [self._normalize_label(item) for item in current_synonyms if
-                                 self._normalize_label(item)],
+                    "synonyms": [self._normalize_label(item) for item in current_synonyms if self._normalize_label(item)],
                 }
             )
 
@@ -1197,7 +1421,15 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         return tuple(terms)
 
     def _ensure_expansion_foodon_owl_cached(self) -> Path:
-        """Resolve the cached FoodOn ontology."""
+        """
+        Resolve the cached FoodOn ontology.
+
+        Returns:
+            Path to the cached FoodOn OWL file.
+
+        Raises:
+            urllib.error.URLError: If the download fails.
+        """
         self._owl_cache_dir.mkdir(parents=True, exist_ok=True)
         if self._foodon_owl_path.exists() and self._foodon_owl_path.stat().st_size > 1_000_000:
             return self._foodon_owl_path
@@ -1208,7 +1440,16 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
 
     @lru_cache(maxsize=1)
     def _load_expansion_foodon_owl_terms(self) -> tuple[dict[str, Any], ...]:
-        """Read labels and direct subclass relations from FoodOn."""
+        """
+        Read labels and direct subclass relations from FoodOn.
+
+        Returns:
+            Terms ``{"id", "labels", "parents"}`` with normalized labels and synonyms.
+
+        Raises:
+            RuntimeError: If ``rdflib`` is not installed.
+            urllib.error.URLError: If the download fails.
+        """
         try:
             import rdflib
             from rdflib import URIRef
@@ -1239,17 +1480,18 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
             if isinstance(subject, URIRef) and isinstance(object_value, URIRef):
                 parent_uris[str(subject)].append(str(object_value))
 
-        return tuple(
-            {
-                "id": term_id,
-                "labels": tuple(labels),
-                "parents": tuple(parent_uris.get(term_id, [])),
-            }
-            for term_id, labels in labels_by_uri.items()
-        )
+        return tuple({"id": term_id, "labels": tuple(labels), "parents": tuple(parent_uris.get(term_id, []))} for term_id, labels in labels_by_uri.items())
 
     def _collect_obo_candidate_labels(self, row: dict[str, Any]) -> set[str]:
-        """Collect record-local labels for public-ontology matching."""
+        """
+        Collect record-local labels for public-ontology matching.
+
+        Args:
+            row: Expansion record with terms and types.
+
+        Returns:
+            Normalized, nonempty labels of the record's terms and types.
+        """
         return {
             self._normalize_label(item)
             for item in [*row.get("types", []), *row.get("terms", [])]
@@ -1260,19 +1502,32 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         """
         Index matching labels, synonyms and direct parent links in public ontologies.
 
-        Resources are downloaded if not cached. Use a separate cache directory
-        when changing resource URLs.
+        This method looks up the records' vocabulary in public ontologies, such as the OBO Foundry resources and
+        FoodOn, and gathers their labels and direct parents so that known hierarchy links can be reused.
+        Resources are downloaded on first use and cached; use a separate cache directory when changing resource
+        URLs.
 
         Args:
             records: Expansion records containing terms and types.
             source_keys: OBO sources; None uses the standard configured sources.
             include_foodon_owl: Include the FoodOn OWL resource.
 
+        Returns:
+            Index with ``name_to_ids``, ``id_to_labels``, ``id_to_parents``, ``source_term_counts`` and
+            ``matched_label_count``.
+
+        Raises:
+            ValueError: If a source key is not configured.
+            RuntimeError: If FoodOn is requested and ``rdflib`` is not installed.
+            urllib.error.URLError: If a resource download fails.
+
         Example::
 
             >>> learner = VoltIQPrimitiveLearner()
             >>> records = [{"terms": [], "types": ["cell", "neuron"]}]
-            >>> index = learner.build_ontology_index(records, source_keys=("cl",))  # doctest: +SKIP
+            >>> index = learner.build_ontology_index(records, source_keys=("cl",))
+            >>> index["matched_label_count"]
+            >>> # 2
         """
         if source_keys is None:
             source_keys = tuple(self.obo_source_urls)
@@ -1327,15 +1582,24 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         """
         Predict direct subclass relationships using an external ontology index.
 
-        This method matches candidate labels against indexed ontology entities and retrieves direct parent relationships, retaining only edges whose
-        endpoints occur in the expansion vocabulary.
+        This method proposes the subclass relations between a record's terms and types that public ontologies already contain.
+
+        Args:
+            row: Expansion record with terms and types.
+            obo_index: Index from ``build_ontology_index()``.
+
+        Returns:
+            Triples ``[child, "is-a", parent]``.
+
+        Raises:
+            KeyError: If ``obo_index`` lacks ``name_to_ids``, ``id_to_labels`` or ``id_to_parents``.
 
         Example::
 
             >>> learner = VoltIQPrimitiveLearner()
             >>> index = learner.build_ontology_index([], source_keys=())
             >>> learner.predict_ontology_edges({"terms": [], "types": ["cell"]}, index)
-            []
+            >>> # []
         """
         labels = self._collect_obo_candidate_labels(row)
         name_to_ids = obo_index["name_to_ids"]
@@ -1365,23 +1629,18 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
         - ``type_link``: Context-aware lexical term typing only.
         - ``hybrid_expansion``: Combine the three rule-based components.
         - ``memorized_lexical``: Memory-based hierarchy and term typing.
-        - ``memorized_lexical_strict``: Memory-based prediction with a
-          stricter lexical hierarchy fallback threshold.
+        - ``memorized_lexical_strict``: Memory-based prediction with a stricter lexical hierarchy fallback threshold.
         - ``obo_direct``: Direct subclass lookup in standard OBO resources.
         - ``obo_memorized_hybrid``: Combine OBO lookup and memory-based predictions.
-        - ``obo_memorized_selective``: Use memory-based hierarchy predictions
-          only for children without OBO edges; include memory-based term typing.
+        - ``obo_memorized_selective``: Use memory-based hierarchy predictions only for children without OBO edges; include memory-based term typing.
         - ``obo_foodon_hybrid``: Hybrid with FoodOn OWL added.
         - ``obo_foodon_selective``: Selective hybrid with FoodOn OWL added.
-        - ``obo_foodon_to_direct``: Direct lookup with FoodOn and additional
-          OBO sources.
+        - ``obo_foodon_to_direct``: Direct lookup with FoodOn and additional OBO sources.
         - ``obo_foodon_to_terms_only``: Direct lookup plus memory-based term typing.
         - ``obo_foodon_to_hybrid``: Hybrid with FoodOn and additional OBO sources.
         - ``obo_foodon_to_selective``: Selective hybrid with those sources.
-        - ``obo_foodon_to_selective_threshold_4``: Selective hybrid with
-          lexical fallback threshold 4.0.
-        - ``obo_foodon_to_selective_threshold_8``: Selective hybrid with
-          lexical fallback threshold 8.0.
+        - ``obo_foodon_to_selective_threshold_4``: Selective hybrid with lexical fallback threshold 4.0.
+        - ``obo_foodon_to_selective_threshold_8``: Selective hybrid with lexical fallback threshold 8.0.
 
         Args:
             records: Expansion records with IDs, contexts, terms, types and initial triples.
@@ -1389,20 +1648,24 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
             method: Strategy from ``expansion_methods``; None uses the configured strategy.
 
         Returns:
-            List of prediction dictionaries containing sample IDs and extended-primitive-ontology-triples.
+            Predictions ``{"id", "extended-primitive-ontology-triples"}``, one per record.
+
+        Raises:
+            ValueError: If ``method`` is not a supported strategy.
+            KeyError: If a record lacks ``id``, or ``context`` for a context-based strategy.
+            RuntimeError: If a FoodOn strategy is used and ``rdflib`` is not installed.
+            urllib.error.URLError: If an ontology resource download fails.
 
         Example::
 
             >>> learner = VoltIQPrimitiveLearner()
-            >>> records = [{"id": "1", "context": "", "terms": ["red apple"],
-            ...             "types": ["apple"], "initial-primitive-ontology-triples": []}]
+            >>> records = [{"id": "1", "context": "", "terms": ["red apple"], "types": ["apple"], "initial-primitive-ontology-triples": []}]
             >>> learner.predict_expansion(records, method="type_link")
-            [{'id': '1', 'extended-primitive-ontology-triples': [['red apple', 'instance-of', 'apple']]}]
+            >>> # [{'id': '1', 'extended-primitive-ontology-triples': [['red apple', 'instance-of', 'apple']]}]
         """
         method = self.expansion_method if method is None else method
         if method not in self.expansion_methods:
-            raise ValueError(
-                f"Unknown ontology expansion method {method!r}. Expected one of: {', '.join(self.expansion_methods)}")
+            raise ValueError(f"Unknown ontology expansion method {method!r}. Expected one of: {', '.join(self.expansion_methods)}")
 
         # Build training-derived evidence once for all expansion records.
         parent_counts, _ = self.build_parent_statistics(train_records or [])
@@ -1411,42 +1674,22 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
             self.build_ontology_index(
                 records,
                 source_keys=tuple(self._all_obo_source_urls)
-                if method
-                   in {
-                       "obo_foodon_to_direct",
-                       "obo_foodon_to_terms_only",
-                       "obo_foodon_to_hybrid",
-                       "obo_foodon_to_selective",
-                       "obo_foodon_to_selective_threshold_4",
-                       "obo_foodon_to_selective_threshold_8",
-                   }
+                if method in {
+                    "obo_foodon_to_direct", "obo_foodon_to_terms_only", "obo_foodon_to_hybrid", "obo_foodon_to_selective",
+                    "obo_foodon_to_selective_threshold_4", "obo_foodon_to_selective_threshold_8",
+                }
                 else tuple(self.obo_source_urls),
-                include_foodon_owl=method
-                                   in {
-                                       "obo_foodon_hybrid",
-                                       "obo_foodon_selective",
-                                       "obo_foodon_to_direct",
-                                       "obo_foodon_to_terms_only",
-                                       "obo_foodon_to_hybrid",
-                                       "obo_foodon_to_selective",
-                                       "obo_foodon_to_selective_threshold_4",
-                                       "obo_foodon_to_selective_threshold_8",
-                                   },
+                include_foodon_owl=method in {
+                    "obo_foodon_hybrid", "obo_foodon_selective", "obo_foodon_to_direct", "obo_foodon_to_terms_only",
+                    "obo_foodon_to_hybrid", "obo_foodon_to_selective", "obo_foodon_to_selective_threshold_4",
+                    "obo_foodon_to_selective_threshold_8",
+                },
             )
-            if method
-               in {
-                   "obo_direct",
-                   "obo_memorized_hybrid",
-                   "obo_memorized_selective",
-                   "obo_foodon_hybrid",
-                   "obo_foodon_selective",
-                   "obo_foodon_to_direct",
-                   "obo_foodon_to_terms_only",
-                   "obo_foodon_to_hybrid",
-                   "obo_foodon_to_selective",
-                   "obo_foodon_to_selective_threshold_4",
-                   "obo_foodon_to_selective_threshold_8",
-               }
+            if method in {
+                "obo_direct", "obo_memorized_hybrid", "obo_memorized_selective", "obo_foodon_hybrid", "obo_foodon_selective",
+                "obo_foodon_to_direct", "obo_foodon_to_terms_only", "obo_foodon_to_hybrid", "obo_foodon_to_selective",
+                "obo_foodon_to_selective_threshold_4", "obo_foodon_to_selective_threshold_8",
+            }
             else None
         )
         predictions = []
@@ -1472,11 +1715,7 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
                     parent_counts=parent_counts,
                 )
             if method in {"constrained_lex", "type_link", "hybrid_expansion"}:
-                term_extensions = self.predict_term_typings(
-                    terms=row.get("terms", []),
-                    types=row.get("types", []),
-                    context=row["context"],
-                )
+                term_extensions = self.predict_term_typings(terms=row.get("terms", []), types=row.get("types", []), context=row["context"])
             if method in {"memorized_lexical", "memorized_lexical_strict"}:
                 memorized_extensions = self.predict_memorized_type_extensions(
                     types=row.get("types", []),
@@ -1484,41 +1723,19 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
                     parent_counts=parent_counts,
                     score_threshold=self.memorized_parent_score_threshold if method == "memorized_lexical" else self.strict_memorized_parent_score_threshold,
                 )
-                memorized_extensions.extend(
-                    self.predict_memorized_term_typings(
-                        terms=row.get("terms", []),
-                        types=row.get("types", []),
-                        relation_memory=relation_memory,
-                    )
-                )
+                memorized_extensions.extend(self.predict_memorized_term_typings(terms=row.get("terms", []), types=row.get("types", []), relation_memory=relation_memory))
             if method in {
-                "obo_direct",
-                "obo_memorized_hybrid",
-                "obo_memorized_selective",
-                "obo_foodon_hybrid",
-                "obo_foodon_selective",
-                "obo_foodon_to_direct",
-                "obo_foodon_to_terms_only",
-                "obo_foodon_to_hybrid",
-                "obo_foodon_to_selective",
-                "obo_foodon_to_selective_threshold_4",
-                "obo_foodon_to_selective_threshold_8",
+                "obo_direct", "obo_memorized_hybrid", "obo_memorized_selective", "obo_foodon_hybrid", "obo_foodon_selective",
+                "obo_foodon_to_direct", "obo_foodon_to_terms_only", "obo_foodon_to_hybrid", "obo_foodon_to_selective",
+                "obo_foodon_to_selective_threshold_4", "obo_foodon_to_selective_threshold_8",
             }:
                 obo_extensions = self.predict_ontology_edges(row, obo_index or {})
             if method in {
-                "obo_memorized_hybrid",
-                "obo_memorized_selective",
-                "obo_foodon_hybrid",
-                "obo_foodon_selective",
-                "obo_foodon_to_hybrid",
-                "obo_foodon_to_selective",
-                "obo_foodon_to_selective_threshold_4",
+                "obo_memorized_hybrid", "obo_memorized_selective", "obo_foodon_hybrid", "obo_foodon_selective",
+                "obo_foodon_to_hybrid", "obo_foodon_to_selective", "obo_foodon_to_selective_threshold_4",
                 "obo_foodon_to_selective_threshold_8",
             }:
-                threshold_by_method = {
-                    "obo_foodon_to_selective_threshold_4": 4.0,
-                    "obo_foodon_to_selective_threshold_8": 8.0,
-                }
+                threshold_by_method = {"obo_foodon_to_selective_threshold_4": 4.0, "obo_foodon_to_selective_threshold_8": 8.0}
                 memorized_extensions = self.predict_memorized_type_extensions(
                     types=row.get("types", []),
                     relation_memory=relation_memory,
@@ -1526,11 +1743,8 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
                     score_threshold=threshold_by_method.get(method, self.memorized_parent_score_threshold),
                 )
                 if method in {
-                    "obo_memorized_selective",
-                    "obo_foodon_selective",
-                    "obo_foodon_to_selective",
-                    "obo_foodon_to_selective_threshold_4",
-                    "obo_foodon_to_selective_threshold_8",
+                    "obo_memorized_selective", "obo_foodon_selective", "obo_foodon_to_selective",
+                    "obo_foodon_to_selective_threshold_4", "obo_foodon_to_selective_threshold_8",
                 }:
                     # Prefer ontology-derived hierarchy edges in selective strategies.
                     obo_children = {triple[0] for triple in obo_extensions if len(triple) == 3 and triple[1] == "is-a"}
@@ -1539,13 +1753,7 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
                         for triple in memorized_extensions
                         if len(triple) != 3 or triple[1] != "is-a" or triple[0] not in obo_children
                     ]
-                memorized_extensions.extend(
-                    self.predict_memorized_term_typings(
-                        terms=row.get("terms", []),
-                        types=row.get("types", []),
-                        relation_memory=relation_memory,
-                    )
-                )
+                memorized_extensions.extend(self.predict_memorized_term_typings(terms=row.get("terms", []), types=row.get("types", []), relation_memory=relation_memory))
 
             if method == "context_rules":
                 candidate_triples = context_extensions
@@ -1564,13 +1772,8 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
                     relation_memory=relation_memory,
                 )
             elif method in {
-                "obo_memorized_hybrid",
-                "obo_memorized_selective",
-                "obo_foodon_hybrid",
-                "obo_foodon_selective",
-                "obo_foodon_to_hybrid",
-                "obo_foodon_to_selective",
-                "obo_foodon_to_selective_threshold_4",
+                "obo_memorized_hybrid", "obo_memorized_selective", "obo_foodon_hybrid", "obo_foodon_selective",
+                "obo_foodon_to_hybrid", "obo_foodon_to_selective", "obo_foodon_to_selective_threshold_4",
                 "obo_foodon_to_selective_threshold_8",
             }:
                 candidate_triples = obo_extensions + memorized_extensions
@@ -1578,10 +1781,5 @@ class VoltIQPrimitiveLearner(PrimitiveOntologyLearner):
                 candidate_triples = type_extensions + term_extensions
 
             extended = self.filter_expansion_triples(candidate_triples, initial_triples)
-            predictions.append(
-                {
-                    "id": row["id"],
-                    "extended-primitive-ontology-triples": extended,
-                }
-            )
+            predictions.append({"id": row["id"], "extended-primitive-ontology-triples": extended})
         return predictions

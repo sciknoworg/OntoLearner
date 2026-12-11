@@ -28,10 +28,7 @@ ontological_data = ontology.extract()  # structured: term typings, taxonomies, r
 
 # ---- Generate synthetic Text2Onto samples ----
 # Uses the ontology's extracted structures + domain/topic to create synthetic training examples.
-synthetic_data = text2onto_synthetic_generator.generate(
-    ontological_data=ontological_data,
-    topic=ontology.domain,
-)
+synthetic_data = text2onto_synthetic_generator.generate(ontological_data=ontological_data,topic=ontology.domain)
 
 # ---- Split into train/val/test ----
 # Wrap the synthetic dataset with a splitter utility for reproducible partitioning.
@@ -41,11 +38,7 @@ splitter = SyntheticDataSplitter(
 )
 
 # val=0.0 keeps the API consistent while skipping validation split in this run.
-train_data, val_data, test_data = splitter.train_test_val_split(
-    train=0.8,
-    val=0.0,
-    test=0.2,
-)
+train_data, val_data, test_data = splitter.train_test_val_split(train=0.8,val=0.0,test=0.2)
 
 # ---- Configure the Qwen endpoint ----
 qwen_client = OpenAI(
@@ -63,11 +56,7 @@ text2ontolearner = LISTCortAIxText2OntoLearner(
 )
 
 # Build pipeline and run
-pipeline = LearnerPipeline(
-    llm=text2ontolearner,
-    llm_id="Qwen/Qwen3.5-27B",
-    ontologizer_data=False,
-)
+pipeline = LearnerPipeline(llm=text2ontolearner,llm_id="Qwen/Qwen3.5-27B",ontologizer_data=False)
 
 # Run the full learning pipeline on the Text2Onto task
 outputs = pipeline(

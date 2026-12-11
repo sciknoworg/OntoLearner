@@ -23,7 +23,7 @@ Overview
 --------
 
 
-The GenuineKnowledge-KEOL workflow uses separate pipelines for the three tasks. Ontology Construction retrieves domain-matched examples, extracts primitive ontology triples, and refines their surface forms and non-taxonomic relations. Ontology Expansion uses the initial ontology and retrieved examples to generate candidate extensions, resolves conflicting predictions through debate, and verifies non-taxonomic relations. Taxonomy Discovery uses single-shot induction for small type lists and a hybrid rule, clustering, and verification pipeline for larger type lists. The resulting predictions are normalized and returned in the task-specific output format.
+The GenuineKnowledge-KEOL workflow uses separate pipelines for the three tasks. Ontology Construction retrieves domain-matched examples, extracts primitive ontology triples, and refines their surface forms and non-taxonomic relations. Ontology Expansion uses the initial ontology and retrieved examples to generate candidate extensions, resolves conflicting predictions through debate, and verifies non-taxonomic relations. Taxonomy Discovery uses single-shot induction for small type lists and a hybrid rule, clustering, and verification pipeline for larger type lists. The resulting predictions are normalized and returned in the task-specific output format [#GenuineKnowledgeKEOL]_.
 
 Methodological Summary:
 
@@ -375,6 +375,11 @@ Alternatively, use ``LearnerPipeline`` to fit, predict, and evaluate the selecte
 
    print("Predictions:", outputs["predictions"])
    print("Metrics:", outputs["metrics"])
+
+References
+----------
+
+.. [#GenuineKnowledgeKEOL] Liu, L., Luo, Y., Qi, J., Zheng, C., Zhong, C., & Zhou, Y. (2026). Genuineknowledge-KEOL at LLMs4OL 2026 Tasks Flagship, Reuse, and Taxonomy: Hybrid Training-Free Pipelines for Ontology and Taxonomy Discovery. Open Conference Proceedings, 11. Available at: https://doi.org/10.52825/ocp.v11i.3661
 
 .. hint::
 

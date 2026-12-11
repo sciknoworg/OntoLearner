@@ -7,9 +7,7 @@ ontology = AgrO()
 ontology.load()
 
 # Extract labeled items and split into train/test sets for evaluation
-train_data, test_data = train_test_split(
-    ontology.extract(), test_size=0.2, random_state=42
-)
+train_data, test_data = train_test_split(ontology.extract(), test_size=0.2, random_state=42)
 
 # Configure the Ollama endpoint (run: ollama pull qwen2.5:3b)
 ollama_client = OpenAI(
@@ -29,11 +27,7 @@ llm_learner = LISTCortAIxTermTypingLearner(
 )
 
 # Build pipeline and run
-pipeline = LearnerPipeline(
-    llm=llm_learner,
-    llm_id="qwen2.5:3b",
-    ontologizer_data=True,
-)
+pipeline = LearnerPipeline(llm=llm_learner,llm_id="qwen2.5:3b",ontologizer_data=True)
 
 # Run the full learning pipeline on the Term-Typing task
 outputs = pipeline(

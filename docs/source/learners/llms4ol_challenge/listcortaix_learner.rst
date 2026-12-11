@@ -29,7 +29,7 @@ Overview
    </div>
    <br>
 
-The LIST-CortAIx workflow combines ``LISTCortAIxText2OntoLearner`` for term and type extraction with ``LISTCortAIxTermTypingLearner`` for assigning types to extracted terms. The construction learner then identifies taxonomic parent-child relations and extracts non-taxonomic relations. The final primitive ontology combines the predicted ``instance-of``, ``is-a``, and non-taxonomic triples for each document.
+The LIST-CortAIx workflow combines ``LISTCortAIxText2OntoLearner`` for term and type extraction with ``LISTCortAIxTermTypingLearner`` for assigning types to extracted terms. The construction learner then identifies taxonomic parent-child relations and extracts non-taxonomic relations. The final primitive ontology combines the predicted ``instance-of``, ``is-a``, and non-taxonomic triples for each document [#LISTCortAIx]_.
 
 Methodological Summary:
 
@@ -458,6 +458,10 @@ Alternatively, use ``LearnerPipeline`` to fit, predict, and evaluate Ontology Co
    print("Predictions:", outputs["predictions"])
    print("Metrics:", outputs["metrics"])
 
+References
+----------
+
+.. [#LISTCortAIx] Bannour Souihi, S., & Kara, S. (2026). LIST-CortAIx at LLMs4OL 2026 Task Flagship: Stage-wise Design and Evaluation of a Modular LLM Pipeline for Ontology Construction. Open Conference Proceedings, 11. Available at: https://doi.org/10.52825/ocp.v11i.3658
 
 .. hint::
 

@@ -12,9 +12,6 @@ qwen_base_url = ""  # OpenAI-compatible endpoint serving Qwen/Qwen3.5-27B
 relation_base_url = ""  # OpenAI-compatible endpoint serving the fine-tuned adapter
 adapter_path = None  # Trained adapter served at relation_base_url; None fine-tunes one first
 
-if not api_key or not qwen_api_key or not qwen_base_url:
-    raise ValueError("Set the required API keys and endpoint at the top of this script.")
-
 # 1) Load & split (BBC Programmes: its non-taxonomic relations are what the adapter learns)
 ontology = BBCProgrammes()
 ontology.load()
@@ -67,11 +64,7 @@ if adapter_path is None:
     raise SystemExit(f"Adapter saved to {learner.adapter_path}; serve it and run again with adapter_path set.")
 
 # 6) Build pipeline
-pipeline = LearnerPipeline(
-    llm=learner,
-    llm_id="Qwen/Qwen3.5-27B",  # label for bookkeeping
-    ontologizer_data=False,  # records go to the learner as they are
-)
+pipeline = LearnerPipeline(llm=learner,llm_id="Qwen/Qwen3.5-27B",ontologizer_data=False)
 
 # 7) Train + predict + evaluate
 outputs = pipeline(

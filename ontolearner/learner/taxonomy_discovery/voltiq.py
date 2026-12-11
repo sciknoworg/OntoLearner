@@ -1,4 +1,4 @@
-# Copyright (c) 2025 SciKnowOrg
+# Copyright (c) 2026 SciKnowOrg
 #
 # Licensed under the MIT License (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from __future__ import annotations
-
 import json
 import math
 import os
@@ -23,31 +21,23 @@ from collections import Counter, defaultdict
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
-
 import networkx as nx
-
 from ...base import AutoLearner
-
 
 class VoltIQTaxonomyLearner(AutoLearner):
     """
     Hybrid learner for taxonomy discovery from type labels.
 
-    This learner combines lexical subsumption, substring induction, source
-    parent priors, supervised TF-IDF pair classification, and rewrite-based
-    candidate ranking. Ontology-backed strategies recover direct parent
-    relationships from external OBO and OWL resources.
+    This learner combines lexical subsumption, substring induction, source parent priors, supervised TF-IDF pair classification, and rewrite-based
+    candidate ranking. Ontology-backed strategies recover direct parent relationships from external OBO and OWL resources.
 
     Example::
 
         >>> learner = VoltIQTaxonomyLearner(method="substring_heuristic")
-        >>> learner.predict_substring_edges(["red apple", "apple"], [])
-        [('red apple', 'apple')]
-
-    ``get_config()`` displays the current settings.
+        >>> learner.method
+        >>> # 'substring_heuristic'
     """
 
-    # Supported taxonomy discovery strategies.
     taxonomy_methods = (
         "lexical_subsumption", "parent_prior", "tfidf_pair_linear", "hybrid_cascade",
         "rewrite_cascade", "go_rewrite_hybrid", "go_rewrite_strict", "obo_rewrite_hybrid",
@@ -58,38 +48,32 @@ class VoltIQTaxonomyLearner(AutoLearner):
 
     def __init__(
         self,
-        # Taxonomy discovery strategy
         method: str = "hybrid_cascade",
         target_domain: Optional[str] = None,
         cache_dir: Optional[str | Path] = None,
-        *,
-        # Ontology resources
         obo_source_urls: Optional[Dict[str, str]] = None,
         owl_source_urls: Optional[Dict[str, str]] = None,
-        # Candidate generation
         rewrite_suffix_rules: Optional[Tuple[Tuple[str, str, float], ...]] = None,
         sparse_top_k: int = 12,
         rewrite_top_k: int = 16,
-        # TF-IDF pair classifier
         negative_ratio: int = 3,
         tfidf_ngram_range: Tuple[int, int] = (3, 5),
         classifier_max_iter: int = 1000,
         random_state: int = 42,
-        # Resource download settings
         obo_download_timeout: float = 120.0,
         owl_download_timeout: float = 180.0,
         **kwargs: Any,
     ) -> None:
         """
-        Initialize the Volt-IQ taxonomy learner and resource paths.
+        Initialize the taxonomy learner and its resource paths.
 
         Args:
-            method: Taxonomy induction method to use. Domain-calibrated methods require one of the named LLMs4OL 2026 Taxonomy discovery target domains.
-            target_domain: Target domain (Archeon, Biora, Hylex, or Phyra) for domain-calibrated prediction. Optional for other methods.
+            method: Taxonomy induction method from ``taxonomy_methods``. Domain-calibrated methods require a named target domain.
+            target_domain: Target domain (Archeon, Biora, Hylex or Phyra) for domain-calibrated prediction; optional for other methods.
             cache_dir: Directory for locally cached OBO and OWL resources.
-            obo_source_urls: OBO source identifiers and download URLs. If None, use the default sources. GO-specific methods require go.
-            owl_source_urls: OWL source identifiers and RDF/XML download URLs. If None, use the default sources.
-            rewrite_suffix_rules: Suffix, replacement, and score bonus tuples used for rewrite candidate generation. If None, use the default rules.
+            obo_source_urls: OBO source identifiers and download URLs; ``None`` uses the default sources. GO-specific methods require ``go``.
+            owl_source_urls: OWL source identifiers and RDF/XML download URLs; ``None`` uses the default sources.
+            rewrite_suffix_rules: Suffix, replacement and score bonus tuples used for rewrite candidate generation; ``None`` uses the default rules.
             sparse_top_k: Maximum sparse candidate parents per child.
             rewrite_top_k: Maximum rewrite candidate parents per child.
             negative_ratio: Maximum negative training pairs per positive pair for TF-IDF classification.
@@ -106,10 +90,8 @@ class VoltIQTaxonomyLearner(AutoLearner):
         super().__init__(**kwargs)
         if method not in self.taxonomy_methods:
             raise ValueError(f"Unknown taxonomy method: {method}")
-        if method.startswith("domain_calibrated_") and target_domain not in {
-            "Archeon", "Biora", "Hylex", "Phyra"
-        }:
-            raise ValueError("A named Taxonomy discovery target_domain is required for domain calibration.")
+        if method.startswith("domain_calibrated_") and target_domain not in {"Archeon", "Biora", "Hylex", "Phyra"}:
+            raise ValueError("A named target_domain is required for domain calibration.")
 
         # Taxonomy discovery strategy
         self.method = method
@@ -162,9 +144,7 @@ class VoltIQTaxonomyLearner(AutoLearner):
         self.is_fitted = False
 
         # OBO/OWL resources are used only by ontology-backed prediction methods.
-        cache_root = cache_dir or os.environ.get(
-            "LLMS4OL_CACHE_DIR", Path.home() / ".cache" / "ontolearner"
-        )
+        cache_root = cache_dir or os.environ.get("ONTOLEARNER_CACHE_DIR", Path.home() / ".cache" / "ontolearner")
         self.cache_dir = Path(cache_root) / "taxonomy_discovery"
         self._go_basic_obo_path = self.cache_dir / "go-basic.obo"
         self._go_basic_index_path = self.cache_dir / "go_basic_index.json"
@@ -175,16 +155,23 @@ class VoltIQTaxonomyLearner(AutoLearner):
         """
         Preserve OntoLearner's taxonomy data for training and prediction.
 
-        The default AutoLearner formatter returns only type labels for taxonomy
-        discovery. Volt-IQ also needs the source taxonomy relations during fit(),
-        so the full OntologyData object is retained.
+        This method passes taxonomy discovery data through unchanged. The default formatter keeps only the type labels,
+        but this learner also needs the source taxonomy relations during ``fit()``, so the full data object is kept.
+        Other tasks use the default formatting.
+
+        Args:
+            data: OntoLearner ontology data.
+            task: Ontology learning task.
+            test: Whether the data is used for prediction.
+
+        Returns:
+            The unchanged data for taxonomy discovery, otherwise the default formatted data.
 
         Example::
 
             >>> learner = VoltIQTaxonomyLearner()
-            >>> data = {"types": ["apple", "fruit"]}
-            >>> learner.tasks_data_former(data, task="taxonomy-discovery") == data
-            True
+            >>> learner.tasks_data_former(train_data, task="taxonomy-discovery") is train_data
+            >>> # True
         """
         if task == "taxonomy-discovery":
             return data
@@ -194,22 +181,25 @@ class VoltIQTaxonomyLearner(AutoLearner):
         """
         Fit the learner using source taxonomy relations and type labels.
 
-        The original Taxonomy discovery methods use training edges to estimate parent priors
-        and construct features during prediction. No additional model is trained
-        by this method. The TF-IDF classifier, when selected, is trained during prediction.
+        This method stores the parent-child relations and labels of the training ontology. They are used later to judge
+        which parents are likely and to build features at prediction time. No model is trained here; the TF-IDF
+        classifier, when selected, is trained during prediction.
 
         Args:
             train_data: OntoLearner OntologyData or a list of such objects.
             task: Ontology learning task.
             ontologizer: Whether to apply OntoLearner data formatting.
 
+        Raises:
+            ValueError: If the task is not taxonomy discovery or the data has no taxonomy relations.
+
         Example::
 
-            learner = VoltIQTaxonomyLearner()
-            learner.fit(train_data, task="taxonomy-discovery")
+            >>> learner = VoltIQTaxonomyLearner()
+            >>> learner.fit(train_data, task="taxonomy-discovery")
         """
         if task != "taxonomy-discovery":
-            raise ValueError(f"{task} is not a valid task for Volt-IQ.")
+            raise ValueError(f"{task} is not a valid task for this learner.")
         if ontologizer:
             train_data = self.tasks_data_former(data=train_data, task=task, test=False)
 
@@ -237,8 +227,8 @@ class VoltIQTaxonomyLearner(AutoLearner):
         """
         Predict taxonomy relations using the target ontology type labels.
 
-        Only the target label inventory is used for prediction. Ground-truth
-        relations from the evaluation ontology are not accessed.
+        This method links the type labels of a new ontology into a taxonomy with the selected strategy. Only the label
+        list is used; the evaluation ontology's own relations are never read.
 
         Args:
             eval_data: OntoLearner ontology data containing target labels.
@@ -248,13 +238,17 @@ class VoltIQTaxonomyLearner(AutoLearner):
         Returns:
             List of predicted relations with parent and child keys.
 
+        Raises:
+            ValueError: If the task is not taxonomy discovery or the data has no taxonomy labels.
+            RuntimeError: If ``fit()`` has not been called.
+
         Example::
 
-            learner.fit(train_data, task="taxonomy-discovery")
-            predictions = learner.predict(test_data, task="taxonomy-discovery")
+            >>> learner.predict(test_data, task="taxonomy-discovery")
+            >>> # [{'parent': 'fruit', 'child': 'apple'}, ...]
         """
         if task != "taxonomy-discovery":
-            raise ValueError(f"{task} is not a valid task for Volt-IQ.")
+            raise ValueError(f"{task} is not a valid task for this learner.")
         if ontologizer:
             eval_data = self.tasks_data_former(data=eval_data, task=task, test=True)
 
@@ -271,12 +265,7 @@ class VoltIQTaxonomyLearner(AutoLearner):
         if self.method in {"domain_calibrated_primary", "domain_calibrated_backup", "domain_calibrated_conservative"}:
             if self.target_domain == "Biora":
                 if self.method == "domain_calibrated_conservative":
-                    predicted_edges = self.predict_lexical_edges(
-                        train_edges=self.train_edges,
-                        train_types=self.train_types,
-                        test_types=labels,
-                        method="substring_heuristic",
-                    )
+                    predicted_edges = self.predict_lexical_edges(train_edges=self.train_edges, train_types=self.train_types, test_types=labels, method="substring_heuristic")
                 else:
                     predicted_edges = self.predict_ontology_edges(
                         train_edges=self.train_edges,
@@ -285,60 +274,33 @@ class VoltIQTaxonomyLearner(AutoLearner):
                         include_owl_sources=True,
                     )
             else:
-                calibrated_method = (
-                    "lexical_subsumption" if self.target_domain == "Hylex"
-                    else "substring_heuristic"
-                )
-                predicted_edges = self.predict_lexical_edges(
-                    train_edges=self.train_edges,
-                    train_types=self.train_types,
-                    test_types=labels,
-                    method=calibrated_method,
-                )
-        elif self.method in {
-            "obo_rewrite_hybrid", "obo_rewrite_strict",
-            "obo_owl_rewrite_hybrid", "obo_owl_rewrite_strict",
-        }:
+                calibrated_method = "lexical_subsumption" if self.target_domain == "Hylex" else "substring_heuristic"
+                predicted_edges = self.predict_lexical_edges(train_edges=self.train_edges, train_types=self.train_types, test_types=labels, method=calibrated_method)
+        elif self.method in {"obo_rewrite_hybrid", "obo_rewrite_strict", "obo_owl_rewrite_hybrid", "obo_owl_rewrite_strict"}:
             predicted_edges = self.predict_ontology_edges(
                 train_edges=self.train_edges,
                 test_types=labels,
-                include_rewrite_fallback=self.method in {
-                    "obo_rewrite_hybrid", "obo_owl_rewrite_hybrid"
-                },
-                include_owl_sources=self.method in {
-                    "obo_owl_rewrite_hybrid", "obo_owl_rewrite_strict"
-                },
+                include_rewrite_fallback=self.method in {"obo_rewrite_hybrid", "obo_owl_rewrite_hybrid"},
+                include_owl_sources=self.method in {"obo_owl_rewrite_hybrid", "obo_owl_rewrite_strict"},
             )
         elif self.method in {"go_rewrite_hybrid", "go_rewrite_strict"} and self.target_domain == "Biora":
-            predicted_edges = self.predict_go_edges(
-                train_edges=self.train_edges,
-                test_types=labels,
-                include_rewrite_fallback=self.method == "go_rewrite_hybrid",
-            )
+            predicted_edges = self.predict_go_edges(train_edges=self.train_edges, test_types=labels, include_rewrite_fallback=self.method == "go_rewrite_hybrid")
         else:
-            selected_method = (
-                "rewrite_cascade" if self.method in {"go_rewrite_hybrid", "go_rewrite_strict"}
-                else self.method
-            )
-            predicted_edges = self.predict_lexical_edges(
-                train_edges=self.train_edges,
-                train_types=self.train_types,
-                test_types=labels,
-                method=selected_method,
-            )
+            selected_method = "rewrite_cascade" if self.method in {"go_rewrite_hybrid", "go_rewrite_strict"} else self.method
+            predicted_edges = self.predict_lexical_edges(train_edges=self.train_edges, train_types=self.train_types, test_types=labels, method=selected_method)
 
-        return [
-            {
-                "parent": original_labels.get(parent, parent),
-                "child": original_labels.get(child, child),
-            }
-            for child, parent in predicted_edges
-        ]
-
-    # Taxonomy data normalization
+        return [{"parent": original_labels.get(parent, parent), "child": original_labels.get(child, child)} for child, parent in predicted_edges]
 
     def _normalize_label(self, label: str) -> str:
-        """Normalize label text for matching and candidate generation."""
+        """
+        Normalize label text for matching and candidate generation.
+
+        Args:
+            label: Label to normalize.
+
+        Returns:
+            Lowercase label with punctuation replaced by single spaces.
+        """
         value = label.lower().strip()
         value = re.sub(r"[_/\\-]+", " ", value)
         value = re.sub(r"[^\w\s]", " ", value)
@@ -346,7 +308,15 @@ class VoltIQTaxonomyLearner(AutoLearner):
         return value.strip()
 
     def _build_original_label_map(self, labels: list[str]) -> dict[str, str]:
-        """Map normalized labels back to the original target label spellings."""
+        """
+        Map normalized labels back to the original target label spellings.
+
+        Args:
+            labels: Target type labels.
+
+        Returns:
+            First original spelling for each normalized label.
+        """
         original_by_normalized: dict[str, str] = {}
         for label in labels:
             if not isinstance(label, str):
@@ -360,14 +330,20 @@ class VoltIQTaxonomyLearner(AutoLearner):
         """
         Normalize, deduplicate, and remove cycles from taxonomy edges.
 
+        This method tidies a list of parent-child links: labels are normalized, repeated and self-referencing links are
+        dropped, and any link that would create a loop is skipped.
+
         Args:
             edges: Iterable of (child, parent) relations.
+
+        Returns:
+            Cleaned (child, parent) relations.
 
         Example::
 
             >>> learner = VoltIQTaxonomyLearner()
             >>> learner.clean_taxonomy_edges([("Apple", "Fruit"), ("fruit", "apple")])
-            [('apple', 'fruit')]
+            >>> # [('apple', 'fruit')]
         """
         graph = nx.DiGraph()
         cleaned = []
@@ -393,18 +369,22 @@ class VoltIQTaxonomyLearner(AutoLearner):
         """
         Select ranked edges subject to cycle and parent-count limits.
 
+        This method keeps the best-scoring candidate links, up to a given number, while making sure no child gets too
+        many parents and no loops are formed.
+
         Args:
             scored_edges: Candidate (child, parent, score) tuples.
             expected_edge_count: Maximum number of edges to retain.
             max_parents_per_child: Upper bound on selected parents per child.
 
+        Returns:
+            Selected (child, parent) relations.
+
         Example::
 
             >>> learner = VoltIQTaxonomyLearner()
-            >>> learner.select_predicted_edges(
-            ...     scored_edges=[("apple", "fruit", 3.0), ("fruit", "apple", 2.0)],
-            ...     expected_edge_count=2)
-            [('apple', 'fruit')]
+            >>> learner.select_predicted_edges(scored_edges=[("apple", "fruit", 3.0), ("fruit", "apple", 2.0)], expected_edge_count=2)
+            >>> # [('apple', 'fruit')]
         """
         selected = []
         parents_per_child = defaultdict(int)
@@ -424,7 +404,15 @@ class VoltIQTaxonomyLearner(AutoLearner):
         return selected
 
     def _dedupe_taxonomy_edges(self, edges):
-        """Normalize and remove duplicate or self-referential edges."""
+        """
+        Normalize and remove duplicate or self-referential edges.
+
+        Args:
+            edges: Iterable of (child, parent) relations.
+
+        Returns:
+            Normalized, unique (child, parent) relations.
+        """
         cleaned = []
         seen = set()
         for child, parent in edges:
@@ -440,18 +428,43 @@ class VoltIQTaxonomyLearner(AutoLearner):
         return cleaned
 
     def _token_set(self, text: str) -> set[str]:
-        """Return the set of normalized tokens in a label."""
+        """
+        Return the set of normalized tokens in a label.
+
+        Args:
+            text: Label to split.
+
+        Returns:
+            Set of normalized tokens.
+        """
         return {token for token in self._normalize_label(text).split() if token}
 
     def _char_3grams(self, text: str) -> set[str]:
-        """Return character trigrams for normalized label similarity."""
+        """
+        Return character trigrams for normalized label similarity.
+
+        Args:
+            text: Label to split.
+
+        Returns:
+            Set of character trigrams.
+        """
         value = f" {self._normalize_label(text)} "
         if len(value) < 3:
             return {value}
         return {value[index:index + 3] for index in range(len(value) - 2)}
 
     def _jaccard(self, a: set[str], b: set[str]) -> float:
-        """Compute Jaccard similarity between two sets."""
+        """
+        Compute Jaccard similarity between two sets.
+
+        Args:
+            a: First set.
+            b: Second set.
+
+        Returns:
+            Jaccard similarity from 0 to 1.
+        """
         if not a and not b:
             return 0.0
         union = a | b
@@ -460,7 +473,16 @@ class VoltIQTaxonomyLearner(AutoLearner):
         return len(a & b) / len(union)
 
     def _suffix_match_score(self, child: str, parent: str) -> float:
-        """Check whether two labels share the same final token."""
+        """
+        Check whether two labels share the same final token.
+
+        Args:
+            child: Child label.
+            parent: Parent label.
+
+        Returns:
+            1.0 if the final tokens match, else 0.0.
+        """
         child_tokens = self._normalize_label(child).split()
         parent_tokens = self._normalize_label(parent).split()
         if not child_tokens or not parent_tokens:
@@ -468,7 +490,16 @@ class VoltIQTaxonomyLearner(AutoLearner):
         return 1.0 if child_tokens[-1] == parent_tokens[-1] else 0.0
 
     def _head_token_overlap_score(self, child: str, parent: str) -> float:
-        """Measure the proportion of child tokens shared with a parent."""
+        """
+        Measure the proportion of child tokens shared with a parent.
+
+        Args:
+            child: Child label.
+            parent: Parent label.
+
+        Returns:
+            Share of child tokens that also occur in the parent.
+        """
         child_tokens = self._token_set(child)
         parent_tokens = self._token_set(parent)
         if not child_tokens:
@@ -479,20 +510,36 @@ class VoltIQTaxonomyLearner(AutoLearner):
         """
         Compute normalized parent occurrence frequencies from taxonomy edges.
 
+        This method measures how often each label appears as a parent in a taxonomy, which tells the learner which
+        labels are popular parents.
+
+        Args:
+            train_edges: Source (child, parent) relations.
+
+        Returns:
+            Share of edges in which each parent appears.
+
         Example::
 
             >>> learner = VoltIQTaxonomyLearner()
             >>> learner.build_parent_prior([("apple", "fruit"), ("pear", "fruit")])
-            {'fruit': 1.0}
+            >>> # {'fruit': 1.0}
         """
         parent_counts = Counter(parent for _, parent in train_edges)
         total = sum(parent_counts.values()) or 1
         return {parent: count / total for parent, count in parent_counts.items()}
 
-    # Candidate generation and feature extraction
-
     def _collect_rewrite_parent_candidates(self, label: str, label_set: set[str]) -> dict[str, float]:
-        """Generate existing target labels that can parent a rewritten label."""
+        """
+        Generate existing target labels that can parent a rewritten label.
+
+        Args:
+            label: Child label.
+            label_set: Normalized target labels.
+
+        Returns:
+            Candidate parents with their rewrite bonus.
+        """
         label_norm = self._normalize_label(label)
         token_list = label_norm.split()
         candidates: dict[str, float] = {}
@@ -541,25 +588,24 @@ class VoltIQTaxonomyLearner(AutoLearner):
         """
         Build and rank candidate parent pairs for rewrite-based induction.
 
-        The pool uses lexical rewrites, token/suffix indexes, parent priors,
-        and a bounded number of candidates per child.
+        This method proposes possible parents for each label by rewording it, for example by dropping a qualifier or asuffix,
+        and by looking for labels with shared words. It keeps a limited number of the most promising parents for each child.
 
         Args:
             train_edges: Source-domain (child, parent) relations.
             test_types: Target-domain type labels.
-            top_k_per_child: Maximum number of candidate pairs per child. If None, use rewrite_top_k.
+            top_k_per_child: Maximum number of candidate pairs per child; ``None`` uses ``rewrite_top_k``.
             target_children: Optional subset of labels that still need parents.
 
         Returns:
-            Candidate pairs and feature dictionaries keyed by (child, parent).
-            Features may also include candidates not retained in the final pool.
+            Candidate pairs and feature dictionaries keyed by (child, parent). Features may also include candidates not
+            retained in the final pool.
 
         Example::
 
             >>> learner = VoltIQTaxonomyLearner()
-            >>> pairs, features = learner.build_rewrite_candidate_pool([], ["apple", "red apple"])
-            >>> ("red apple", "apple") in pairs
-            True
+            >>> learner.build_rewrite_candidate_pool([], ["apple", "red apple"])[0]
+            >>> # [('red apple', 'apple')]
         """
         top_k_per_child = self.rewrite_top_k if top_k_per_child is None else top_k_per_child
         parent_prior = self.build_parent_prior(train_edges)
@@ -572,10 +618,7 @@ class VoltIQTaxonomyLearner(AutoLearner):
         )
         tokens_by_label = {label: set(label.split()) for label in normalized_test}
         token_list_by_label = {label: label.split() for label in normalized_test}
-        suffix_by_label = {
-            label: (token_list_by_label[label][-1] if token_list_by_label[label] else "")
-            for label in normalized_test
-        }
+        suffix_by_label = {label: (token_list_by_label[label][-1] if token_list_by_label[label] else "") for label in normalized_test}
         token_to_labels = defaultdict(set)
         suffix_to_labels = defaultdict(set)
         for label in normalized_test:
@@ -585,10 +628,7 @@ class VoltIQTaxonomyLearner(AutoLearner):
                 suffix_to_labels[suffix_by_label[label]].add(label)
 
         # Use frequent source parents only when lexical candidates are unavailable.
-        fallback_parents = sorted(
-            normalized_test,
-            key=lambda item: (-parent_prior.get(item, 0.0), len(item.split()), item),
-        )[:32]
+        fallback_parents = sorted(normalized_test, key=lambda item: (-parent_prior.get(item, 0.0), len(item.split()), item))[:32]
 
         candidate_pairs = []
         feature_rows = {}
@@ -616,10 +656,7 @@ class VoltIQTaxonomyLearner(AutoLearner):
                     candidate_parents[parent] = max(candidate_parents.get(parent, 0.0), 0.4)
 
             if child_tokens:
-                rare_tokens = sorted(
-                    child_tokens,
-                    key=lambda token: (len(token_to_labels.get(token, ())), token),
-                )[:2]
+                rare_tokens = sorted(child_tokens, key=lambda token: (len(token_to_labels.get(token, ())), token))[:2]
                 for rare_token in rare_tokens:
                     token_candidates = [
                         parent
@@ -692,13 +729,12 @@ class VoltIQTaxonomyLearner(AutoLearner):
         """
         Score rewrite-based taxonomy candidates using weighted lexical features.
 
-        This method combines lexical overlap, suffix similarity, source-parent
-        priors, rewrite bonuses, and candidate generation scores to estimate
-        the suitability of each candidate parent.
+        This method gives each proposed parent-child pair a score that reflects how well the parent fits the child,
+        based on shared wording, common endings, how popular the parent is and how the pair was proposed.
 
         Args:
             candidate_edges: Candidate (child, parent, base score) tuples.
-            feature_rows: Feature dictionaries keyed by (child, parent) pairs, as returned by build_rewrite_candidate_pool().
+            feature_rows: Feature dictionaries keyed by (child, parent) pairs, as returned by ``build_rewrite_candidate_pool()``.
 
         Returns:
             List of (child, parent, score) tuples in the original input order.
@@ -732,23 +768,22 @@ class VoltIQTaxonomyLearner(AutoLearner):
         """
         Build positive and sampled negative parent-child examples.
 
-        The TF-IDF pair classifier uses source taxonomy edges as positive examples and draws other candidate parents as negatives.
+        This method prepares training data for the TF-IDF pair classifier. Known parent-child links from the source
+        taxonomy are positive examples, and other label pairs are added as negative examples.
 
         Args:
             train_edges: Source-domain (child, parent) relations.
             train_types: Source-domain type labels.
-            negative_ratio: Maximum number of negatives per positive relation. If None, use the configured negative_ratio.
+            negative_ratio: Maximum number of negatives per positive relation; ``None`` uses the configured ``negative_ratio``.
 
         Returns:
-            Feature dictionaries, binary labels, and paired-label texts.
+            Feature dictionaries, binary labels and paired-label texts.
 
         Example::
 
             >>> learner = VoltIQTaxonomyLearner()
-            >>> features, labels, texts = learner.build_training_examples(
-            ...     [("apple", "fruit")], ["apple", "fruit", "plant"], negative_ratio=1)
-            >>> labels
-            [1, 0]
+            >>> learner.build_training_examples([("apple", "fruit")], ["apple", "fruit", "plant"], negative_ratio=1)[1]
+            >>> # [1, 0]
         """
         negative_ratio = self.negative_ratio if negative_ratio is None else negative_ratio
         parent_prior = self.build_parent_prior(train_edges)
@@ -775,7 +810,17 @@ class VoltIQTaxonomyLearner(AutoLearner):
         return X, y, pair_texts
 
     def _extract_pair_features(self, child: str, parent: str, parent_prior: dict[str, float]):
-        """Extract lexical overlap, length, and source-parent prior features."""
+        """
+        Extract lexical overlap, length, and source-parent prior features.
+
+        Args:
+            child: Child label.
+            parent: Parent label.
+            parent_prior: Parent frequencies from ``build_parent_prior``.
+
+        Returns:
+            Feature dictionary for the pair.
+        """
         return {
             "head_token_overlap": self._head_token_overlap_score(child, parent),
             "suffix_match": self._suffix_match_score(child, parent),
@@ -787,32 +832,38 @@ class VoltIQTaxonomyLearner(AutoLearner):
         }
 
     def _feature_matrix(self, feature_dicts):
-        """Convert feature dictionaries to a consistently ordered matrix."""
+        """
+        Convert feature dictionaries to a consistently ordered matrix.
+
+        Args:
+            feature_dicts: Feature dictionaries.
+
+        Returns:
+            Feature rows and the sorted feature names.
+        """
         names = sorted(feature_dicts[0]) if feature_dicts else []
         return [[row[name] for name in names] for row in feature_dicts], names
 
-    def build_sparse_candidate_pool(self, train_edges: List[Tuple[str, str]], test_types: List[str], top_k_per_child: Optional[int] = None,
-    ) -> Tuple[List[Tuple[str, str]], Dict[Tuple[str, str], Dict[str, float]]]:
+    def build_sparse_candidate_pool(self, train_edges: List[Tuple[str, str]], test_types: List[str], top_k_per_child: Optional[int] = None ) -> Tuple[List[Tuple[str, str]], Dict[Tuple[str, str], Dict[str, float]]]:
         """
         Generate sparse candidate parents using subphrases, suffixes, and tokens.
 
-        Source-parent priors are used for ranking and as a fallback. Fallback
-        parents can include source labels outside the target inventory.
+        This method proposes possible parents for each label from labels that appear inside it, share its last word or
+        share a rare word with it. When nothing is found, popular parents from the source taxonomy are used, which may
+        include labels outside the target list.
 
         Args:
             train_edges: Source-domain (child, parent) taxonomy relations.
             test_types: Target-domain type labels.
-            top_k_per_child: Maximum number of candidates retained per child. If None, use the configured sparse_top_k.
+            top_k_per_child: Maximum number of candidates retained per child; ``None`` uses the configured ``sparse_top_k``.
 
         Returns:
             Candidate pairs and feature dictionaries keyed by (child, parent).
 
         Example::
 
-            >>> learner = VoltIQTaxonomyLearner()
-            >>> pairs, features = learner.build_sparse_candidate_pool([], ["apple", "red apple"])
-            >>> ("red apple", "apple") in pairs
-            True
+            >>> learner.build_sparse_candidate_pool([], ["apple", "red apple"])[0]
+            >>> # [('red apple', 'apple')]
         """
         top_k_per_child = self.sparse_top_k if top_k_per_child is None else top_k_per_child
         parent_prior = self.build_parent_prior(train_edges)
@@ -890,11 +941,7 @@ class VoltIQTaxonomyLearner(AutoLearner):
                     continue
                 features = self._extract_pair_features(child, parent, parent_prior)
                 feature_rows[(child, parent)] = features
-                if (
-                    features["head_token_overlap"] == 0
-                    and features["suffix_match"] == 0
-                    and features["char_jaccard"] < 0.22
-                ):
+                if features["head_token_overlap"] == 0 and features["suffix_match"] == 0 and features["char_jaccard"] < 0.22:
                     continue
                 base_score = (
                     1.5 * features["head_token_overlap"]
@@ -916,14 +963,21 @@ class VoltIQTaxonomyLearner(AutoLearner):
         """
         Select the longest proper target-label subphrases as parents.
 
-        Suffix and prefix matches and source-parent priors break ranking ties.
-        Parents are shorter than their children, so the edges are acyclic.
+        This method links each label to the longest other label contained in its wording, such as "red apple" to
+        "apple". Because a parent is always shorter than its child, the result never contains loops.
+
+        Args:
+            test_types: Target-domain type labels.
+            train_edges: Source relations used to break ties by parent popularity.
+
+        Returns:
+            Predicted (child, parent) relations.
 
         Example::
 
             >>> learner = VoltIQTaxonomyLearner()
             >>> learner.predict_substring_edges(["red apple", "apple"], [])
-            [('red apple', 'apple')]
+            >>> # [('red apple', 'apple')]
         """
         parent_prior = self.build_parent_prior(train_edges)
         normalized_test = sorted({self._normalize_label(item) for item in test_types if self._normalize_label(item)})
@@ -957,45 +1011,39 @@ class VoltIQTaxonomyLearner(AutoLearner):
         """
         Predict taxonomy edges using a lexical or learned pair-ranking strategy.
 
+        This method runs one of the wording-based strategies: it proposes candidate parents for every label, scores them
+        with the chosen method and keeps the best links.
+
         Args:
             train_edges: Source-domain taxonomy relations.
             train_types: Source-domain type labels.
             test_types: Target-domain labels.
-            method: One of lexical_subsumption, parent_prior, tfidf_pair_linear, hybrid_cascade, rewrite_cascade, or substring_heuristic.
+            method: One of lexical_subsumption, parent_prior, tfidf_pair_linear, hybrid_cascade, rewrite_cascade or
+                substring_heuristic.
+
+        Returns:
+            Predicted (child, parent) relations.
+
+        Raises:
+            ValueError: If the method is not a lexical strategy.
 
         Example::
 
-            >>> learner = VoltIQTaxonomyLearner()
-            >>> learner.predict_lexical_edges(train_edges=[], train_types=[],
-            ...     test_types=["red apple", "apple"], method="substring_heuristic")
-            [('red apple', 'apple')]
+            >>> learner.predict_lexical_edges(train_edges=[], train_types=[], test_types=["red apple", "apple"], method="substring_heuristic")
+            >>> # [('red apple', 'apple')]
         """
         if method not in self.taxonomy_methods[:5] + ("substring_heuristic",):
             raise ValueError(f"Unsupported lexical taxonomy method: {method}")
         if method == "substring_heuristic":
             return self.predict_substring_edges(test_types=test_types, train_edges=train_edges)
         if method == "rewrite_cascade":
-            candidate_pairs, feature_rows = self.build_rewrite_candidate_pool(
-                train_edges,
-                test_types,
-                top_k_per_child=self.rewrite_top_k,
-            )
-            candidate_edges = [
-                (child, parent, feature_rows[(child, parent)].get("_base_score", 0.0))
-                for child, parent in candidate_pairs
-            ]
+            candidate_pairs, feature_rows = self.build_rewrite_candidate_pool(train_edges, test_types, top_k_per_child=self.rewrite_top_k)
+            candidate_edges = [(child, parent, feature_rows[(child, parent)].get("_base_score", 0.0)) for child, parent in candidate_pairs]
             expected_edge_count = max(1, len({self._normalize_label(item) for item in test_types if self._normalize_label(item)}) - 1)
             return self._baseline_rewrite_cascade(candidate_edges, feature_rows, expected_edge_count)
 
-        candidate_pairs, feature_rows = self.build_sparse_candidate_pool(
-            train_edges,
-            test_types,
-            top_k_per_child=self.sparse_top_k,
-        )
-        candidate_edges = [
-            (child, parent, feature_rows[(child, parent)].get("_base_score", 0.0))
-            for child, parent in candidate_pairs
-        ]
+        candidate_pairs, feature_rows = self.build_sparse_candidate_pool(train_edges, test_types, top_k_per_child=self.sparse_top_k)
+        candidate_edges = [(child, parent, feature_rows[(child, parent)].get("_base_score", 0.0)) for child, parent in candidate_pairs]
         expected_edge_count = max(1, len({self._normalize_label(item) for item in test_types if self._normalize_label(item)}) - 1)
         if method == "lexical_subsumption":
             return self._baseline_lexical_subsumption(candidate_edges, feature_rows, expected_edge_count)
@@ -1005,10 +1053,18 @@ class VoltIQTaxonomyLearner(AutoLearner):
             return self._baseline_tfidf_linear(train_edges, train_types, candidate_edges, feature_rows, expected_edge_count)
         return self._baseline_hybrid_cascade(candidate_edges, feature_rows, expected_edge_count)
 
-    # Candidate ranking strategies
-
     def _baseline_lexical_subsumption(self, candidate_edges, feature_rows, expected_edge_count):
-        """Rank taxonomy candidates using lexical subsumption features."""
+        """
+        Rank taxonomy candidates using lexical subsumption features.
+
+        Args:
+            candidate_edges: Candidate (child, parent, base score) tuples.
+            feature_rows: Feature dictionaries keyed by (child, parent).
+            expected_edge_count: Maximum number of edges to keep.
+
+        Returns:
+            Selected (child, parent) relations.
+        """
         scored = []
         for child, parent, _ in candidate_edges:
             features = feature_rows[(child, parent)]
@@ -1019,31 +1075,41 @@ class VoltIQTaxonomyLearner(AutoLearner):
                 + 0.5 * features["char_jaccard"]
             )
             scored.append((child, parent, score))
-        return self.select_predicted_edges(
-            scored_edges=scored,
-            expected_edge_count=expected_edge_count,
-            max_parents_per_child=1,
-        )
+        return self.select_predicted_edges(scored_edges=scored, expected_edge_count=expected_edge_count, max_parents_per_child=1)
 
     def _baseline_parent_prior(self, candidate_edges, feature_rows, expected_edge_count):
-        """Rank taxonomy candidates using source-parent frequencies."""
+        """
+        Rank taxonomy candidates using source-parent frequencies.
+
+        Args:
+            candidate_edges: Candidate (child, parent, base score) tuples.
+            feature_rows: Feature dictionaries keyed by (child, parent).
+            expected_edge_count: Maximum number of edges to keep.
+
+        Returns:
+            Selected (child, parent) relations.
+        """
         scored = []
         for child, parent, _ in candidate_edges:
             features = feature_rows[(child, parent)]
-            score = (
-                1.5 * features["parent_prior"]
-                + 1.0 * features["suffix_match"]
-                + 0.5 * features["head_token_overlap"]
-            )
+            score = 1.5 * features["parent_prior"] + 1.0 * features["suffix_match"] + 0.5 * features["head_token_overlap"]
             scored.append((child, parent, score))
-        return self.select_predicted_edges(
-            scored_edges=scored,
-            expected_edge_count=expected_edge_count,
-            max_parents_per_child=1,
-        )
+        return self.select_predicted_edges(scored_edges=scored, expected_edge_count=expected_edge_count, max_parents_per_child=1)
 
     def _baseline_tfidf_linear(self, train_edges, train_types, candidate_edges, feature_rows, expected_edge_count):
-        """Fit a TF-IDF pair classifier and rank target candidate edges."""
+        """
+        Fit a TF-IDF pair classifier and rank target candidate edges.
+
+        Args:
+            train_edges: Source (child, parent) relations.
+            train_types: Source type labels.
+            candidate_edges: Candidate (child, parent, base score) tuples.
+            feature_rows: Feature dictionaries keyed by (child, parent).
+            expected_edge_count: Maximum number of edges to keep.
+
+        Returns:
+            Selected (child, parent) relations.
+        """
         from scipy import sparse
         from sklearn.feature_extraction.text import TfidfVectorizer
         from sklearn.linear_model import LogisticRegression
@@ -1069,14 +1135,20 @@ class VoltIQTaxonomyLearner(AutoLearner):
             row = sparse.hstack([dense_row, tfidf_row], format="csr")
             score = float(model.predict_proba(row)[0][1]) + 0.15 * base_score
             scored.append((child, parent, score))
-        return self.select_predicted_edges(
-            scored_edges=scored,
-            expected_edge_count=expected_edge_count,
-            max_parents_per_child=1,
-        )
+        return self.select_predicted_edges(scored_edges=scored, expected_edge_count=expected_edge_count, max_parents_per_child=1)
 
     def _baseline_hybrid_cascade(self, candidate_edges, feature_rows, expected_edge_count):
-        """Rank candidate edges using Volt-IQ's combined lexical and prior scores."""
+        """
+        Rank candidate edges using combined lexical and prior scores.
+
+        Args:
+            candidate_edges: Candidate (child, parent, base score) tuples.
+            feature_rows: Feature dictionaries keyed by (child, parent).
+            expected_edge_count: Maximum number of edges to keep.
+
+        Returns:
+            Selected (child, parent) relations.
+        """
         scored = []
         for child, parent, _ in candidate_edges:
             features = feature_rows[(child, parent)]
@@ -1088,24 +1160,36 @@ class VoltIQTaxonomyLearner(AutoLearner):
                 + 0.8 * features["parent_prior"]
             )
             scored.append((child, parent, score))
-        return self.select_predicted_edges(
-            scored_edges=scored,
-            expected_edge_count=expected_edge_count,
-            max_parents_per_child=1,
-        )
+        return self.select_predicted_edges(scored_edges=scored, expected_edge_count=expected_edge_count, max_parents_per_child=1)
 
     def _baseline_rewrite_cascade(self, candidate_edges, feature_rows, expected_edge_count):
-        """Apply rewrite scores and select non-cyclic parent-child relations."""
+        """
+        Apply rewrite scores and select non-cyclic parent-child relations.
+
+        Args:
+            candidate_edges: Candidate (child, parent, base score) tuples.
+            feature_rows: Feature dictionaries keyed by (child, parent).
+            expected_edge_count: Maximum number of edges to keep.
+
+        Returns:
+            Selected (child, parent) relations.
+        """
         return self.select_predicted_edges(
             scored_edges=self.score_rewrite_edges(candidate_edges, feature_rows),
             expected_edge_count=expected_edge_count,
             max_parents_per_child=1,
         )
 
-    # External ontology resources
-
     def _ensure_go_basic_obo_cached(self) -> Path:
-        """Download GO Basic OBO on first use and reuse its local cache."""
+        """
+        Download GO Basic OBO on first use and reuse its local cache.
+
+        Returns:
+            Path to the cached GO Basic OBO file.
+
+        Raises:
+            ValueError: If the file is not cached and no ``go`` source is configured.
+        """
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         if self._go_basic_obo_path.exists():
             return self._go_basic_obo_path
@@ -1117,12 +1201,25 @@ class VoltIQTaxonomyLearner(AutoLearner):
         return self._go_basic_obo_path
 
     def _write_go_basic_index(self, index: dict[str, dict[str, list[str]] | dict[str, str]]) -> None:
-        """Write the parsed GO label and direct-parent index to cache."""
+        """
+        Write the parsed GO label and direct-parent index to cache.
+
+        Args:
+            index: Parsed GO index.
+        """
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._go_basic_index_path.write_text(json.dumps(index, ensure_ascii=True), encoding="utf-8")
 
     def _build_go_basic_index_from_obo(self, obo_path: Path) -> dict[str, dict[str, list[str]] | dict[str, str]]:
-        """Parse GO Basic labels, synonyms, and direct is-a parent links."""
+        """
+        Parse GO Basic labels, synonyms, and direct is-a parent links.
+
+        Args:
+            obo_path: Path to the GO Basic OBO file.
+
+        Returns:
+            Index of names, synonyms and direct parents by GO identifier.
+        """
         name_to_ids: dict[str, list[str]] = defaultdict(list)
         synonym_to_ids: dict[str, list[str]] = defaultdict(list)
         id_to_name: dict[str, str] = {}
@@ -1190,7 +1287,12 @@ class VoltIQTaxonomyLearner(AutoLearner):
 
     @lru_cache(maxsize=1)
     def _load_go_basic_index(self) -> dict[str, dict[str, list[str]] | dict[str, str]]:
-        """Load the GO index from cache, or build it from the OBO source."""
+        """
+        Load the GO index from cache, or build it from the OBO source.
+
+        Returns:
+            Index of names, synonyms and direct parents by GO identifier.
+        """
         if self._go_basic_index_path.exists():
             with self._go_basic_index_path.open("r", encoding="utf-8") as handle:
                 return json.load(handle)
@@ -1199,15 +1301,19 @@ class VoltIQTaxonomyLearner(AutoLearner):
         self._write_go_basic_index(index)
         return index
 
-    def _go_parent_labels_for_id(
-        self,
-        go_id: str,
-        *,
-        label_set: set[str],
-        id_to_name: dict[str, str],
-        id_to_synonyms: dict[str, list[str]],
-    ) -> list[str]:
-        """Resolve GO parent labels present in the target vocabulary."""
+    def _go_parent_labels_for_id(self, go_id: str, *, label_set: set[str], id_to_name: dict[str, str], id_to_synonyms: dict[str, list[str]]) -> list[str]:
+        """
+        Resolve GO parent labels present in the target vocabulary.
+
+        Args:
+            go_id: GO identifier of the parent.
+            label_set: Normalized target labels.
+            id_to_name: GO names by identifier.
+            id_to_synonyms: GO synonyms by identifier.
+
+        Returns:
+            Parent name and synonyms that occur in the target labels.
+        """
         labels = []
         canonical_name = id_to_name.get(go_id)
         if canonical_name and canonical_name in label_set:
@@ -1218,7 +1324,18 @@ class VoltIQTaxonomyLearner(AutoLearner):
         return labels
 
     def _ensure_obo_source_cached(self, source_key: str) -> Path:
-        """Download an OBO ontology on first use and return its cache path."""
+        """
+        Download an OBO ontology on first use and return its cache path.
+
+        Args:
+            source_key: OBO source identifier.
+
+        Returns:
+            Path to the cached OBO file.
+
+        Raises:
+            ValueError: If the source is not configured.
+        """
         if source_key == "go":
             return self._ensure_go_basic_obo_cached()
         if source_key not in self.obo_source_urls:
@@ -1234,7 +1351,15 @@ class VoltIQTaxonomyLearner(AutoLearner):
 
     @lru_cache(maxsize=None)
     def _load_obo_source_terms(self, source_key: str):
-        """Parse OBO term identifiers, names, synonyms, and direct parents."""
+        """
+        Parse OBO term identifiers, names, synonyms, and direct parents.
+
+        Args:
+            source_key: OBO source identifier.
+
+        Returns:
+            Terms with identifier, normalized name, parents and synonyms.
+        """
         path = self._ensure_obo_source_cached(source_key)
         terms = []
         current_id = None
@@ -1294,7 +1419,18 @@ class VoltIQTaxonomyLearner(AutoLearner):
         return tuple(terms)
 
     def _ensure_owl_source_cached(self, source_key: str) -> Path:
-        """Download an OWL ontology on first use and return its cache path."""
+        """
+        Download an OWL ontology on first use and return its cache path.
+
+        Args:
+            source_key: OWL source identifier.
+
+        Returns:
+            Path to the cached OWL file.
+
+        Raises:
+            ValueError: If the source is not configured.
+        """
         if source_key not in self.owl_source_urls:
             raise ValueError(f"Unknown OWL source: {source_key}")
         self._owl_cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1308,12 +1444,24 @@ class VoltIQTaxonomyLearner(AutoLearner):
 
     @lru_cache(maxsize=None)
     def _load_owl_source_terms(self, source_key: str):
-        """Parse OWL labels, synonyms, and direct subclass links."""
+        """
+        Parse OWL labels, synonyms, and direct subclass links.
+
+        Args:
+            source_key: OWL source identifier.
+
+        Returns:
+            Terms with identifier, normalized labels and parent identifiers.
+
+        Raises:
+            RuntimeError: If rdflib is not installed.
+            ValueError: If the source is not configured.
+        """
         try:
             import rdflib
             from rdflib import URIRef
         except ImportError as exc:  # pragma: no cover - dependency is provided by OntoLearner
-            raise RuntimeError("rdflib is required to parse Taxonomy discovery OWL sources.") from exc
+            raise RuntimeError("rdflib is required to parse OWL sources.") from exc
 
         owl_path = self._ensure_owl_source_cached(source_key)
         graph = rdflib.Graph()
@@ -1339,36 +1487,35 @@ class VoltIQTaxonomyLearner(AutoLearner):
                 parent_uris[str(subject)].append(str(object_value))
 
         return tuple(
-            {
-                "id": term_id,
-                "labels": tuple(labels),
-                "parents": tuple(parent_uris.get(term_id, [])),
-            }
+            {"id": term_id, "labels": tuple(labels), "parents": tuple(parent_uris.get(term_id, []))}
             for term_id, labels in labels_by_uri.items()
         )
 
-    def predict_ontology_edges( self, *, train_edges: List[Tuple[str, str]], test_types: List[str], source_keys: Optional[Iterable[str]] = None, include_rewrite_fallback: bool = True,
-        include_owl_sources: bool = False,
-        owl_source_keys: Optional[Iterable[str]] = None,
-    ) -> List[Tuple[str, str]]:
+    def predict_ontology_edges( self, *, train_edges: List[Tuple[str, str]], test_types: List[str], source_keys: Optional[Iterable[str]] = None,
+                                include_rewrite_fallback: bool = True, include_owl_sources: bool = False, owl_source_keys: Optional[Iterable[str]] = None,) -> List[Tuple[str, str]]:
         """
         Recover direct taxonomy parents from OBO and optionally OWL resources.
 
-        Both endpoints must match target labels or synonyms. Rewrite fallback adds at most one parent for each child without a recovered edge.
-        Ontology-backed output is deduplicated but not checked for cycles.
+        This method looks up the target labels in public ontologies and keeps the direct parent links whose two ends both
+        appear among the target labels or their synonyms. Labels that get no parent this way can be given one by the
+        rewording strategy. The result is deduplicated but not checked for loops.
 
         Args:
             train_edges: Source relations for rewrite fallback priors.
             test_types: Target type labels.
-            source_keys: OBO sources; None uses all configured OBO sources.
+            source_keys: OBO sources; ``None`` uses all configured OBO sources.
             include_rewrite_fallback: Whether to add lexical fallback parents.
             include_owl_sources: Whether to search OWL sources.
-            owl_source_keys: OWL sources; None uses all configured OWL sources.
+            owl_source_keys: OWL sources; ``None`` uses all configured OWL sources.
+
+        Returns:
+            Predicted (child, parent) relations.
 
         Example::
 
-            learner = VoltIQTaxonomyLearner()
-            edges = learner.predict_ontology_edges(train_edges=[], test_types=labels, source_keys=["go"], include_owl_sources=True)
+            >>> learner = VoltIQTaxonomyLearner()
+            >>> learner.predict_ontology_edges(train_edges=[], test_types=["neuron", "neural cell"], source_keys=["cl"])
+            >>> # [('neuron', 'neural cell')]
         """
         source_keys = tuple(self.obo_source_urls) if source_keys is None else source_keys
         owl_source_keys = tuple(self.owl_source_urls) if owl_source_keys is None else owl_source_keys
@@ -1430,20 +1577,9 @@ class VoltIQTaxonomyLearner(AutoLearner):
         children_with_parents = {child for child, _ in selected_edges}
         # Backfill children that have no direct ontology-supported parent.
         fallback_children = set(normalized_test) - matched_children
-        rewrite_candidate_pairs, rewrite_feature_rows = self.build_rewrite_candidate_pool(
-            train_edges,
-            normalized_test,
-            top_k_per_child=self.rewrite_top_k,
-            target_children=fallback_children,
-        )
-        rewrite_candidate_edges = [
-            (child, parent, rewrite_feature_rows[(child, parent)].get("_base_score", 0.0))
-            for child, parent in rewrite_candidate_pairs
-        ]
-        rewrite_ranked_edges = sorted(
-            self.score_rewrite_edges(rewrite_candidate_edges, rewrite_feature_rows),
-            key=lambda item: (-item[2], item[0], item[1]),
-        )
+        rewrite_candidate_pairs, rewrite_feature_rows = self.build_rewrite_candidate_pool(train_edges, normalized_test, top_k_per_child=self.rewrite_top_k, target_children=fallback_children)
+        rewrite_candidate_edges = [(child, parent, rewrite_feature_rows[(child, parent)].get("_base_score", 0.0)) for child, parent in rewrite_candidate_pairs]
+        rewrite_ranked_edges = sorted(self.score_rewrite_edges(rewrite_candidate_edges, rewrite_feature_rows), key=lambda item: (-item[2], item[0], item[1]))
         for child, parent, _ in rewrite_ranked_edges:
             if child not in fallback_children or child in children_with_parents:
                 continue
@@ -1457,19 +1593,23 @@ class VoltIQTaxonomyLearner(AutoLearner):
         """
         Recover direct taxonomy parents from Gene Ontology names and synonyms.
 
-        Canonical child names take precedence over synonyms. Optional rewrite
-        fallback adds parents for children without a recovered edge. Output is
-        normalized and deduplicated, but not checked for cycles.
+        This method looks up each target label in the Gene Ontology, preferring official names over synonyms, and keeps
+        the direct parent links that point to other target labels. Labels that get no parent this way can be given one
+        by the rewording strategy. The result is deduplicated but not checked for loops.
 
         Args:
             train_edges: Source relations for rewrite fallback priors.
             test_types: Target type labels.
             include_rewrite_fallback: Whether to add lexical fallback parents.
 
+        Returns:
+            Predicted (child, parent) relations.
+
         Example::
 
-            learner = VoltIQTaxonomyLearner()
-            edges = learner.predict_go_edges(train_edges=[], test_types=labels, include_rewrite_fallback=False)
+            >>> learner = VoltIQTaxonomyLearner()
+            >>> learner.predict_go_edges(train_edges=[], test_types=["mitochondrion", "intracellular membrane-bounded organelle"], include_rewrite_fallback=False)
+            >>> # [('mitochondrion', 'intracellular membrane bounded organelle')]
         """
         normalized_test = sorted({self._normalize_label(item) for item in test_types if self._normalize_label(item)})
         label_set = set(normalized_test)
@@ -1490,12 +1630,7 @@ class VoltIQTaxonomyLearner(AutoLearner):
             child_edges = set()
             for go_id in candidate_ids:
                 for parent_id in id_to_parents.get(go_id, []):
-                    for parent_label in self._go_parent_labels_for_id(
-                        parent_id,
-                        label_set=label_set,
-                        id_to_name=id_to_name,
-                        id_to_synonyms=id_to_synonyms,
-                    ):
+                    for parent_label in self._go_parent_labels_for_id(parent_id, label_set=label_set, id_to_name=id_to_name, id_to_synonyms=id_to_synonyms):
                         if parent_label != label:
                             child_edges.add((label, parent_label))
             if child_edges:
@@ -1508,20 +1643,9 @@ class VoltIQTaxonomyLearner(AutoLearner):
         children_with_parents = {child for child, _ in selected_edges}
         fallback_children = set(normalized_test) - matched_children
 
-        rewrite_candidate_pairs, rewrite_feature_rows = self.build_rewrite_candidate_pool(
-            train_edges,
-            normalized_test,
-            top_k_per_child=self.rewrite_top_k,
-            target_children=fallback_children,
-        )
-        rewrite_candidate_edges = [
-            (child, parent, rewrite_feature_rows[(child, parent)].get("_base_score", 0.0))
-            for child, parent in rewrite_candidate_pairs
-        ]
-        rewrite_ranked_edges = sorted(
-            self.score_rewrite_edges(rewrite_candidate_edges, rewrite_feature_rows),
-            key=lambda item: (-item[2], item[0], item[1]),
-        )
+        rewrite_candidate_pairs, rewrite_feature_rows = self.build_rewrite_candidate_pool(train_edges, normalized_test, top_k_per_child=self.rewrite_top_k, target_children=fallback_children)
+        rewrite_candidate_edges = [(child, parent, rewrite_feature_rows[(child, parent)].get("_base_score", 0.0)) for child, parent in rewrite_candidate_pairs]
+        rewrite_ranked_edges = sorted(self.score_rewrite_edges(rewrite_candidate_edges, rewrite_feature_rows), key=lambda item: (-item[2], item[0], item[1]))
 
         for child, parent, _ in rewrite_ranked_edges:
             if child not in fallback_children or child in children_with_parents:

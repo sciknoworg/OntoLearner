@@ -28,7 +28,7 @@ Overview
    </div>
    <br>
 
-The ProTeam methodology follows an offline Retrieval-Augmented Generation (RAG) workflow for primitive ontology learning. Input documents are embedded to retrieve semantically similar training examples, which are incorporated into few-shot prompts for ontology triple generation. Generated triples undergo parsing and post-processing before being returned in the required JSON format, with additional proximity-based term typing and vocabulary-constrained filtering for Ontology Expansion.
+The ProTeam methodology follows an offline Retrieval-Augmented Generation (RAG) workflow for primitive ontology learning. Input documents are embedded to retrieve semantically similar training examples, which are incorporated into few-shot prompts for ontology triple generation. Generated triples undergo parsing and post-processing before being returned in the required JSON format, with additional proximity-based term typing and vocabulary-constrained filtering for Ontology Expansion [#ProTeam]_.
 
 Methodological Summary:
 
@@ -237,6 +237,11 @@ Alternatively, use ``LearnerPipeline`` to fit, predict, and evaluate Ontology Co
 
    print("Predictions:", outputs["predictions"])
    print("Metrics:", outputs["metrics"])
+
+References
+----------
+
+.. [#ProTeam] Mishra, S., Ram Meena, D., Ojha, M., Pratap Singh, K., & Singh, K. (2026). pro-team at LLMs4OL 2026 Tasks Flagship and Reuse: Retrieval-Augmented Generation and Vocabulary-Constrained Filtering for Ontology Learning. Open Conference Proceedings, 11. Available at: https://doi.org/10.52825/ocp.v11i.3663
 
 .. hint::
 

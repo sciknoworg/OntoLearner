@@ -1,4 +1,4 @@
-# Copyright (c) 2025 SciKnowOrg
+# Copyright (c) 2026 SciKnowOrg
 #
 # Licensed under the MIT License (the "License");
 # you may not use this file except in compliance with the License.
@@ -19,37 +19,34 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 import numpy as np
-
 from ...base import AutoLearner
-
-logger = logging.getLogger(__name__)
-
 
 class LISTCortAIxBaseLearner(AutoLearner):
     """
     Shared base class for the LISTCortAIx learners.
 
-    It holds what every learner needs: an OpenAI-compatible chat model that answers in JSON,
-    a sentence embedding model, the training document index used for few-shot retrieval,
-    the TF-IDF gates that skip documents with nothing to extract, and parallel calls per item.
+    It holds what every LISTCortAIx learner needs: an OpenAI-compatible chat model that answers in JSON, a sentence embedding model, the training document
+    index used to retrieve few-shot examples, the TF-IDF gates that skip documents with nothing to extract, and parallel LLM calls per item.
 
-    The default backend is a vLLM server running ``Qwen/Qwen3.5-27B`` with thinking enabled
-    (``llm_profile="qwen"``). Use ``llm_profile="openai"`` for endpoints that only accept
-    the standard OpenAI parameters.
+    The default backend is a vLLM server running ``Qwen/Qwen3.5-27B`` with thinking enabled(``llm_profile="qwen"``).
+    Use ``llm_profile="openai"`` for endpoints that only accept the standard OpenAI parameters, such as Ollama.
 
-    ``get_config()`` returns the current settings.
+    Example::
+
+        >>> from openai import OpenAI
+        >>> client = OpenAI(api_key="EMPTY", base_url="http://localhost:30000/v1")
+        >>> learner = LISTCortAIxText2OntoLearner(model_id="Qwen/Qwen3.5-27B", client=client)
+        >>> learner.load()
     """
 
     def __init__(
         self,
-        # Model access
         model_id: str = "Qwen/Qwen3.5-27B",
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
         client: Optional[Any] = None,
         llm_profile: str = "qwen",
         reasoning_effort: Optional[str] = None,
-        # Generation
         temperature: float = 0.0,
         top_p: float = 0.95,
         top_k: int = 20,
@@ -59,21 +56,18 @@ class LISTCortAIxBaseLearner(AutoLearner):
         max_tokens: int = 16384,
         thinking_budget: Optional[int] = 4096,
         json_mode: bool = True,
-        # Requests
         request_timeout: float = 900.0,
         max_request_attempts: int = 3,
         max_consecutive_errors: int = 5,
         workers: int = 20,
-        # Retrieval
         embedding_model_id: str = "all-MiniLM-L6-v2",
         embedding_batch_size: int = 512,
-        # Gates
         gate_cv_folds: int = 5,
         gate_min_recall: float = 0.95,
         **kwargs: Any,
     ) -> None:
         """
-        Initialize the model access and shared settings.
+        Initialize the model access, generation, request, retrieval and gate settings.
 
         Args:
             model_id: Chat model name as served by the endpoint.
@@ -102,7 +96,7 @@ class LISTCortAIxBaseLearner(AutoLearner):
             **kwargs: Additional arguments passed to AutoLearner.
 
         Raises:
-            ValueError: If the profile is unknown.
+            ValueError: If ``llm_profile`` is not one of the supported profiles.
         """
         super().__init__(**kwargs)
         # Per-profile capabilities: vLLM sampling extensions and the way reasoning is requested
@@ -156,13 +150,13 @@ class LISTCortAIxBaseLearner(AutoLearner):
         """
         Embedding index over training documents, used to pick few-shot examples.
 
-        Each document is a dict with ``id``, ``text``, ``terms`` (instance-of subjects),
-        ``types`` (instance-of objects and both sides of is-a) and ``taxonomic_pairs``.
+        It keeps the training documents with their terms, types and is-a pairs, so that each step can find the
+        documents most similar to a text and show them to the model as examples.
 
         Example::
 
-            index = LISTCortAIxBaseLearner.DocumentIndex(documents, embedder)
-            similar = index.query("Title: Cheese ...", k=3, required_field="taxonomic_pairs")
+            >>> index = LISTCortAIxBaseLearner.DocumentIndex(documents, embedder)
+            >>> similar = index.query("Title: Cheese ...", k=3, required_field="taxonomic_pairs")
         """
 
         def __init__(self, documents: List[Dict[str, Any]], embedder: Any, batch_size: int = 512) -> None:
@@ -185,6 +179,9 @@ class LISTCortAIxBaseLearner(AutoLearner):
             """
             Return the training documents most similar to a text.
 
+            This method finds the training documents closest in meaning to the given text, and can keep only the
+            documents that have the requested information.
+
             Args:
                 text: Query text.
                 k: Number of documents to return.
@@ -195,7 +192,8 @@ class LISTCortAIxBaseLearner(AutoLearner):
 
             Example::
 
-                index.query("Title: Cheese ...", k=len(index.documents))
+                >>> index.query("Title: Cheese ...", k=len(index.documents))
+                >>> # [{'id': 'd3', 'text': 'Title: Cheese ...', 'terms': ['brie'], ...}, ...]
             """
             query_embedding = self.embedder.encode([text], normalize_embeddings=True, show_progress_bar=False)
             scores = self.embeddings @ query_embedding[0]
@@ -213,7 +211,8 @@ class LISTCortAIxBaseLearner(AutoLearner):
         """
         Set the chat model and load the sentence embedding model.
 
-        The API client is created on the first LLM call when none was given.
+        This method prepares the learner for training and prediction by loading the embedding model used to find similar
+        examples. The connection to the language model is opened on the first request.
 
         Args:
             model_id: Optional chat model name overriding ``model_id``.
@@ -221,26 +220,32 @@ class LISTCortAIxBaseLearner(AutoLearner):
 
         Example::
 
-            learner.load(model_id="Qwen/Qwen3.5-27B")
+            >>> learner.load(model_id="Qwen/Qwen3.5-27B")
         """
         if model_id:
             self.model_id = model_id
         self._get_embedder()
 
-    # Model access
-
     def _get_client(self) -> Any:
-        """Return the configured client or build an OpenAI client."""
+        """
+        Return the configured client, building an OpenAI client on first use when none was given.
+
+        Returns:
+            OpenAI-compatible client without its own retries, as ``call_llm`` retries.
+        """
         if self._client is None:
             from openai import OpenAI
             # Retries are handled by call_llm, as in the original HTTP client
-            self._client = OpenAI(
-                api_key=self.api_key, base_url=self.base_url, timeout=self.request_timeout, max_retries=0
-            )
+            self._client = OpenAI(api_key=self.api_key, base_url=self.base_url, timeout=self.request_timeout, max_retries=0)
         return self._client
 
     def _get_embedder(self) -> Any:
-        """Return the sentence embedding model, loading it on first use."""
+        """
+        Return the sentence embedding model, loading it on first use.
+
+        Returns:
+            SentenceTransformer model named by ``embedding_model_id``.
+        """
         if self._embedder is None:
             from sentence_transformers import SentenceTransformer
             self._embedder = SentenceTransformer(self.embedding_model_id)
@@ -249,6 +254,9 @@ class LISTCortAIxBaseLearner(AutoLearner):
     def build_request(self, messages: List[Dict[str, str]], enable_thinking: bool, model_id: Optional[str] = None) -> Dict[str, Any]:
         """
         Build the chat completion arguments for one request.
+
+        This method turns the chat messages and the learner's generation settings into one request for the language
+        model, adding the options that the selected backend profile supports.
 
         Args:
             messages: Chat messages.
@@ -260,8 +268,10 @@ class LISTCortAIxBaseLearner(AutoLearner):
 
         Example::
 
-            learner.build_request([{"role": "user", "content": "Hi"}], enable_thinking=False)["extra_body"]
-            # {'top_k': 20, 'min_p': 0.0, 'repetition_penalty': 1.0, 'chat_template_kwargs': {'enable_thinking': False}}
+            >>> request = learner.build_request([{"role": "user", "content": "Hi"}], enable_thinking=False)
+            >>> request["extra_body"]
+            >>> # {'top_k': 20, 'min_p': 0.0, 'repetition_penalty': 1.0,
+            >>> #  'chat_template_kwargs': {'enable_thinking': False}}
         """
         capabilities = self.llm_profiles[self.llm_profile]
         request = {
@@ -291,7 +301,10 @@ class LISTCortAIxBaseLearner(AutoLearner):
 
     def call_llm(self,messages: List[Dict[str, str]], enable_thinking: bool = True, model_id: Optional[str] = None, client: Optional[Any] = None,) -> str:
         """
-        Send one chat request and return the answer text, retrying up to ``max_request_attempts`` times.
+        Send one chat request and return the answer text.
+
+        This method sends the messages to the language model and returns its reply, trying again after a short wait when
+        a request fails or the reply is incomplete.
 
         Args:
             messages: Chat messages.
@@ -307,7 +320,8 @@ class LISTCortAIxBaseLearner(AutoLearner):
 
         Example::
 
-            text = learner.call_llm([{"role": "user", "content": 'Answer {"ok": true}'}])
+            >>> learner.call_llm([{"role": "user", "content": 'Answer {"ok": true}'}])
+            >>> # '{"ok": true}'
         """
         request = self.build_request(messages, enable_thinking, model_id)
         client = client or self._get_client()
@@ -326,9 +340,12 @@ class LISTCortAIxBaseLearner(AutoLearner):
                 time.sleep(min(2.0 ** attempt, 30.0))
         raise RuntimeError("Unreachable")
 
-    def call_llm_json(self, messages: List[Dict[str, str]], enable_thinking: bool = True, model_id: Optional[str] = None, client: Optional[Any] = None, ) -> Dict[str, Any]:
+    def call_llm_json(self, messages: List[Dict[str, str]], enable_thinking: bool = True, model_id: Optional[str] = None, client: Optional[Any] = None) -> Dict[str, Any]:
         """
         Send one chat request and parse the answer as a JSON object.
+
+        This method sends the messages to the language model and returns its reply as a dictionary, for the steps that
+        expect a structured answer.
 
         Args:
             messages: Chat messages.
@@ -341,7 +358,8 @@ class LISTCortAIxBaseLearner(AutoLearner):
 
         Example::
 
-            learner.call_llm_json(messages, enable_thinking=False).get("types", [])
+            >>> learner.call_llm_json(messages, enable_thinking=False).get("types", [])
+            >>> # ['cheese', 'food']
         """
         return self.parse_json_response(self.call_llm(messages, enable_thinking, model_id, client))
 
@@ -350,7 +368,8 @@ class LISTCortAIxBaseLearner(AutoLearner):
         """
         Extract the first JSON object from a model answer.
 
-        Thinking blocks (complete or cut off), markdown fences and leading prose are removed first.
+        This method reads the structured answer out of a model reply, ignoring any reasoning or formatting the model
+        adds around it.
 
         Args:
             text: Model answer.
@@ -393,9 +412,23 @@ class LISTCortAIxBaseLearner(AutoLearner):
         return result
 
     def _map_parallel(self, fn: Callable[[Any], Any], items: Sequence[Any], step: str) -> Iterator[Tuple[Any, Any]]:
-        """Run fn on every item with workers threads and yield (item, result) as each finishes."""
+        """
+        Run a function on every item with ``workers`` threads and yield each result as it finishes.
+
+        Args:
+            fn: Function called with one item.
+            items: Items to process.
+            step: Step name used in warnings and errors.
+
+        Returns:
+            Iterator of ``(item, result)`` pairs in completion order; failed items are logged and skipped.
+
+        Raises:
+            RuntimeError: If ``max_consecutive_errors`` items fail in a row.
+        """
         # A failed item is logged and skipped; max_consecutive_errors failures in a row stop the step
         consecutive_errors = 0
+        logger = logging.getLogger(__name__)
         with ThreadPoolExecutor(max_workers=max(1, self.workers)) as executor:
             future_to_item = {executor.submit(fn, item): item for item in items}
             for future in as_completed(future_to_item):
@@ -411,12 +444,12 @@ class LISTCortAIxBaseLearner(AutoLearner):
                 consecutive_errors = 0
                 yield item, result
 
-    # Training documents and gates
-
     @staticmethod
     def prepare_documents(records: Iterable[Dict[str, Any]]) -> List[Dict[str, str]]:
         """
         Turn construction records into ``{"id", "text"}`` documents.
+
+        This method gives every input document the same simple form, an id and its text, so that all steps can read it.
 
         Args:
             records: Records with ``id`` and ``context`` (or ``text``).
@@ -427,7 +460,7 @@ class LISTCortAIxBaseLearner(AutoLearner):
         Example::
 
             >>> LISTCortAIxBaseLearner.prepare_documents([{"id": 7, "context": "Title: A"}])
-            [{'id': '7', 'text': 'Title: A'}]
+            >>> # [{'id': '7', 'text': 'Title: A'}]
         """
         return [
             {"id": str(record["id"]), "text": record.get("context", record.get("text", "")) or ""}
@@ -439,6 +472,8 @@ class LISTCortAIxBaseLearner(AutoLearner):
         """
         Turn training construction records into documents for the few-shot index.
 
+        This method summarises each training document with its terms, types and is-a pairs, which later serve as few-shot examples.
+
         Args:
             records: Records with ``id``, ``context`` and ``primitive-ontology-triples``.
 
@@ -447,9 +482,9 @@ class LISTCortAIxBaseLearner(AutoLearner):
 
         Example::
 
-            >>> LISTCortAIxBaseLearner.build_index_documents([{"id": "d1", "context": "...",
-            ...     "primitive-ontology-triples": [["brie", "instance-of", "cheese"],
-            ...                                    ["cheese", "is-a", "food"]]}])[0]["types"]
+            >>> triples = [["brie", "instance-of", "cheese"], ["cheese", "is-a", "food"]]
+            >>> records = [{"id": "d1", "context": "...", "primitive-ontology-triples": triples}]
+            >>> LISTCortAIxBaseLearner.build_index_documents(records)[0]["types"]
             ['cheese', 'food']
         """
         documents = []
@@ -471,22 +506,27 @@ class LISTCortAIxBaseLearner(AutoLearner):
         """
         Encode training documents into a few-shot index and keep it on the learner.
 
+        This method makes the training documents searchable by meaning, so that every step can find similar documents to show as examples.
+
         Args:
-            documents: Documents from ``build_index_documents``.
+            documents: Documents from ``build_index_documents`` or ``text2onto_index_documents``.
 
         Returns:
             The new index.
 
         Example::
 
-            learner.build_document_index(learner.build_index_documents(train_records))
+            >>> index = learner.build_document_index(learner.build_index_documents(train_records))
         """
         self._document_index = self.DocumentIndex(documents, self._get_embedder(), self.embedding_batch_size)
         return self._document_index
 
     def train_gate(self, texts: List[str], labels: List[int], threshold: Optional[float]) -> Optional[Dict[str, Any]]:
         """
-        Train a TF-IDF + logistic regression gate that predicts whether a document needs the LLM.
+        Train a TF-IDF and logistic regression gate that predicts whether a document needs the LLM.
+
+        This method learns a lightweight classifier that tells which documents are likely to have something to extract,
+        so that documents with nothing to extract can skip the language model.
 
         Args:
             texts: Training document texts.
@@ -499,7 +539,9 @@ class LISTCortAIxBaseLearner(AutoLearner):
 
         Example::
 
-            gate = learner.train_gate(texts, labels, threshold=0.5)
+            >>> gate = learner.train_gate(["Brie is a cheese.", "Contents."], [1, 0], threshold=0.5)
+            >>> gate["threshold"]
+            >>> # 0.5
         """
         from sklearn.feature_extraction.text import TfidfVectorizer
         from sklearn.linear_model import LogisticRegression
@@ -537,6 +579,8 @@ class LISTCortAIxBaseLearner(AutoLearner):
         """
         Keep the documents the gate sends to the LLM.
 
+        This method filters documents with a trained gate, keeping only those likely to have something to extract.
+
         Args:
             documents: ``{"id", "text"}`` documents.
             gate: Gate from ``train_gate``; ``None`` keeps every document.
@@ -546,49 +590,43 @@ class LISTCortAIxBaseLearner(AutoLearner):
 
         Example::
 
-            kept = LISTCortAIxBaseLearner.apply_gate(documents, gate)
+            >>> kept = LISTCortAIxBaseLearner.apply_gate(documents, gate)
         """
         if gate is None or not documents:
             return documents
         proba = gate["pipeline"].predict_proba([d.get("text", "") for d in documents])[:, 1]
         return [d for d, p in zip(documents, proba) if p >= gate["threshold"]]
 
-
 class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
     """
     Retrieval-augmented term and type extraction from documents (``task="text2onto"``).
 
-    Each document gets two LLM calls, both with few-shot examples retrieved from similar
-    training documents:
+    Each document gets two LLM calls, both with few-shot examples retrieved from similar training documents:
 
-    1. Term extraction: a TF-IDF gate first skips documents predicted to have no terms. The prompt
-       shows similar documents with terms and similar documents without terms, so returning no
-       terms is a valid answer.
-    2. Type extraction: the prompt shows similar documents with their types and asks the model to
-       follow a step-by-step extraction procedure (without thinking mode).
+    1. Term extraction: a TF-IDF gate first skips documents predicted to have no terms. The prompt shows similar
+       documents with terms and similar documents without terms, so returning no terms is a valid answer.
+    2. Type extraction: the prompt shows similar documents with their types and asks the model to follow a
+       step-by-step extraction procedure (without thinking mode).
 
-    ``fit`` indexes the training documents and trains the gate.
+    ``fit`` indexes the training documents and trains the term gate.
 
     Example::
 
-        learner = LISTCortAIxText2OntoLearner(model_id="Qwen/Qwen3.5-27B", api_key="EMPTY", base_url="http://localhost:30000/v1")
-        learner.load()
-        learner.fit(train_data, task="text2onto")
-        predictions = learner.predict(test_data, task="text2onto")
-
-    ``get_config()`` returns the current settings.
-
+        >>> from openai import OpenAI
+        >>> client = OpenAI(api_key="EMPTY", base_url="http://localhost:30000/v1")
+        >>> learner = LISTCortAIxText2OntoLearner(model_id="Qwen/Qwen3.5-27B", client=client)
+        >>> learner.load()
+        >>> learner.fit(train_data, task="text2onto", ontologizer=False)
+        >>> predictions = learner.predict(test_data, task="text2onto", ontologizer=False)
     """
 
     def __init__(
         self,
-        # Term extraction
         k_term_examples: int = 10,
         k_term_free_examples: int = 10,
         term_gate_threshold: Optional[float] = 0.5,
         term_thinking: bool = True,
         term_system_prompt: Optional[str] = None,
-        # Type extraction
         k_type_examples: int = 20,
         type_thinking: bool = False,
         type_system_prompt: Optional[str] = None,
@@ -620,11 +658,9 @@ class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
         self.term_system_prompt = term_system_prompt or (
             "You are an expert ontology engineer performing term extraction.\n"
             "Given a single document, extract specific named individuals — entities that would "
-            "appear as subjects of \"instance-of\" triples in an ontology.\n"
-            "\n"
+            "appear as subjects of \"instance-of\" triples in an ontology.\n""\n"
             "Return a JSON object with this exact schema:\n"
-            "{\"terms\": [\"term1\", \"term2\", ...]}\n"
-            "\n"
+            "{\"terms\": [\"term1\", \"term2\", ...]}\n""\n"
             "Rules:\n"
             "- Terms are specific named entities, NOT abstract categories or generic nouns.\n"
             "- Always use the exact form as it appears in the document text, lowercase. "
@@ -641,50 +677,40 @@ class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
         self.type_system_prompt = type_system_prompt or (
             "You are an expert ontology engineer performing type extraction.\n"
             "Given a single document, identify the abstract ontological types (class labels) "
-            "that domain entities in the document are instances of.\n"
-            "\n"
+            "that domain entities in the document are instances of.\n""\n"
             "Return a JSON object with this exact schema:\n"
-            "{\"types\": [\"type1\", \"type2\", ...]}\n"
-            "\n"
+            "{\"types\": [\"type1\", \"type2\", ...]}\n""\n"
             "Rules:\n"
             "- Types are abstract, reusable categories (e.g. \"sensor\", \"control device\"), "
             "NOT specific instances like \"temperature sensor\".\n"
             "- Canonical (singular, uninflected) form, lowercase.\n"
             "- Prefer coarser types over fine-grained ones — broader is more reusable.\n"
             "- Exclude overly generic labels (\"thing\", \"entity\", \"concept\", \"object\").\n"
-            "- If nothing qualifies, return {\"types\": []}.\n"
-            "\n"
-            "\n"
-            "Before producing the final answer, reason internally using the following extraction procedure:\n"
-            "\n"
+            "- If nothing qualifies, return {\"types\": []}.\n""\n""\n"
+            "Before producing the final answer, reason internally using the following extraction procedure:\n""\n"
             "Step 1 — Understand the domain\n"
             "Read the text and infer the general domain or situation being described. Keep this context in mind "
-            "when deciding which concepts are ontology-relevant.\n"
-            "\n"
+            "when deciding which concepts are ontology-relevant.\n""\n"
             "Step 2 — Detect candidate concepts\n"
             "Identify important nouns, noun phrases, actors, objects, events, processes, places, documents, roles, "
-            "organizations, and abstract notions mentioned or strongly implied in the text.\n"
-            "\n"
+            "organizations, and abstract notions mentioned or strongly implied in the text.\n""\n"
             "Step 3 — Decide whether each candidate is a class\n"
             "For each candidate, ask whether it represents a general category that could have multiple instances.\n"
             "Keep it as a class if it answers the question: “What kind of thing is this?”\n"
-            "Reject it if it is only a specific individual, a literal value, an attribute, or a relationship.\n"
-            "\n"
+            "Reject it if it is only a specific individual, a literal value, an attribute, or a relationship.\n""\n"
             "Step 4 — Generalize when appropriate\n"
             "If the text mentions a specific entity, infer the corresponding class only when useful.\n"
             "For example:\n"
             "- “Marie Curie” may suggest the class “Scientist”\n"
             "- “Paris” may suggest the class “City”\n"
-            "- “Visa card” may suggest “CreditCard” or “PaymentCard”\n"
-            "\n"
+            "- “Visa card” may suggest “CreditCard” or “PaymentCard”\n""\n"
             "Step 5 — Separate classes from properties and values\n"
             "Do not confuse entities with their attributes or relations.\n"
             "For example:\n"
             "- “Patient” is a class\n"
             "- “age” is usually an attribute\n"
             "- “treated by” is a relationship\n"
-            "- “urgent” is usually a value, unless the domain requires a class such as “PriorityLevel”\n"
-            "\n"
+            "- “urgent” is usually a value, unless the domain requires a class such as “PriorityLevel”\n""\n"
             "Step 6 — Normalize and merge\n"
             "Normalize each class name using singular PascalCase.\n"
             "Merge synonyms or near-duplicates.\n"
@@ -692,11 +718,12 @@ class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
         )
         self._term_gate: Optional[Dict[str, Any]] = None
 
-    # Task hooks
-
     def tasks_data_former(self, data: Any, task: str, test: bool = False) -> Any:
         """
         Pass text2onto bundles through unchanged; other tasks use the base former.
+
+        This method prepares task data for the learner. Text2Onto data is already in the form the learner reads, so it
+        is passed on as it is.
 
         Args:
             data: Text2Onto bundle with ``documents`` (and ``terms2docs`` and ``terms2types`` for training).
@@ -705,13 +732,26 @@ class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
 
         Returns:
             The bundle for ``task="text2onto"``, otherwise the base formatting.
+
+        Example::
+
+            >>> bundle = learner.tasks_data_former(train_data, task="text2onto")
         """
         if task == "text2onto":
             return data
         return super().tasks_data_former(data=data, task=task, test=test)
 
     def _text2onto(self, data: Any, test: bool = False) -> Optional[Dict[str, List[Dict[str, str]]]]:
-        """Fit on a text2onto training bundle, or extract terms and types for a test bundle."""
+        """
+        Fit on a text2onto training bundle, or extract terms and types for a test bundle.
+
+        Args:
+            data: Text2Onto bundle.
+            test: Whether the data is for prediction.
+
+        Returns:
+            ``None`` after fitting, else ``{"terms": [{"doc_id", "term"}], "types": [{"doc_id", "type"}]}``.
+        """
         if not test:
             self.fit_documents(self.text2onto_index_documents(data))
             return None
@@ -728,7 +768,15 @@ class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
 
     @staticmethod
     def _document_text(document: Dict[str, Any]) -> str:
-        """Return a text2onto document in the ``Title: ... Content: ...`` layout of construction records."""
+        """
+        Return a text2onto document in the ``Title: ... Content: ...`` layout of construction records.
+
+        Args:
+            document: Text2Onto document with ``text`` and an optional ``title``.
+
+        Returns:
+            Document text, with its title in front when it has one.
+        """
         title = (document.get("title") or "").strip()
         text = document.get("text", "") or ""
         return f"Title: {title} \n\n Content: \n{text}" if title else text
@@ -738,7 +786,7 @@ class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
         """
         Turn a text2onto training bundle into documents for the few-shot index.
 
-        A document's terms come from ``terms2docs`` and its types are the ``terms2types`` types of those terms.
+        This method summarises each Text2Onto training document with its terms and their types, which later serve as few-shot examples.
 
         Args:
             data: Bundle with ``documents``, ``terms2docs`` and optional ``terms2types``.
@@ -748,10 +796,10 @@ class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
 
         Example::
 
-            >>> LISTCortAIxText2OntoLearner.text2onto_index_documents({
-            ...     "documents": [{"id": "d1", "text": "Brie is soft."}],
-            ...     "terms2docs": {"brie": ["d1"]}, "terms2types": {"brie": ["cheese"]}})[0]["types"]
-            ['cheese']
+            >>> docs = [{"id": "d1", "text": "Brie is soft."}]
+            >>> data = {"documents": docs, "terms2docs": {"brie": ["d1"]}, "terms2types": {"brie": ["cheese"]}}
+            >>> LISTCortAIxText2OntoLearner.text2onto_index_documents(data)[0]["types"]
+            >>> # ['cheese']
         """
         terms2types = data.get("terms2types", {}) or {}
         doc_terms: Dict[str, set] = {}
@@ -770,9 +818,12 @@ class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
             })
         return documents
 
-    def fit_documents(self, documents: List[Dict[str, Any]], document_index: Optional["LISTCortAIxBaseLearner.DocumentIndex"] = None ) -> None:
+    def fit_documents(self, documents: List[Dict[str, Any]], document_index: Optional["LISTCortAIxBaseLearner.DocumentIndex"] = None) -> None:
         """
         Index the training documents and train the term gate.
+
+        This method prepares term and type extraction from the training documents: it makes them searchable as examples
+        and learns which documents contain terms.
 
         Args:
             documents: Training documents from ``build_index_documents`` or ``text2onto_index_documents``.
@@ -780,18 +831,19 @@ class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
 
         Example::
 
-            learner.fit_documents(learner.build_index_documents(train_records))
+            >>> learner.fit_documents(learner.build_index_documents(train_records))
         """
         self._document_index = document_index or self.build_document_index(documents)
         # Gate labels: 1 when the document has at least one term
         labels = [1 if doc["terms"] else 0 for doc in documents]
         self._term_gate = self.train_gate([doc["text"] for doc in documents], labels, self.term_gate_threshold)
 
-    # Term extraction
-
     def extract_terms(self, documents: List[Dict[str, str]]) -> List[Dict[str, Any]]:
         """
         Extract terms from each document, one LLM call per document that passes the gate.
+
+        This method asks the language model for the named terms in each document, showing similar training documents as
+        examples, and combines the results across documents.
 
         Args:
             documents: ``{"id", "text"}`` documents.
@@ -801,8 +853,8 @@ class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
 
         Example::
 
-            learner.extract_terms([{"id": "d1", "text": "Title: Cheeses ..."}])
-            # [{'text': 'brie', 'source_doc_ids': ['d1'], 'context_sentence': 'Brie is a soft cheese.'}]
+            >>> learner.extract_terms([{"id": "d1", "text": "Title: Cheeses ..."}])
+            >>> # [{'text': 'brie', 'source_doc_ids': ['d1'], 'context_sentence': 'Brie is a soft cheese.'}]
         """
         documents = self.apply_gate(documents, self._term_gate)
         term_map: Dict[str, Dict[str, Any]] = {}
@@ -818,7 +870,15 @@ class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
         ]
 
     def _extract_document_terms(self, document: Dict[str, str]) -> Dict[str, Dict[str, Any]]:
-        """Extract the terms of one document."""
+        """
+        Extract the terms of one document.
+
+        Args:
+            document: ``{"id", "text"}`` document.
+
+        Returns:
+            Term -> ``{"doc_ids", "context"}``.
+        """
         doc_id, text = str(document["id"]), document["text"]
         examples, term_free_examples = self.retrieve_term_examples(doc_id, text)
         response = self.call_llm_json(self.build_term_prompt(text, examples, term_free_examples), self.term_thinking)
@@ -833,6 +893,9 @@ class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
         """
         Pick the most similar training documents with terms, and those without terms.
 
+        This method selects the training documents most similar to the target document, both with and without terms, so
+        that the model also learns when a document has none.
+
         Args:
             doc_id: Id of the target document, never used as its own example.
             text: Target document text; its first 500 characters are the query.
@@ -842,7 +905,7 @@ class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
 
         Example::
 
-            with_terms, without_terms = learner.retrieve_term_examples("d1", text)
+            >>> with_terms, without_terms = learner.retrieve_term_examples("d1", text)
         """
         if self._document_index is None or self.k_term_examples <= 0:
             return [], []
@@ -858,6 +921,9 @@ class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
         """
         Build the term extraction prompt for one document.
 
+        This method writes the instructions, examples and document that are sent to the language model for term
+        extraction.
+
         Args:
             text: Document text.
             examples: Similar training documents with terms.
@@ -868,7 +934,7 @@ class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
 
         Example::
 
-            messages = learner.build_term_prompt(text, *learner.retrieve_term_examples("d1", text))
+            >>> messages = learner.build_term_prompt(text, *learner.retrieve_term_examples("d1", text))
         """
         examples_block = ""
         if examples:
@@ -894,6 +960,8 @@ class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
         """
         Return the first sentence that mentions a term, or the start of the text.
 
+        This method finds the sentence that shows how a term is used in a document, which later helps to type the term.
+
         Args:
             term: Extracted term.
             text: Document text.
@@ -904,18 +972,19 @@ class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
         Example::
 
             >>> LISTCortAIxText2OntoLearner.find_context_sentence("brie", "Cheese is food. Brie is soft.")
-            'Brie is soft.'
+            >>> # 'Brie is soft.'
         """
         for sentence in re.split(r"(?<=[.!?])\s+", text):
             if term.lower() in sentence.lower():
                 return sentence.strip()
         return text[:200].strip()
 
-    # Type extraction
-
     def extract_types(self, documents: List[Dict[str, str]]) -> List[Dict[str, Any]]:
         """
         Extract types from each document, one LLM call per document.
+
+        This method asks the language model for the ontology types in each document, showing similar training documents
+        as examples, and combines the results across documents.
 
         Args:
             documents: ``{"id", "text"}`` documents.
@@ -925,8 +994,8 @@ class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
 
         Example::
 
-            learner.extract_types([{"id": "d1", "text": "Title: Cheeses ..."}])
-            # [{'text': 'cheese', 'source_doc_ids': ['d1']}]
+            >>> learner.extract_types([{"id": "d1", "text": "Title: Cheeses ..."}])
+            >>> # [{'text': 'cheese', 'source_doc_ids': ['d1']}]
         """
         type_map: Dict[str, set] = {}
         for _, doc_types in self._map_parallel(self._extract_document_types, documents, "type extraction"):
@@ -935,7 +1004,15 @@ class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
         return [{"text": t, "source_doc_ids": sorted(type_map[t])} for t in sorted(type_map)]
 
     def _extract_document_types(self, document: Dict[str, str]) -> List[Tuple[str, str]]:
-        """Extract the types of one document."""
+        """
+        Extract the types of one document.
+
+        Args:
+            document: ``{"id", "text"}`` document.
+
+        Returns:
+            ``(type, doc_id)`` pairs.
+        """
         doc_id, text = str(document["id"]), document["text"]
         messages = self.build_type_prompt(text, self.retrieve_type_examples(doc_id, text))
         response = self.call_llm_json(messages, self.type_thinking)
@@ -944,6 +1021,9 @@ class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
     def retrieve_type_examples(self, doc_id: str, text: str) -> List[Dict[str, Any]]:
         """
         Pick the most similar training documents that have types.
+
+        This method selects the training documents most similar to the target document that have types, to show the
+        model as examples.
 
         Args:
             doc_id: Id of the target document, never used as its own example.
@@ -954,7 +1034,7 @@ class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
 
         Example::
 
-            examples = learner.retrieve_type_examples("d1", text)
+            >>> examples = learner.retrieve_type_examples("d1", text)
         """
         if self._document_index is None or self.k_type_examples <= 0:
             return []
@@ -972,6 +1052,8 @@ class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
         """
         Build the type extraction prompt for one document.
 
+        This method writes the instructions, examples and document that are sent to the language model for type extraction.
+
         Args:
             text: Document text.
             examples: Similar training documents with types.
@@ -981,7 +1063,7 @@ class LISTCortAIxText2OntoLearner(LISTCortAIxBaseLearner):
 
         Example::
 
-            messages = learner.build_type_prompt(text, learner.retrieve_type_examples("d1", text))
+            >>> messages = learner.build_type_prompt(text, learner.retrieve_type_examples("d1", text))
         """
         examples_block = ""
         if examples:

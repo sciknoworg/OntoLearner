@@ -10,9 +10,6 @@ hf_token = ""  # Hugging Face token, if the model needs one
 qwen_api_key = ""  # API key for Qwen inference (any non-empty value if your server has none)
 qwen_base_url = ""  # OpenAI-compatible endpoint serving Qwen/Qwen3.5-27B
 
-if not api_key or not qwen_api_key or not qwen_base_url:
-    raise ValueError("Set the required API keys and endpoint at the top of this script.")
-
 # 1) Load & split (FOAF taxonomy only, to keep it quick)
 ontology = FOAF()
 ontology.load()
@@ -52,11 +49,7 @@ learner = LISTCortAIxPrimitiveLearner(
 )
 
 # 5) Build pipeline
-pipeline = LearnerPipeline(
-    llm=learner,
-    llm_id="Qwen/Qwen3.5-27B",  # label for bookkeeping
-    ontologizer_data=False,  # records go to the learner as they are
-)
+pipeline = LearnerPipeline(llm=learner,llm_id="Qwen/Qwen3.5-27B",ontologizer_data=False)
 
 # 6) Train + predict + evaluate
 outputs = pipeline(
