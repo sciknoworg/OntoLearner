@@ -7,8 +7,6 @@ from ontolearner.learner.primitive import LaboroAIPrimitiveLearner
 # Your keys (do not commit them)
 api_key = ""   # OpenAI API key
 hf_token = ""  # Hugging Face token, if the model needs one
-if not api_key:
-    raise ValueError("Set api_key at the top of this script.")
 
 # 1) Load & split (FOAF taxonomy only, to keep it quick)
 ontology = FOAF()

@@ -1,5 +1,3 @@
-import gc
-
 from openai import OpenAI
 from ontolearner import LearnerPipeline, train_test_split
 from ontolearner.ontology import FOAF
@@ -9,8 +7,6 @@ from ontolearner.learner.primitive import VUL337FSLearner
 # Your keys (do not commit them)
 api_key = ""  # OpenAI API key
 hf_token = ""  # Hugging Face token, if the model needs one
-if not api_key:
-    raise ValueError("Set api_key at the top of this script.")
 
 # 1) Load & split (FOAF taxonomy only, to keep it quick)
 ontology = FOAF()
@@ -35,8 +31,6 @@ generator = SyntheticGenerator(
 )
 train_synthetic = generator.generate(ontological_data=train_ontology, topic=ontology.domain)
 test_synthetic = generator.generate(ontological_data=test_ontology, topic=ontology.domain)
-del generator  # free the model's memory
-gc.collect()
 
 # 3) Turn the documents into construction records
 preprocessor = SyntheticDataPreprocessor(client=OpenAI(api_key=api_key), task="ontology_construction", random_state=42)

@@ -1,4 +1,4 @@
-# Copyright (c) 2025 SciKnowOrg
+# Copyright (c) 2026 SciKnowOrg
 #
 # Licensed under the MIT License (the "License");
 # you may not use this file except in compliance with the License.
@@ -23,8 +23,7 @@ import numpy as np
 
 from ...base import PrimitiveOntologyLearner
 
-
-class XuanJiFSLearner(PrimitiveOntologyLearner):
+class XuanJiFSPrimitiveLearner(PrimitiveOntologyLearner):
     """
     Few-shot LLM learner for ontology construction (the XuanJi submission); expansion is not supported.
 

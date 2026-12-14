@@ -8,8 +8,6 @@ from ontolearner.text2onto import SyntheticGenerator, SyntheticDataPreprocessor
 # Your keys (do not commit them)
 api_key = ""   # OpenAI API key
 hf_token = ""  # Hugging Face token, if the model needs one
-if not api_key:
-    raise ValueError("Set api_key at the top of this script.")
 
 # 1) Load & split (FOAF taxonomy only: its typings and most other relations just say "is a Class")
 ontology = FOAF()

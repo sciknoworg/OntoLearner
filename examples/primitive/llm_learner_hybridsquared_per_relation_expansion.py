@@ -7,8 +7,6 @@ from ontolearner.learner.primitive import HybridAISquaredPerRelationLearner
 # Your keys (do not commit them)
 api_key = ""   # OpenAI API key
 hf_token = ""  # Hugging Face token, if the model needs one
-if not api_key:
-    raise ValueError("Set api_key at the top of this script.")
 
 # 1) Load & split (BBC Core Concepts taxonomy: several subclasses per class give expansion records)
 ontology = BBCCoreConcepts()
