@@ -333,3 +333,8 @@ fine-tuned learner's training settings (``lora_rank``, ``learning_rate``,
    from an entity to itself; ``redundant_relations={...}`` sets which relation
    makes which redundant, and ``removed_relations=[...]`` which relations
    ``remove_self_relations`` always removes.
+
+References
+----------
+
+.. [#HybridAISquared] Bhattacharya, U., de Boer, M., & Sosnovsky, S. (2026). HybridAI-Squared at LLMs4OL 2026 Task Reuse: Divide and Conquer does not help LLMs perform Ontology Learning. Open Conference Proceedings, 11. Available at: https://doi.org/10.52825/ocp.v11i.3660

@@ -212,3 +212,8 @@ set how the examples are written:
 
    print(learner.prompt_template)                  # the prompt in use
    print(learner.build_prompt("Paris is a city."))  # filled for one text, no API call
+
+References
+----------
+
+.. [#XuanJi] Jin, J. (2026). XuanJi at LLMs4OL 2026 Task Flagship: A Partial Graph-Oriented System for Taxonomy and Typing. Open Conference Proceedings, 11. Available at: https://doi.org/10.52825/ocp.v11i.3682

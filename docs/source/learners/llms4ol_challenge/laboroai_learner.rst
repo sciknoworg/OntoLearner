@@ -242,3 +242,8 @@ Learn and Predict
    ``prompt_template="..."`` (which must keep ``{context}``).
    ``learner.get_config()`` returns the current settings, and
    ``learner.build_prompt(text)`` shows the prompt for a text.
+
+References
+----------
+
+.. [#LaboroAI] Zhao, X., & Xu, J. (2026). LaboroAI at LLMs4OL 2026 Tasks Flagship and Reuse: Less is More for LLM-based Ontology Learning. Open Conference Proceedings, 11. Available at: https://doi.org/10.52825/ocp.v11i.3656

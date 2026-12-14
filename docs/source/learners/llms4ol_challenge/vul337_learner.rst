@@ -227,3 +227,8 @@ The prompts are arguments: ``system_prompt``, ``user_prompt_template``
 ``{terms}``) and ``relations``, the relations the model may use after those of
 the record's initial ontology. ``learner.expand_record(record)`` predicts one
 record.
+
+References
+----------
+
+.. [#VUL337] Deng, C., Fan, Y., Zeng, C., & Zhang, C. (2026). VUL337-OL at LLMs4OL 2026 Tasks Flagship and Reuse: Task-Native Constraints for Ontology Construction and Extension. Open Conference Proceedings, 11. Available at: https://doi.org/10.52825/ocp.v11i.3665

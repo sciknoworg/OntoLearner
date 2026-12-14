@@ -406,3 +406,8 @@ learner are arguments too (``matrix_prompt_template``,
    ``sentence-transformers/all-MiniLM-L6-v2``. The unrelated training pairs are
    sampled in Python's set order, so trained models can differ slightly between
    runs unless ``PYTHONHASHSEED`` is fixed.
+
+References
+----------
+
+.. [#ELLMo] Gray, R., Cooper, P., Nayak, E., Roche, R., Donohoe, B., Murdock, J., & Crowder, D. C. (2026). ELLMO at LLMs4OL 2026 Tasks Flagship, Reuse, and Taxonomy: Ontology Learning Across Contexts. Open Conference Proceedings, 11. Available at: https://doi.org/10.52825/ocp.v11i.3664
