@@ -11,7 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
 import copy
 import functools
 import hashlib
@@ -30,19 +29,18 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-
 import numpy as np
+from openai import OpenAI
 from sklearn.feature_extraction.text import TfidfVectorizer
 
 from ...base import PrimitiveOntologyLearner
 
-
 class VUL337FSLearner(PrimitiveOntologyLearner):
     """
-    VUL337-OL's learner for ontology construction (LLMs4OL 2026, Task A, Flagship).
+    Ontology construction with a four-step LLM pipeline.
 
     It builds the ontology of each document from ``is-a`` and ``instance-of`` triples, in four steps. Each step asks a
-    chat model behind an OpenAI-compatible API; the team used DeepSeek V4 Pro.
+    chat model behind an OpenAI-compatible API (DeepSeek V4 Pro by default).
 
     1. ``discover_endpoints``: find the passages of the text that hold evidence, and the entities the triples can use.
     2. ``propose_pairs``: build and rank (subject, parent) pairs of those entities.
@@ -66,47 +64,43 @@ class VUL337FSLearner(PrimitiveOntologyLearner):
         api_key: str = "",
         base_url: str = "https://api.deepseek.com",
         *,
-        # Model calls (all four steps)
         temperature: float = 0.0,
         thinking_type: Optional[str] = "disabled",
         max_tokens_field: str = "max_tokens",
         max_retries: int = 4,
         empty_answer_retries: int = 1,
         max_parallel_requests: int = 4,
-        # Settings of each step
         endpoint_discovery_settings: Optional[Dict[str, Any]] = None,
         pair_proposal_settings: Optional[Dict[str, Any]] = None,
         parent_selection_settings: Optional[Dict[str, Any]] = None,
         graph_revision_settings: Optional[Dict[str, Any]] = None,
-        # Prompts
         system_prompts: Optional[Dict[str, str]] = None,
-        # Running
         cache_dir: Optional[str] = None,
         show_progress: bool = True,
-        # Record fields
         construction_target: str = "primitive-ontology-triples",
     ) -> None:
         """
         Args:
-            model_id: Name of the chat model. The team used ``DeepSeek-V4-Pro``.
+            model_id: Name of the chat model.
             api_key: Key for the model's API.
             base_url: Address of the OpenAI-compatible API. Requests go to ``{base_url}/chat/completions``.
             temperature: Randomness of the answers; 0 gives the same answer every time.
-            thinking_type: Sent as ``{"thinking": {"type": ...}}`` with each request; the team turned reasoning off
-                with ``"disabled"``. ``None`` sends nothing. If the server refuses the field, the request is sent
-                again without it.
+            thinking_type: Sent as ``{"thinking": {"type": ...}}`` with each request; ``"disabled"`` turns the
+                model's reasoning off where the server supports it. ``None`` sends nothing. If the server refuses the
+                field, the request is sent again without it.
             max_tokens_field: Request field for the answer-length limit: ``"max_tokens"``, or
                 ``"max_completion_tokens"`` for newer OpenAI models.
             max_retries: How often a request is sent again after a network error, a timeout or a server error.
             empty_answer_retries: How often a request is sent again when the answer is empty.
             max_parallel_requests: How many documents are sent to the model at the same time.
             endpoint_discovery_settings: Changes to the settings of step 1, such as ``{"text_char_limit": 4000}``.
-                Settings that are not given keep the team's values, which are listed in ``__init__``.
+                Settings that are not given keep their defaults, which are listed in ``__init__``.
             pair_proposal_settings: Changes to the settings of step 2, in the same way.
             parent_selection_settings: Changes to the settings of step 3, in the same way.
             graph_revision_settings: Changes to the settings of step 4, in the same way.
             system_prompts: Changes to the instructions sent with each kind of request, by name, such as
-                ``{"graph_revision": "..."}``. Names that are not given keep the team's text, listed in ``__init__``.
+                ``{"graph_revision": "..."}``. Names that are not given keep their default text, listed in
+                ``__init__``.
             cache_dir: Folder where the model's answers are saved as JSON files, so that a repeated run does not send
                 the same request again. ``None`` keeps them in memory, for one ``predict`` call.
             show_progress: Print the progress of each step.
@@ -124,8 +118,6 @@ class VUL337FSLearner(PrimitiveOntologyLearner):
         self.max_parallel_requests = max_parallel_requests
         if max_parallel_requests < 1:
             raise ValueError("max_parallel_requests must be at least 1.")
-
-        # The team's settings of each step.
         default_endpoint_discovery_settings = {
             "method": "evidence_grounded_endpoint_discovery",
             "task_mode": "2026_entity_proxy",
@@ -388,8 +380,6 @@ class VUL337FSLearner(PrimitiveOntologyLearner):
             "diagnostic_max_actions": 40,
         }
         self.graph_revision_settings = {**default_graph_revision_settings, **(graph_revision_settings or {})}
-
-        # The team's instructions for each kind of request.
         default_system_prompts = {
             "endpoint_extraction": (
                 "You extract high-recall ontology node candidates from the current "
@@ -434,18 +424,13 @@ Return one compact JSON object only. No markdown or explanations.""",
             "graph_revision_repair": "Return strict valid JSON only. Repair or regenerate the requested object conservatively.",
         }
         self.system_prompts = {**default_system_prompts, **(system_prompts or {})}
-
         self.cache_dir = cache_dir
         self.show_progress = show_progress
         self.construction_target = construction_target
-
         self.train_data: Dict[str, List[Dict[str, Any]]] = {}
         self._context_pattern = re.compile(r"^\s*Title:\s*(?P<title>.*?)\s*\n\s*\n\s*Content:\s*\n?(?P<text>.*)$",
                                            re.DOTALL)
-        # The team's helper objects (caches, API clients, training banks ...) are plain records made by the
-        # ``_new_...`` methods below, with their methods attached.
         self._record = type("VUL337Record", (), {})
-        # The two error types of the team's code.
         self._missing_api_key_error = type("MissingApiKeyError", (RuntimeError,), {})
 
         def json_parse_error_init(error, message: str, *, content: str = "", api_calls: int = 1):
@@ -453,7 +438,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             error.content = str(content or "")
             error.content_preview = error.content[:500]
             error.api_calls = api_calls
-
         self._json_parse_error = type("JsonParseError", (ValueError,), {"__init__": json_parse_error_init})
         self._init_tables()
 
@@ -479,8 +463,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         self._construction_fit(records)
         return None
 
-    # ---------------------------------------- The four steps
-
     def discover_endpoints(self, records: List[Dict[str, Any]]) -> Dict[str, Any]:
         """
         Step 1: find the passages of each record that hold evidence, and the entities its triples can use.
@@ -489,13 +471,13 @@ Return one compact JSON object only. No markdown or explanations.""",
             records: Records with an ``"id"`` and a ``"context"`` (``"Title: ...\\n\\nContent:\\n..."``).
 
         Returns:
-            The work so far, to pass to ``propose_pairs``: the records as the team's rows (``"inputs"``), their
+            The work so far, to pass to ``propose_pairs``: the records as input rows (``"inputs"``), their
             ``"ids"``, and for each record its candidate entities (``"candidates"``), first candidate pairs
             (``"candidate_pairs"``) and evidence passages (``"evidence_windows"``).
         """
         self._check_ready()
         config = self._stage_configs()["endpoint"]
-        split = "test"  # the name the team's steps give the documents they predict
+        split = "test"
         inputs = self._plain(self._input_rows(records))
         self._stage_header("[1/4] Evidence-Grounded Endpoint Discovery", self.show_progress)
         documents = self._input_documents(inputs)
@@ -611,10 +593,8 @@ Return one compact JSON object only. No markdown or explanations.""",
         )
         return {**work, "graph": self._plain(graph)}
 
-    # ---------------------------------------- Fit and predict
-
     def _construction_fit(self, data: List[Dict[str, Any]]) -> None:
-        """Keep the training records as the team's three training tables: inputs, gold entities and gold triples."""
+        """Keep the training records as three tables: inputs, their entities and their triples."""
         if not data:
             raise ValueError(f"{type(self).__name__} needs at least one labeled training record.")
         for sample in data:
@@ -655,7 +635,7 @@ Return one compact JSON object only. No markdown or explanations.""",
             raise RuntimeError("Pass api_key (or a cache_dir with saved answers) first.")
 
     def _stage_configs(self) -> Dict[str, Dict[str, Any]]:
-        """Each step's settings together with the shared model settings, as the team's code reads them."""
+        """Each step's settings together with the shared model settings, in the form the steps read them."""
         shared = {
             "model": self.model_id,
             "api_key": self.api_key,
@@ -689,7 +669,7 @@ Return one compact JSON object only. No markdown or explanations.""",
         return "", (context or "").strip()
 
     def _input_rows(self, records: List[Dict[str, Any]]) -> List[Dict[str, str]]:
-        """Turn records into the team's input rows, ``{"id", "title", "text"}``."""
+        """Turn records into input rows, ``{"id", "title", "text"}``."""
         rows, seen = [], set()
         for sample in records:
             doc_id = str(sample.get("id") or "").strip()
@@ -712,16 +692,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             entities[str(tail)] = None
         return [label for label in entities if label.strip()]
 
-    # ---------------------------------------- The team's code
-    # Everything below is the team's code (``VUL337-OL_TaskA_Flagship``), moved into this class: each function is a
-    # private method, each module constant is set in ``_init_tables``, and each helper class is a ``_new_<name>``
-    # method that returns a plain record plus ``_<name>_<method>`` methods. Its prompts, budgets and thresholds are
-    # unchanged; the instructions of each request come from ``system_prompts``.
-
-    # =====================================================================================================================
-    # Stage file input/output helpers (pipeline_io.py)
-    # =====================================================================================================================
-    # Shared JSON and pipeline-artifact readers.
     def _safe_int(self, value, default=0) -> int:
         try:
             return int(value)
@@ -880,7 +850,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                     "retrieval_reasons": candidate.retrieval_reasons,
                 }
             )
-
         evidence_items = [
             {
                 "window_id": item.get("window_id"),
@@ -891,7 +860,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             }
             for item in windows
         ]
-
         fewshot_blocks = []
         gold_limit = int(cfg.get("fewshot_gold_entities_per_example") or 18)
         hard_limit = int(cfg.get("hard_negatives_per_example") or 12)
@@ -909,7 +877,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             if rationale_enabled:
                 block["annotation_rationales"] = self._stage3_fewshot_rationales(item, cfg)
             fewshot_blocks.append(block)
-
         rationale_rules = ""
         document_hint_section = ""
         reason_enum = (
@@ -935,7 +902,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                 "- Medium priority is a recall reserve for downstream triple extraction, "
                 "not a final strong claim.\n"
             )
-
         return (
             "Task: Evidence-aware ontology endpoint selection.\n\n"
             "You are given a document title, evidence snippets, similar train examples, "
@@ -1235,15 +1201,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             return "generic_phrase"
         return "default"
 
-    # =====================================================================================================================
-    # Stage 2: evidence-guided directed pair proposal (evidence_guided_directed_pair_proposal.py)
-    # =====================================================================================================================
-    # Evidence-guided directed-pair proposal for the Full configuration.
-    #
-    # The component converts endpoint identifiers into a bounded set of directed
-    # subject-object proposals. Rules, document evidence, train-only weak statistics,
-    # and an LLM selector determine plausible directions; predicate acceptance is
-    # deferred to subject-wise parent selection.
     def _pair_normalize_label(self, value) -> str:
         text = unicodedata.normalize("NFKC", str(value or "")).lower()
         text = re.sub(r"[^0-9a-z]+", " ", text)
@@ -1282,7 +1239,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             candidate_evidence_chars = min(candidate_evidence_chars, 50)
             rule_evidence_chars = min(rule_evidence_chars, 50)
             window_chars = min(window_chars, 220)
-
         candidates = candidates[:max_candidates]
         candidate_items = []
         for index, candidate in enumerate(candidates, start=1):
@@ -1296,7 +1252,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                     "evidence": self._pair_clip_text(candidate.get("evidence") or "", candidate_evidence_chars),
                 }
             )
-
         candidate_id_by_norm = {candidate["norm"]: index for index, candidate in enumerate(candidates, start=1)}
         rule_pairs = []
         prompt_pair_counters = Counter()
@@ -1322,7 +1277,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             )
             if len(rule_pairs) >= max_rule_pairs:
                 break
-
         evidence_windows = []
         for window in self._ranked_windows(windows, max_windows):
             evidence_windows.append(
@@ -1333,7 +1287,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                     "text": self._pair_clip_text(window.get("text") or "", window_chars),
                 }
             )
-
         title = str(document.get("title") or "")
         text = str(document.get("text") or document.get("context") or "")
         max_selected = min(
@@ -1401,7 +1354,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         )
         is_reverse = bool(features.get("reverse_reserve") or "reverse_reserve" in sources)
         is_self_alias = bool(features.get("self_alias_reserve") or "self_alias_reserve" in sources)
-
         checks = []
         if is_dynamic:
             limit = self._safe_int(config.get("llm_max_dynamic_doc_type_anchor_rule_pairs"), 35)
@@ -1455,21 +1407,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             return text
         return text[: max(0, limit - 3)].rstrip() + "..."
 
-    # =====================================================================================================================
-    # Stage 3 core and stage 4: subject-wise competitive parent selection and retrieval-calibrated graph revision (retrieval_calibrated_graph_revision.py)
-    # =====================================================================================================================
-    # Retrieval-calibrated graph revision for the Full configuration.
-    #
-    # The component audits a base graph produced by subject-wise competitive parent
-    # selection. Train-only cases calibrate annotation policy, while current document
-    # evidence, stable identifiers, and deterministic admissibility guards constrain
-    # all graph edits. The output relation inventory is limited to ``is-a`` and
-    # ``instance-of``.
-    # ---------------------------------------------------------------------------
-    # Section 2: Subject-wise competitive parent selection
-    # ---------------------------------------------------------------------------
-    # Parent-selection helpers use a parent_* prefix to distinguish them from graph
-    # revision helpers. The standalone parent-selection runner imports this block.
     def _parent_normalize_label(self, value) -> str:
         text = unicodedata.normalize("NFKC", str(value or "")).lower()
         text = re.sub(r"[^0-9a-z]+", " ", text)
@@ -2329,7 +2266,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         thinking_type = json_client.config.get("thinking_type")
         if thinking_type:
             payload["thinking"] = {"type": str(thinking_type)}
-
         api_calls = 0
         last_content = ""
         last_error: Exception | None = None
@@ -2350,7 +2286,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                 return self._parse_json_object(content), api_calls
             except ValueError as exc:
                 last_error = exc
-
         detail = str(last_error or "unknown response error")
         raise self._json_parse_error(
             f"Model returned invalid JSON after {api_calls} API call(s): {detail}",
@@ -2360,7 +2295,6 @@ Return one compact JSON object only. No markdown or explanations.""",
 
     def _post_chat_completion(self, config: dict, api_key: str, payload: dict) -> dict:
         """Send one logical request, adapting unsupported optional fields once."""
-
         last_error: urllib.error.HTTPError | None = None
         for drop_thinking, drop_json_mode in ((False, False), (True, False), (False, True), (True, True)):
             variant = dict(payload)
@@ -2418,7 +2352,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             payload = None
         if isinstance(payload, dict):
             return payload
-
         start = text.find("{")
         if start < 0:
             raise ValueError("No JSON object found")
@@ -2442,16 +2375,12 @@ Return one compact JSON object only. No markdown or explanations.""",
             elif char == "}":
                 depth -= 1
                 if depth == 0:
-                    payload = json.loads(text[start : index + 1])
+                    payload = json.loads(text[start:index + 1])
                     if not isinstance(payload, dict):
                         raise ValueError("JSON response is not an object")
                     return payload
         raise ValueError("No complete JSON object found")
 
-    # =====================================================================================================================
-    # Stage record loaders (pipeline_io.py)
-    # =====================================================================================================================
-    # Shared loaders of the stages' records, by document id.
     def _load_candidates_by_id(
         self, records: list[dict],
         ids: list[str] | None = None,
@@ -2532,10 +2461,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                 f"first missing id: {missing[0]}"
             )
 
-    # ---------------------------------------------------------------------------
-    # Section 2: Small logging and configuration helpers
-    # ---------------------------------------------------------------------------
-
     def _prompt_version(self, cfg):
         mode = str(cfg.get("pipeline_mode") or "").lower()
         if "pair_repair" in mode:
@@ -2565,10 +2490,6 @@ Return one compact JSON object only. No markdown or explanations.""",
     def _api_progress_log(self, cfg, message):
         if cfg.get("print_progress", True):
             print(message, flush=True)
-
-    # ---------------------------------------------------------------------------
-    # Section 3: In-memory endpoint and evidence records
-    # ---------------------------------------------------------------------------
 
     def _new_candidate(
         self, label,
@@ -2640,10 +2561,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         evidence_window.profile = str(profile or "default")
         return evidence_window
 
-    # ---------------------------------------------------------------------------
-    # Section 4: Public predictor entry point
-    # ---------------------------------------------------------------------------
-
     def _predict(self, examples, config=None, train=None):
         cfg = dict(self.endpoint_discovery_settings)
         if isinstance(config, dict):
@@ -2653,18 +2570,14 @@ Return one compact JSON object only. No markdown or explanations.""",
         split = self._infer_split(examples)
         self._format_cache_paths(cfg, split)
         api_key = cfg.get("api_key")
-
         stage2_cache = self._new_json_cache(cfg.get("stage2_cache_path"), autosave=False)
         stage3_cache = self._new_json_cache(cfg.get("stage3_cache_path"), autosave=False)
-
         train = train or {}
         fewshot_bank = self._fewshot_bank_from_rows(train.get("input"), train.get("entities"))
         canonical_bank = self._canonical_label_bank_from_rows(train.get("entities"), train.get("triples"))
         pair_bank = self._pair_bank_from_rows(train.get("triples"))
-
         stage2 = self._new_stage2_aligner(cfg, api_key, stage2_cache, fewshot_bank, canonical_bank)
         stage3 = self._new_stage3_selector(cfg, api_key, stage3_cache, fewshot_bank, pair_bank)
-
         outputs = []
         for example_index, example in enumerate(examples, start=1):
             dataset_key = str(example.get("dataset_key") or f"dataset_{example_index}")
@@ -2674,19 +2587,12 @@ Return one compact JSON object only. No markdown or explanations.""",
                 f"[endpoint-discovery] dataset={dataset_key} docs={len(documents)} "
                 f"stages=evidence+alignment+selection model={cfg.get('model')}",
             )
-
             doc_results = stage2.run(documents)
             doc_results = stage3.run(documents, doc_results)
-
             outputs.append(self._aggregate_dataset_prediction(doc_results))
-
         stage2_cache.save()
         stage3_cache.save()
         return outputs
-
-    # ---------------------------------------------------------------------------
-    # Section 5: Pipeline stages
-    # ---------------------------------------------------------------------------
 
     def _new_stage1_extractor(self, cfg, api_key, cache, fewshot_bank):
         stage1_extractor = self._record()
@@ -2718,12 +2624,10 @@ Return one compact JSON object only. No markdown or explanations.""",
             title + "\n" + text_limited,
             int(cfg.get("top_k_fewshot_examples") or 3),
         )
-
         api_calls = 0
         cache_hits = 0
         llm_candidates = []
         window_candidates = []
-
         if cfg.get("enable_llm_candidate_ner", True):
             try:
                 self._api_progress_log(cfg, f"[{self._log_prefix(cfg)}][llm_ner] doc_id={doc_id} start")
@@ -2746,7 +2650,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                     f"[{self._log_prefix(cfg)}][llm_ner] doc_id={doc_id} failed "
                     f"error={type(exc).__name__}",
                 )
-
         if cfg.get("enable_llm_window_candidate_ner", False):
             try:
                 window_candidates, window_stats = self._llm_window_candidate_ner(
@@ -2760,13 +2663,11 @@ Return one compact JSON object only. No markdown or explanations.""",
                 cache_hits += int(window_stats.get("cache_hits") or 0)
             except (RuntimeError, ValueError, OSError):
                 pass
-
         max_window_candidates = int(cfg.get("max_window_candidates_per_doc") or 120)
         if max_window_candidates >= 0:
             window_candidates = self._rank_stage1_candidates(
                 self._merge_candidates(window_candidates), cfg
             )[:max_window_candidates]
-
         merged = self._merge_candidates(local_candidates + llm_candidates + window_candidates)
         self._align_candidates_to_train_labels(merged, stage1_extractor.fewshot_bank)
         ranked = self._rank_stage1_candidates(merged, cfg)
@@ -2778,7 +2679,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         candidate_layer = ranked[:output_limit]
         for candidate in candidate_layer:
             candidate.score = round(float(candidate.score or 0.0), 4)
-
         return {
             "doc_id": doc_id,
             "accepted": accepted,
@@ -2957,10 +2857,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         merged["candidate_pairs"] = pair_records
         return merged
 
-    # ---------------------------------------------------------------------------
-    # Section 6: Shared stage execution and aggregation helpers
-    # ---------------------------------------------------------------------------
-
     def _run_parallel_documents(self, documents, cfg, worker):
         if not documents:
             return []
@@ -2977,7 +2873,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             doc_id = str(document.get("record_id") or document.get("id") or "")
             self._progress_log(cfg, f"[{self._log_prefix(cfg)}] doc {index + 1}/{len(documents)} start id={doc_id}")
             return worker(document, cfg)
-
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             future_map = {executor.submit(run_one, index, document): index for index, document in enumerate(documents)}
             completed = 0
@@ -3020,7 +2915,7 @@ Return one compact JSON object only. No markdown or explanations.""",
         batch_size = max(1, int(cfg.get("stage3_selector_batch_size") or 40))
         if selector_input:
             for start in range(0, len(selector_input), batch_size):
-                batch = selector_input[start : start + batch_size]
+                batch = selector_input[start:start + batch_size]
                 try:
                     response, source, calls = self._llm_stage3_selector(
                         document=document,
@@ -3071,10 +2966,8 @@ Return one compact JSON object only. No markdown or explanations.""",
             for pair in result.get("candidate_pairs") or []:
                 if isinstance(pair, dict):
                     candidate_pairs.append(pair)
-
             for rank, candidate in enumerate(result.get("candidates") or [], start=1):
                 candidate_entities.append(self._candidate_record(doc_id, rank, candidate))
-
             for window in result.get("windows") or []:
                 evidence_windows.append(self._window_record(doc_id, window))
         return {
@@ -3201,16 +3094,11 @@ Return one compact JSON object only. No markdown or explanations.""",
             if isinstance(value, str):
                 cfg[key] = value.format(split=split)
 
-    # ---------------------------------------------------------------------------
-    # Section 7: Evidence windows and local candidate generation
-    # ---------------------------------------------------------------------------
-
     def _dense_window_signal_score(self, sentence):
         text = str(sentence or "")
         tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9_./'-]*", text)
         reasons = []
         score = 0
-
         list_parts = [
             part.strip()
             for part in re.split(r",|;|\band\b|\bor\b", text, flags=re.I)
@@ -3219,7 +3107,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         if len(list_parts) >= 4:
             score += min(6, len(list_parts) - 1)
             reasons.append("long_enumeration")
-
         rare_tokens = []
         for token in tokens:
             lower = token.lower().strip(".")
@@ -3238,12 +3125,10 @@ Return one compact JSON object only. No markdown or explanations.""",
         if rare_tokens:
             score += min(8, len(set(rare_tokens)))
             reasons.append("rare_tokens")
-
         parentheticals = re.findall(r"\([^)]{2,60}\)", text)
         if parentheticals:
             score += min(4, len(parentheticals) * 2)
             reasons.append("parenthetical_labels")
-
         format_hits = re.findall(
             r"\b[A-Za-z][A-Za-z0-9_-]+\.(?:ttl|rdf)\b|\b(?:[A-Z]\.){1,8}[A-Z0-9]+(?:\.[A-Z0-9]+)*\b",
             text,
@@ -3251,7 +3136,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         if format_hits:
             score += min(6, len(set(format_hits)) * 3)
             reasons.append("format_tokens")
-
         long_alpha = [
             token
             for token in tokens
@@ -3263,7 +3147,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         if len(set(long_alpha)) >= 4:
             score += min(5, len(set(long_alpha)) // 2)
             reasons.append("technical_token_density")
-
         return score, reasons
 
     def _dense_window_type(self, sentence, reasons):
@@ -3423,8 +3306,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         clean = re.sub(r"\s+", " ", str(text or "")).strip()
         if not clean:
             return []
-
-        # Explicit file/code labels and parenthetical labels.
         for match in re.finditer(r"\b[A-Za-z][A-Za-z0-9_-]+\.(?:ttl|rdf)\b", clean):
             values.add(match.group(0))
         for match in re.finditer(r"\b(?:[A-Z]\.){1,8}[A-Z0-9]+(?:\.[A-Z0-9]+)*\b", clean):
@@ -3433,8 +3314,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             values.add(match.group(0))
         for match in re.finditer(r"\b[A-Za-z][A-Za-z0-9 /_-]{2,80}\([^)]{2,45}\)", clean):
             values.add(match.group(0).strip())
-
-        # Enumerated spans after cues are often official endpoints.
         enum_match = re.search(r"\b(?:including|such as|include|includes)\b(.+)", clean, re.I)
         if enum_match:
             tail = re.split(r"[.;:]", enum_match.group(1), maxsplit=1)[0]
@@ -3442,16 +3321,13 @@ Return one compact JSON object only. No markdown or explanations.""",
                 label = self._clean_label(part)
                 if self._is_plausible_label(label):
                     values.add(label)
-
-        # Cue-based subject/object snippets.
         cue_match = self._cue_re.search(clean)
         if cue_match:
             left = clean[: cue_match.start()]
-            right = clean[cue_match.end() :]
+            right = clean[cue_match.end():]
             for span in (left[-110:], right[:140]):
                 for label in self._nounish_ngrams(span, max_n=6):
                     values.add(label)
-
         for label in self._nounish_ngrams(clean, max_n=5):
             values.add(label)
         return values.items()
@@ -3496,7 +3372,7 @@ Return one compact JSON object only. No markdown or explanations.""",
         labels = self._new_ordered_labels()
         for n in range(min(max_n, len(tokens)), 0, -1):
             for i in range(0, len(tokens) - n + 1):
-                chunk = tokens[i : i + n]
+                chunk = tokens[i:i + n]
                 if chunk[0].lower() in self._stopwords or chunk[-1].lower() in self._stopwords:
                     continue
                 label = self._clean_label(" ".join(chunk))
@@ -3625,10 +3501,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         title_words = {"overview", "advances", "classification", "documentation", "introduction", "systems"}
         return bool(set(tokens) & title_words)
 
-    # ---------------------------------------------------------------------------
-    # Section 8: LLM candidate extraction and Stage 3 selection prompts
-    # ---------------------------------------------------------------------------
-
     def _llm_candidate_ner(self, document, text, windows, retrieved_examples, cfg, api_key, cache):
         doc_id = str(document.get("record_id") or document.get("id") or "")
         prompt = self._build_candidate_ner_prompt(document, text, windows, retrieved_examples, cfg)
@@ -3728,7 +3600,7 @@ Return one compact JSON object only. No markdown or explanations.""",
         selected_windows = list(windows)[:max_windows]
         total_batches = (len(selected_windows) + batch_size - 1) // batch_size if selected_windows else 0
         for start in range(0, len(selected_windows), batch_size):
-            batch = selected_windows[start : start + batch_size]
+            batch = selected_windows[start:start + batch_size]
             if not batch:
                 continue
             batch_index = start // batch_size + 1
@@ -3930,7 +3802,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         base = list(candidates[: max(pool_limit, output_limit)])
         if len(base) <= terms_budget or max_repairs <= 0:
             return base[:output_limit], [], self._empty_pair_repair_stats()
-
         top = base[:terms_budget]
         protected = top[:protected_top_k]
         repair_zone = top[protected_top_k:terms_budget]
@@ -3940,7 +3811,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         rejected_count = 0
         reason_counts = {}
         pair_records = []
-
         for missing in repair_pool:
             if missing.norm() in top_norms:
                 continue
@@ -3990,7 +3860,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             else:
                 rejected_count += 1
                 reason_counts["below_min_repair_score"] = reason_counts.get("below_min_repair_score", 0) + 1
-
         repair_options.sort(
             key=lambda item: (
                 -item["score"],
@@ -4018,7 +3887,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                 reason_counts[reason] = reason_counts.get(reason, 0) + 1
             if len(accepted_repairs) >= max_repairs:
                 break
-
         eviction_count = min(len(accepted_repairs), repair_zone_size, len(repair_zone))
         evicted = self._select_pair_repair_evictions(repair_zone, eviction_count)
         evicted_norms = {candidate.norm() for candidate in evicted}
@@ -4036,11 +3904,9 @@ Return one compact JSON object only. No markdown or explanations.""",
         final_norms = {candidate.norm() for candidate in final_top}
         final = final_top + [candidate for candidate in base if candidate.norm() not in final_norms]
         final = final[:output_limit]
-
         pair_records.sort(key=lambda item: (-float(item.get("score") or 0.0), item["subject"], item["object"]))
         for rank, item in enumerate(pair_records[:600], start=1):
             item["rank"] = rank
-
         stats = {
             "pair_preserving_repair_enabled": True,
             "pair_repair_candidate_count": len(repair_options),
@@ -4155,19 +4021,16 @@ Return one compact JSON object only. No markdown or explanations.""",
             score += 0.75
             reasons.append("enumeration")
             features["enumeration"] = True
-
         shape_score, shape_reason, shape_direction = self._parent_child_shape_score(anchor, missing)
         if shape_score:
             score += shape_score
             reasons.append(shape_reason)
             features[shape_reason] = True
             direction = shape_direction
-
         bank_score, bank_reasons, bank_features = pair_bank.score(anchor, missing)
         score += bank_score
         reasons.extend(bank_reasons)
         features.update(bank_features)
-
         if missing.selector_reason == "parent_endpoint_for_list":
             score += 1.25
             reasons.append("stage3_parent_endpoint_hint")
@@ -4284,7 +4147,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         base = list(candidates)
         if len(base) <= terms_budget or protected_top_k >= terms_budget or max_promotions <= 0:
             return base, self._empty_stage3_recall_reserve_stats()
-
         zone = base[protected_top_k:terms_budget]
         pool = base[terms_budget:pool_end]
         options = []
@@ -4295,7 +4157,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         options.sort(key=lambda item: (-item[0], item[1], item[2]))
         if not options:
             return base, self._empty_stage3_recall_reserve_stats(candidate_count=0)
-
         evictions = self._select_stage3_recall_reserve_evictions(zone, min(max_promotions, len(options), len(zone)))
         eviction_norms = {candidate.norm() for candidate in evictions}
         promoted = []
@@ -4313,7 +4174,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             promoted.append(candidate)
             if len(promoted) >= len(evictions):
                 break
-
         promoted_norms = {candidate.norm() for candidate in promoted}
         final_top = (
             base[:protected_top_k]
@@ -4362,7 +4222,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             return -8.0, ["unsupported_title_fragment"]
         if self._is_fragment_like_label(candidate) and "canonical_verified" not in sources:
             return -6.0, ["fragment_like"]
-
         score = 0.0
         if "canonical_verified" in sources or candidate.canonical_verification_decision in {"local_accept", "accept"}:
             score += 2.2
@@ -4495,8 +4354,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         if not isinstance(response, dict):
             return selected, rejected
         by_id = {index: candidate for index, candidate in enumerate(candidates, start=1)}
-        # Candidate IDs in the prompt may be globally offset, so also accept direct
-        # rank-based lookup by matching labels when an ID is outside the local batch.
         for item in response.get("selected") or response.get("accepted") or []:
             if not isinstance(item, dict):
                 continue
@@ -4556,7 +4413,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             rank = self._safe_int(getattr(candidate, "stage2_rank", 10**9), 10**9)
             scored.append((score, rank, norm, candidate, priority, reason))
         scored.sort(key=lambda item: (-item[0], item[1], item[2]))
-
         high_budget = int(cfg.get("deterministic_stage3_high_budget") or 45)
         medium_budget = int(cfg.get("deterministic_stage3_medium_budget") or 35)
         high_count = 0
@@ -4600,7 +4456,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             "rare_token_dense",
         }
         local_only = self._candidate_sources_are_local_only(sources)
-
         if self._is_unsupported_title_fragment(candidate):
             return 0.05, "reject", "document_title"
         if self._is_fragment_like_label(candidate) and not canonical:
@@ -4609,7 +4464,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             return 0.12, "reject", "descriptive_fragment"
         if norm in self._weak_labels and not canonical and not self._candidate_has_relation_cue(candidate):
             return 0.25, "medium", "recall_reserve"
-
         score = float(candidate.score or candidate.confidence or 0.0)
         priority = "medium"
         reason = "recall_reserve"
@@ -4651,7 +4505,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             score -= 0.18
         if "title" in sources and not llm_supported and not canonical:
             score -= 0.25
-
         if score >= 0.82 and (canonical or llm_supported or structural):
             priority = "high"
         elif score >= 0.55:
@@ -4692,10 +4545,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         ranked.sort(key=lambda item: item[:-1])
         return [item[-1] for item in ranked]
 
-    # ---------------------------------------------------------------------------
-    # Section 9: Train-only canonical alignment
-    # ---------------------------------------------------------------------------
-
     def _align_candidates_to_train_labels(self, candidates, bank):
         for candidate in candidates:
             canonical = bank.canonical_for(candidate.canonical_label or candidate.label)
@@ -4715,14 +4564,12 @@ Return one compact JSON object only. No markdown or explanations.""",
         }
         if not surface_candidates or not canonical_bank.records:
             return [], stats
-
         top_k = int(cfg.get("canonical_labels_per_surface") or 5)
         min_score = float(cfg.get("canonical_retrieval_min_score") or 0.42)
         pair_limit = int(cfg.get("canonical_candidate_limit_per_doc") or 180)
         accepted = []
         verification_pairs = []
         seen_pairs = set()
-
         for surface in surface_candidates:
             if len(verification_pairs) + len(accepted) >= pair_limit:
                 break
@@ -4756,7 +4603,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             f"retrieved={stats['canonical_retrieval_candidate_count']} "
             f"local_verified={len(accepted)} verifier_pairs={len(verification_pairs)}",
         )
-
         if (
             cfg.get("enable_canonical_evidence_verification", True)
             and verification_pairs
@@ -4765,7 +4611,7 @@ Return one compact JSON object only. No markdown or explanations.""",
             threshold = float(cfg.get("canonical_verification_accept_threshold") or 0.62)
             total_batches = (len(verification_pairs) + batch_size - 1) // batch_size
             for start in range(0, len(verification_pairs), batch_size):
-                batch = verification_pairs[start : start + batch_size]
+                batch = verification_pairs[start:start + batch_size]
                 batch_index = start // batch_size + 1
                 try:
                     self._api_progress_log(
@@ -4808,7 +4654,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                     )
         else:
             stats["canonical_rejected_count"] += len(verification_pairs)
-
         return accepted, stats
 
     def _local_canonical_accept_decision(self, surface_label, match, cfg=None):
@@ -4953,10 +4798,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         clone.stage3_priority = str(getattr(candidate, "stage3_priority", ""))
         return clone
 
-    # ---------------------------------------------------------------------------
-    # Section 10: Train-only retrieval banks
-    # ---------------------------------------------------------------------------
-
     def _new_canonical_label_bank(self, records, variant_index, token_index):
         canonical_label_bank = self._record()
         canonical_label_bank.retrieve = functools.partial(self._canonical_label_bank_retrieve, canonical_label_bank)
@@ -4979,7 +4820,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             for doc_id, labels in self._triple_endpoints_by_id(triple_rows).items():
                 for label in labels:
                     self._add_label_record(labels_by_norm, label, doc_id, "triple_endpoint")
-
         records = list(labels_by_norm.values())
         variant_index = {}
         token_index = {}
@@ -5058,7 +4898,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         elif surface_norm in record["variants"]:
             score += 0.66
             reasons.append("variant_exact")
-
         if surface_tokens and record["tokens"]:
             overlap = len(surface_tokens & record["tokens"])
             union = len(surface_tokens | record["tokens"])
@@ -5067,7 +4906,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             score += 0.34 * containment + 0.22 * jaccard
             if containment >= 0.75:
                 reasons.append("token_containment")
-
             surface_contains_canonical = self._phrase_contains(surface_norm, record["norm"])
             canonical_contains_surface = self._phrase_contains(record["norm"], surface_norm)
             if surface_contains_canonical and surface_norm != record["norm"]:
@@ -5078,19 +4916,15 @@ Return one compact JSON object only. No markdown or explanations.""",
                 score += 0.20
                 reasons.append("surface_head_in_canonical")
                 reasons.append("candidate_missing_context")
-
         if self._file_extension_variant_match(label, record["label"]):
             score += 0.28
             reasons.append("file_extension_variant")
-
         if self._underscore_space_variant_match(label, record["label"]):
             score += 0.16
             reasons.append("underscore_space_variant")
-
         if self._parenthetical_overlap(label, record["label"]):
             score += 0.14
             reasons.append("parenthetical_overlap")
-
         if self._compact_alnum(label) and self._compact_alnum(label) == self._compact_alnum(record["label"]):
             if surface_norm != record["norm"]:
                 score += 0.55
@@ -5098,14 +4932,12 @@ Return one compact JSON object only. No markdown or explanations.""",
             else:
                 score += 0.16
             reasons.append("punctuation_sensitive_match")
-
         surface_chars = self._char_ngrams(surface_norm)
         if surface_chars and record["char_ngrams"]:
             dice = 2 * len(surface_chars & record["char_ngrams"]) / max(1, len(surface_chars) + len(record["char_ngrams"]))
             score += 0.18 * dice
             if dice >= 0.74:
                 reasons.append("char_ngram")
-
         if profile and profile == record["profile"]:
             score += 0.08
             reasons.append("profile_match")
@@ -5119,7 +4951,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         ):
             score += 0.08
             reasons.append("controlled_vocab_match")
-
         return min(score, 1.0), reasons
 
     def _compact_alnum(self, label):
@@ -5156,7 +4987,7 @@ Return one compact JSON object only. No markdown or explanations.""",
         text = re.sub(r"\s+", " ", str(norm or "").strip())
         if len(text) <= n:
             return {text} if text else set()
-        return {text[index : index + n] for index in range(0, len(text) - n + 1)}
+        return {text[index:index + n] for index in range(0, len(text) - n + 1)}
 
     def _new_fewshot_bank(self, examples, canonical_map, idf):
         fewshot_bank = self._record()
@@ -5381,10 +5212,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         dot = sum(value * b.get(key, 0.0) for key, value in a.items())
         return dot / (a_norm * b_norm)
 
-    # ---------------------------------------------------------------------------
-    # Section 11: LLM JSON client
-    # ---------------------------------------------------------------------------
-
     def _new_endpoint_client(self, cfg: dict, api_key: str | None):
         endpoint_client = self._new_json_client(
             cfg,
@@ -5444,12 +5271,10 @@ Return one compact JSON object only. No markdown or explanations.""",
         if tail:
             spans.append((start, len(text), tail))
         if len(spans) <= 1:
-            # Some 2026 texts intentionally remove spaces/punctuation.  Keep a few
-            # chunks so local evidence still exists when sentence splitting fails.
             spans = []
             chunk_size = 900
             for chunk_start in range(0, len(text), chunk_size):
-                chunk = text[chunk_start : chunk_start + chunk_size].strip()
+                chunk = text[chunk_start:chunk_start + chunk_size].strip()
                 if chunk:
                     spans.append((chunk_start, chunk_start + len(chunk), chunk))
         return spans
@@ -5468,10 +5293,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             if split:
                 return str(split)
         return "dev"
-
-    # ---------------------------------------------------------------------------
-    # Section 12: Input documents and candidate-layer records
-    # ---------------------------------------------------------------------------
 
     def _input_documents(self, rows: list[dict]) -> list[dict]:
         documents = []
@@ -5508,7 +5329,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         id_set = set(ids)
         by_doc = {record_id: [] for record_id in ids}
         seen = {record_id: set() for record_id in ids}
-
         for prediction in raw_predictions:
             for item in prediction.get("candidate_entities", []) or []:
                 if not isinstance(item, dict):
@@ -5552,7 +5372,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                         "retrieval_reasons": item.get("retrieval_reasons") or [],
                     }
                 )
-
         return [
             {
                 "id": record_id,
@@ -5578,7 +5397,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         id_set = set(ids)
         by_doc = {record_id: [] for record_id in ids}
         seen = {record_id: set() for record_id in ids}
-
         for prediction in raw_predictions:
             for item in prediction.get("candidate_pairs", []) or []:
                 if not isinstance(item, dict):
@@ -5607,7 +5425,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                         "score_reasons": item.get("score_reasons") or [],
                     }
                 )
-
         return [
             {
                 "id": record_id,
@@ -5634,7 +5451,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         id_set = set(ids)
         by_doc = {record_id: [] for record_id in ids}
         seen = {record_id: set() for record_id in ids}
-
         for prediction in raw_predictions:
             for item in prediction.get("evidence_windows", []) or []:
                 if not isinstance(item, dict):
@@ -5659,7 +5475,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                         "profile": item.get("profile"),
                     }
                 )
-
         return [
             {
                 "id": record_id,
@@ -5680,15 +5495,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             for record_id in ids
         ]
 
-    # =====================================================================================================================
-    # Stage 2: evidence-guided directed pair proposal (evidence_guided_directed_pair_proposal.py)
-    # =====================================================================================================================
-    # Evidence-guided directed-pair proposal for the Full configuration.
-    #
-    # The component converts endpoint identifiers into a bounded set of directed
-    # subject-object proposals. Rules, document evidence, train-only weak statistics,
-    # and an LLM selector determine plausible directions; predicate acceptance is
-    # deferred to subject-wise parent selection.
     def _load_existing_pairs_by_id(self, records: list[dict], ids: list[str] | None = None) -> dict[str, list[dict]]:
         wanted = set(ids or [])
         by_id: dict[str, list[dict]] = {}
@@ -5707,10 +5513,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         if missing:
             raise ValueError(f"Candidate-pair records are missing {len(missing)} processed ids; first missing id: {missing[0]}")
         return by_id
-
-    # ---------------------------------------------------------------------------
-    # Section 1: LLM JSON client and cache keys
-    # ---------------------------------------------------------------------------
 
     def _new_pair_client(self, config: dict):
         pair_client = self._new_json_client(config, purpose="Directed pair proposal")
@@ -5754,7 +5556,7 @@ Return one compact JSON object only. No markdown or explanations.""",
             return False
         if len(parent_tokens) >= len(child_tokens):
             return False
-        return child_tokens[-len(parent_tokens) :] == parent_tokens
+        return child_tokens[-len(parent_tokens):] == parent_tokens
 
     def _token_containment(self, child, parent) -> bool:
         child_tokens = set(self._label_tokens(child))
@@ -5810,10 +5612,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         if n <= 5:
             return 0.10
         return -0.20
-
-    # ---------------------------------------------------------------------------
-    # Section 3: Train-only weak pair pattern bank
-    # ---------------------------------------------------------------------------
 
     def _pair_profile_for_label(self, label) -> str:
         text = str(label or "").lower()
@@ -5876,7 +5674,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         config: dict,
     ) -> dict[str, list[dict]]:
         """Inject conservative downstream-only parent anchors and file aliases."""
-
         updated = {}
         for doc_id in ids:
             original = [dict(item) for item in candidates_by_id.get(doc_id, [])]
@@ -5892,13 +5689,11 @@ Return one compact JSON object only. No markdown or explanations.""",
         next_rank = min([self._safe_int(item.get("rank"), 10**6) for item in candidates] or [1000]) - 1
         if next_rank <= -1000:
             next_rank = 0
-
         injected = [dict(item) for item in candidates]
         document_file_cues = bool(self._file_suffix_re.search(text))
         document_cue = bool(self._document_cue_re.search(text)) or document_file_cues
         product_service_cue = bool(self._product_service_cue_re.search(title))
         system_cue = bool(self._system_cue_re.search(title))
-
         if document_cue and "document" in self._configured_parent_anchors(config):
             added = self._add_anchor_candidate(
                 injected,
@@ -5911,7 +5706,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             )
             if added:
                 next_rank -= 1
-
         if product_service_cue and "product or service" in self._configured_parent_anchors(config):
             added = self._add_anchor_candidate(
                 injected,
@@ -5924,7 +5718,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             )
             if added:
                 next_rank -= 1
-
         if system_cue and "system" in self._configured_parent_anchors(config):
             added = self._add_anchor_candidate(
                 injected,
@@ -5937,7 +5730,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             )
             if added:
                 next_rank -= 1
-
         alias_limit = self._safe_int(config.get("max_file_alias_candidates_per_doc"), 80)
         if alias_limit > 0 and (document_cue or product_service_cue):
             aliases = self._build_file_alias_candidates(doc_id, candidates, document, config)
@@ -5951,7 +5743,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                 existing_norms.add(norm)
                 injected.append(alias)
                 alias_count += 1
-
         return injected
 
     def _configured_parent_anchors(self, config: dict) -> set[str]:
@@ -6097,7 +5888,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                         "pair_count": len(record.get("pairs") or []),
                     }
                 )
-
         return self._augment_pairs_with_llm(
             records=records,
             candidates_by_id=candidates_by_id,
@@ -6746,7 +6536,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         if self._is_fragment_like(subject["canonical_label"]):
             return False
         subject_tokens = self._label_tokens(subject["canonical_label"])
-        anchor_tokens = self._label_tokens(anchor["canonical_label"])  # noqa: F841
         if not subject_tokens or len(subject_tokens) > self._safe_int(config.get("dynamic_type_anchor_max_subject_tokens"), 12):
             return False
         has_lexical_support = (
@@ -6951,16 +6740,13 @@ Return one compact JSON object only. No markdown or explanations.""",
         progress_callback: Callable[[dict], None] | None = None,
     ) -> list[dict]:
         """Use the LLM to select high-value rule pairs and add missing candidate-id pairs."""
-
         cache_path = self._format_cache_path(str(config.get("llm_pair_cache_path") or ""), split)
         cache = self._new_json_cache(cache_path)
         client = self._new_pair_client(config)
         max_workers = max(1, self._safe_int(config.get("max_parallel_requests"), 1))
         if len(records) <= 1:
             max_workers = 1
-
         results_by_id: dict[str, Any] = {}
-
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {
                 executor.submit(
@@ -6994,7 +6780,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                             "failure_reason": (result.record.get("metadata") or {}).get("llm_failure_reason"),
                         }
                     )
-
         return [results_by_id.get(str(record.get("id") or ""), self._new_llm_doc_result("", record, Counter())).record for record in records]
 
     def _augment_one_doc(
@@ -7012,7 +6797,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         if len(prepared_candidates) < 2:
             stats = Counter({"fallback_rule_only_count": 1})
             return self._new_llm_doc_result(doc_id, record, stats)
-
         stats = Counter()
         prompt_bundle = self._build_prompt_bundle(
             doc_id=doc_id,
@@ -7042,7 +6826,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         except (RuntimeError, ValueError, OSError) as exc:
             stats.update({"failure_count": 1, "fallback_rule_only_count": 1})
             return self._new_llm_doc_result(doc_id, self._mark_fallback(record, f"{type(exc).__name__}: {exc}"), stats)
-
         merged, merge_stats = self._merge_llm_response(
             record=record,
             response=response,
@@ -7070,7 +6853,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         response = self._load_cached_response(doc_id, prompt_bundle, config, cache, stats, "primary")
         if response is not None:
             return response, prompt_bundle
-
         try:
             response = self._call_and_cache_response(
                 doc_id=doc_id,
@@ -7092,7 +6874,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                 return repaired, prompt_bundle
             if not retry_on_parse_error:
                 raise
-
         retry_bundle = self._build_prompt_bundle(
             doc_id=doc_id,
             record=record,
@@ -7105,7 +6886,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         retry_response = self._load_cached_response(doc_id, retry_bundle, config, cache, stats, "retry")
         if retry_response is not None:
             return retry_response, retry_bundle
-
         stats["llm_retry_count"] += 1
         try:
             retry_response = self._call_and_cache_response(
@@ -7181,7 +6961,6 @@ Return one compact JSON object only. No markdown or explanations.""",
 
     def _repair_partial_pair_response(self, text: str) -> dict | None:
         """Recover complete arrays from a truncated pair-constructor response."""
-
         repaired: dict[str, list] = {}
         selected = self._extract_json_array_for_key(text, "selected_rule_pair_ids")
         if isinstance(selected, list):
@@ -7204,7 +6983,7 @@ Return one compact JSON object only. No markdown or explanations.""",
         if end < 0:
             return None
         try:
-            payload = json.loads(text[start : end + 1])
+            payload = json.loads(text[start:end + 1])
         except json.JSONDecodeError:
             return None
         return payload if isinstance(payload, list) else None
@@ -7246,14 +7025,12 @@ Return one compact JSON object only. No markdown or explanations.""",
             fallback = self._mark_fallback(record, "LLM response was not a JSON object.")
             stats.update({"failure_count": 1, "fallback_rule_only_count": 1})
             return fallback, stats
-
         candidate_by_id = {index: candidate for index, candidate in enumerate(candidates, start=1)}
         rule_item_by_id = {self._safe_int(item.get("id"), -1): item for item in rule_pair_prompt_items}
         pairs = [dict(pair) for pair in record.get("pairs") or []]
         for pair in pairs:
             pair["features"] = dict(pair.get("features") or {})
             pair["sources"] = list(pair.get("sources") or [])
-
         selected_ids = self._parse_selected_rule_pair_ids(response.get("selected_rule_pair_ids") or response.get("selected_pairs"))
         max_selected_ids = self._safe_int(config.get("max_selected_rule_pairs_for_llm"), len(rule_pair_prompt_items))
         if max_selected_ids > 0:
@@ -7272,7 +7049,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             pair["llm_selected"] = True
             pair["score"] = round(self._safe_float(pair.get("score"), 0.0) + 5.0, 4)
             stats["llm_selected_pair_count"] += 1
-
         existing = {(self._pair_normalize_label(pair.get("subject")), self._pair_normalize_label(pair.get("object"))): pair for pair in pairs}
         max_new_pairs = self._safe_int(config.get("max_llm_pairs_per_doc"), 80)
         for item in self._parse_new_pairs(response.get("new_pairs") or response.get("added_pairs") or []):
@@ -7321,10 +7097,8 @@ Return one compact JSON object only. No markdown or explanations.""",
             pairs.append(pair)
             existing[key] = pair
             stats["llm_added_pair_count"] += 1
-
         self._add_self_alias_reserve_pairs(pairs, candidates, config)
         self._add_reverse_reserve_pairs(pairs, candidates, config)
-
         max_pairs = self._safe_int(config.get("max_pairs_per_doc"), 220)
         pairs = sorted(pairs, key=self._llm_rank_key)
         if max_pairs > 0:
@@ -7333,7 +7107,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             pair["rank"] = rank
             pair["features"] = {key: bool(value) for key, value in sorted((pair.get("features") or {}).items())}
             pair["sources"] = sorted(set(pair.get("sources") or []))
-
         merged = dict(record)
         metadata = dict(record.get("metadata") or {})
         metadata["llm_pair_constructor"] = True
@@ -7404,7 +7177,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             if subject is None or object_candidate is None:
                 continue
             proposals.append((self._llm_reverse_reserve_priority(pair), pair, subject, object_candidate))
-
         added = 0
         for _priority, source_pair, subject, object_candidate in sorted(proposals, key=lambda item: item[0]):
             if added >= limit:
@@ -7576,10 +7348,6 @@ Return one compact JSON object only. No markdown or explanations.""",
     def _clamp(self, value: float, low: float, high: float) -> float:
         return min(high, max(low, value))
 
-    # ---------------------------------------------------------------------------
-    # Section 7: Progress lines
-    # ---------------------------------------------------------------------------
-
     def _pair_print_progress(self, event: dict) -> None:
         phase = str(event.get("phase") or "")
         index = int(event.get("index") or 0)
@@ -7609,23 +7377,12 @@ Return one compact JSON object only. No markdown or explanations.""",
                 flush=True,
             )
 
-    # =====================================================================================================================
-    # Stage 3 core and stage 4: subject-wise competitive parent selection and retrieval-calibrated graph revision (retrieval_calibrated_graph_revision.py)
-    # =====================================================================================================================
-    # Retrieval-calibrated graph revision for the Full configuration.
-    #
-    # The component audits a base graph produced by subject-wise competitive parent
-    # selection. Train-only cases calibrate annotation policy, while current document
-    # evidence, stable identifiers, and deterministic admissibility guards constrain
-    # all graph edits. The output relation inventory is limited to ``is-a`` and
-    # ``instance-of``.
     def _new_graph_client(self, config: dict):
         graph_client = self._new_json_client(config, purpose="Ontology induction")
         return graph_client
 
     def _parent_load_train_examples(self, rows: list[dict], config: dict) -> list[dict]:
-        """Load compact positive examples from train gold only."""
-
+        """Load compact positive examples from the triples of the training records only."""
         per_predicate = max(0, self._safe_int(config.get("few_shot_examples_per_predicate"), 8))
         if per_predicate == 0:
             return []
@@ -7710,16 +7467,13 @@ Return one compact JSON object only. No markdown or explanations.""",
         progress_callback: Callable[[dict], None] | None = None,
     ) -> list[dict]:
         """Validate directed pair proposals and assemble a base graph."""
-
         cache_path = self._parent_format_cache_path(str(config.get("parent_selection_cache_path") or ""), split)
         cache = self._new_json_cache(cache_path)
         client = self._new_graph_client(config)
         max_workers = max(1, self._safe_int(config.get("max_parallel_requests"), 1))
         if len(ids) <= 1:
             max_workers = 1
-
         results_by_id: dict[str, Any] = {}
-
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {
                 executor.submit(
@@ -7757,7 +7511,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                             "diagnostics": result.diagnostics,
                         }
                     )
-
         return [results_by_id[doc_id].record for doc_id in ids]
 
     def _select_parents_for_document(
@@ -7791,7 +7544,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                     "batch_count": len(list(self._parent_chunked(groups, max(1, self._safe_int(config.get("subject_group_batch_size"), 12))))),
                 }
             )
-
         if use_anchor_profile:
             bundle = self._parent_build_anchor_profile_prompt_bundle(
                 doc_id=doc_id,
@@ -7837,19 +7589,15 @@ Return one compact JSON object only. No markdown or explanations.""",
                         "stats": dict(stats),
                     }
                 )
-
         prompt_anchor_profile = self._parent_anchor_profile_for_prompt(anchor_profile, config) if use_anchor_profile else None
         if use_anchor_profile and anchor_profile and prompt_anchor_profile is None:
             stats["anchor_profile_prompt_suppressed_count"] += 1
-
         pass1_selected: dict[str, dict] = {}
         pass1_subject_roles: dict[str, str] = {}
-        subject_groups_by_id = {group["subject_id"]: group for group in groups}  # noqa: F841
         groups_by_pair = {}
         for group in groups:
             for option in group["object_options"]:
                 groups_by_pair[option["pair_id"]] = group
-
         group_batches = list(self._parent_chunked(groups, max(1, self._safe_int(config.get("subject_group_batch_size"), 12))))
         for batch_index, batch in enumerate(group_batches, start=1):
             bundle = self._parent_build_subject_group_prompt_bundle(
@@ -7906,7 +7654,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                         "rejected_so_far": stats.get("pass1_rejected_count", 0),
                     }
                 )
-
         critic_items = self._parent_build_critic_items(pass1_selected, groups_by_pair, pairs, config)
         verified: dict[str, dict] = {}
         critic_batches = list(self._parent_chunked(critic_items, max(1, self._safe_int(config.get("critic_batch_size"), 25))))
@@ -7959,7 +7706,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                         "rejected_so_far": stats.get("pass2_rejected_count", 0),
                     }
                 )
-
         document_item_selection = self._parent_empty_document_item_selection()
         if self._parent_document_item_selection_enabled(config) and self._parent_document_item_selector_applicable(anchor_profile, config):
             doc_item_candidates = self._parent_document_item_candidate_pairs(pairs, document, windows, config)
@@ -8017,7 +7763,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                         "document_item_selection": document_item_selection,
                     }
                 )
-
         base_preview, _ = self._parent_collect_base_verified_triples(
             pairs=pairs,
             pass1_selected=pass1_selected,
@@ -8099,7 +7844,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                             "rejected_so_far": stats.get("second_chance_model_reject_count", 0),
                         }
                     )
-
         record, doc_diag, gate_stats = self._assemble_parent_selection_record(
             doc_id=doc_id,
             pairs=pairs,
@@ -8252,7 +7996,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             current = group["options_by_object"].get(object_norm)
             if current is None or self._parent_subject_option_sort_key(pair) < self._parent_subject_option_sort_key(current):
                 group["options_by_object"][object_norm] = pair
-
         groups = []
         for group in by_subject.values():
             options = sorted(group["options_by_object"].values(), key=self._parent_subject_option_sort_key)[:max_options]
@@ -8520,7 +8263,7 @@ Return one compact JSON object only. No markdown or explanations.""",
                 current_count = 0
             if len(group) > max_batch:
                 for start in range(0, len(group), max_batch):
-                    batches.append(group[start : start + max_batch])
+                    batches.append(group[start:start + max_batch])
                 continue
             current.extend(group)
             current_count += len(group)
@@ -8953,7 +8696,7 @@ Return one compact JSON object only. No markdown or explanations.""",
                 if pair_id not in accepted_doc_items:
                     stats["skip:document_item_selector_reject"] += 1
                     stats["document_item_selector_gate_reject_count"] += 1
-                    stats[f"anchor_reject_reason:document:document_item_selector_reject"] += 1  # noqa: F541
+                    stats["anchor_reject_reason:document:document_item_selector_reject"] += 1
                     continue
             verification = verifications.get(pair_id)
             if verification is None:
@@ -9483,7 +9226,7 @@ Return one compact JSON object only. No markdown or explanations.""",
 
     def _parent_chunked(self, items: list[dict], size: int):
         for index in range(0, len(items), size):
-            yield items[index : index + size]
+            yield items[index:index + size]
 
     def _parent_clamp(self, value: float, lower: float, upper: float) -> float:
         return max(lower, min(upper, value))
@@ -9493,7 +9236,6 @@ Return one compact JSON object only. No markdown or explanations.""",
 
     def _build_train_case_index(self, *, train_inputs: list[dict], train_triples: list[dict], config: dict) -> dict:
         """Construct document, parent, pattern, edge, and hard-negative cards from train only."""
-
         inputs_by_id = {self._record_id(row): row for row in train_inputs}
         gold_records = {self._record_id(row): row for row in train_triples}
         parent_stats: dict[str, dict] = {}
@@ -9501,12 +9243,10 @@ Return one compact JSON object only. No markdown or explanations.""",
         doc_cards = []
         edge_cards = []
         triple_count = 0
-
         max_doc_triples = self._safe_int(config.get("case_index_max_doc_triples"), 80)
         max_parent_examples = self._safe_int(config.get("case_index_parent_examples"), 12)
         max_pattern_examples = self._safe_int(config.get("case_index_pattern_examples"), 16)
         max_edge_cards = self._safe_int(config.get("case_index_max_edge_cards"), 50000)
-
         for doc_id, record in gold_records.items():
             triples = [triple for triple in self._iter_triples(record) if triple[1] in self._allowed_predicates]
             if not triples:
@@ -9565,7 +9305,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                     parent["examples"].append(
                         {"doc_id": doc_id, "subject": subject, "predicate": predicate, "object": object_label}
                     )
-
                 pattern_entry = pattern_stats.setdefault(
                     pat,
                     {"pattern": pat, "predicate_counts": Counter(), "parent_counts": Counter(), "examples": []},
@@ -9576,7 +9315,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                     pattern_entry["examples"].append(
                         {"doc_id": doc_id, "subject": subject, "predicate": predicate, "object": object_label}
                     )
-
                 if len(edge_cards) < max_edge_cards:
                     siblings = [
                         {"subject": s, "predicate": p, "object": o}
@@ -9598,7 +9336,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                             "retrieval_text": f"{subject} {predicate} {object_label} {pat} {title}",
                         }
                     )
-
         for doc_id, record in gold_records.items():
             triples = [triple for triple in self._iter_triples(record) if triple[1] in self._allowed_predicates]
             for subject, predicate, object_label in triples:
@@ -9612,11 +9349,9 @@ Return one compact JSON object only. No markdown or explanations.""",
                 parent = parent_stats.get(self._graph_normalize_label(object_label))
                 if parent:
                     parent["competing_parent_counts"].update(self._graph_normalize_label(item) for item in same_subject)
-
         parent_cards = [self._parent_policy_card(entry) for entry in parent_stats.values()]
         pattern_cards = [self._subject_pattern_card(entry, config) for entry in pattern_stats.values()]
         hard_negative_cards = self._build_hard_negative_cards(parent_stats, pattern_stats, config)
-
         cards = {
             "document_cards": sorted(doc_cards, key=lambda item: item["case_id"]),
             "parent_policy_cards": sorted(parent_cards, key=lambda item: item["case_id"]),
@@ -9680,7 +9415,6 @@ Return one compact JSON object only. No markdown or explanations.""",
 
     def _build_hard_negative_cards(self, parent_stats: dict[str, dict], pattern_stats: dict[str, dict], config: dict) -> list[dict]:
         """Build generic train-backed negative archetypes without dev labels."""
-
         cards = []
         document = parent_stats.get("document")
         code = parent_stats.get("code")
@@ -9818,10 +9552,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             return "short_label"
         return "phrase"
 
-    # ---------------------------------------------------------------------------
-    # Section 4: Multi-view train case retriever
-    # ---------------------------------------------------------------------------
-
     def _build_query_profile(
         self, *,
         doc_id: str,
@@ -9833,7 +9563,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         config: dict,
     ) -> dict:
         """Create the retrieval query profile for one input document."""
-
         title = self._clean_text(document.get("title"))
         text = self._clean_text(document.get("text") or document.get("context"))
         max_text = self._safe_int(config.get("retrieval_query_text_chars"), 2400)
@@ -9919,7 +9648,6 @@ Return one compact JSON object only. No markdown or explanations.""",
 
     def _case_retriever_retrieve(self, case_retriever, query_profile: dict) -> dict:
         """Return a route-budgeted case bundle for one document."""
-
         similar_docs, doc_scores = case_retriever.retrieve_document_cards(query_profile)
         parent_cases, parent_scores = case_retriever.retrieve_parent_policy_cards(query_profile)
         pattern_cases, pattern_scores = case_retriever.retrieve_subject_pattern_cards(query_profile)
@@ -10249,10 +9977,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             aliases.add("country")
         return aliases
 
-    # ---------------------------------------------------------------------------
-    # Section 5: Case-retrieved graph transduction
-    # ---------------------------------------------------------------------------
-
     def _new_graph_revision_result(self, doc_id, record, stats):
         graph_revision_result = self._record()
         graph_revision_result.doc_id = doc_id
@@ -10274,7 +9998,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         progress_callback=None,
     ) -> list[dict]:
         """Run graph revision over the requested records."""
-
         cache_path = config.get("graph_revision_cache_path")
         cache = self._new_json_cache(str(cache_path).format(split=split) if cache_path else None)
         client = self._new_graph_client(config)
@@ -10282,9 +10005,7 @@ Return one compact JSON object only. No markdown or explanations.""",
         max_workers = max(1, self._safe_int(config.get("max_parallel_requests"), 1))
         if len(ids) <= 1:
             max_workers = 1
-
         results_by_id: dict[str, Any] = {}
-
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {
                 executor.submit(
@@ -10312,7 +10033,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                 except self._missing_api_key_error:
                     raise
                 results_by_id[doc_id] = result
-
         return [results_by_id[doc_id].record for doc_id in ids]
 
     def _process_doc(
@@ -10357,7 +10077,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             config=config,
         )
         case_bundle = retriever.retrieve(query_profile)
-
         try:
             audit_bundle = self._build_audit_prompt_bundle(
                 doc_id=doc_id,
@@ -10395,7 +10114,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                 record = self._passthrough_record(doc_id, base_triples, config)
                 self._emit_doc(progress_callback, index, total, doc_id, audit, case_bundle, self._parse_record_triples(record), stats)
                 return self._new_graph_revision_result(doc_id=doc_id, record=record, stats=stats)
-
             edit_items = self._build_edit_items(base_triples=base_triples, pairs=pairs, candidates=candidates, document=document, windows=windows, config=config)
             edit_bundle = self._build_edit_prompt_bundle(
                 doc_id=doc_id,
@@ -10443,7 +10161,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                 record = self._passthrough_record(doc_id, base_triples, config)
                 self._emit_doc(progress_callback, index, total, doc_id, audit, case_bundle, self._parse_record_triples(record), stats)
                 return self._new_graph_revision_result(doc_id=doc_id, record=record, stats=stats)
-
             critic_bundle = self._build_critic_prompt_bundle(
                 doc_id=doc_id,
                 document=document,
@@ -10544,7 +10261,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         stats: Counter,
     ) -> dict:
         """Ask once more for a compact valid JSON object after malformed/incomplete output."""
-
         retry_prompt = self._compact_json(
             {
                 "task": "Your previous response was invalid or incomplete JSON. Return one complete compact JSON object only.",
@@ -10783,7 +10499,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         config: dict,
     ) -> tuple[list[dict], Counter]:
         """Propagate verified same-pattern parent replacements inside one document graph."""
-
         stats = Counter()
         groups: dict[tuple[str, str, str, str, str], list[dict]] = defaultdict(list)
         replaced_old_keys = set()
@@ -10795,12 +10510,10 @@ Return one compact JSON object only. No markdown or explanations.""",
             key = (old[1], self._graph_normalize_label(old[2]), new[1], self._graph_normalize_label(new[2]), self._subject_pattern(old[0]))
             groups[key].append(action)
             replaced_old_keys.add(self._triple_key(old))
-
         min_examples = self._safe_int(config.get("systematic_replacement_min_examples"), 3)
         max_extra = self._safe_int(config.get("systematic_replacement_max_extra"), 40)
         if min_examples <= 0 or max_extra <= 0:
             return actions, stats
-
         support = self._parent_support_set(candidates, pairs, document, windows, case_bundle)
         expanded = list(actions)
         added = 0
@@ -10941,7 +10654,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         case_bundle: dict,
     ) -> bool:
         """Block replacing a local/current parent with a broader retrieved train analogy."""
-
         new_norm = self._graph_normalize_label(new_triple[2])
         old_norm = self._graph_normalize_label(old_triple[2])
         if new_norm not in self._train_parent_norms(case_bundle):
@@ -10968,7 +10680,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         config: dict,
     ) -> bool:
         """Avoid turning a current document's own local parent node into a broad train parent."""
-
         new_norm = self._graph_normalize_label(new_triple[2])
         if new_norm not in self._train_parent_norms(case_bundle):
             return False
@@ -11004,7 +10715,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         config: dict | None = None,
     ) -> list[tuple[str, str, str]]:
         """Map LLM-generated surfaces back to candidate/pair/current-document surfaces when possible."""
-
         surfaces = self._build_surface_map(pairs, candidates, document, windows)
         rows = []
         for subject, predicate, object_label in triples:
@@ -11054,7 +10764,6 @@ Return one compact JSON object only. No markdown or explanations.""",
         text = self._clean_text(value)
         if not text:
             return []
-        # Keep this intentionally conservative: current text helps surface forms, not open generation.
         phrases = []
         for match in re.finditer(r"\b[A-Za-z]+(?:[_ ][A-Za-z0-9]+){1,5}\b", text):
             phrase = self._clean_text(match.group(0))
@@ -11173,10 +10882,6 @@ Return one compact JSON object only. No markdown or explanations.""",
                 "stats": stats,
             },
         )
-
-    # ---------------------------------------------------------------------------
-    # Section 6: Pipeline records and progress lines
-    # ---------------------------------------------------------------------------
 
     def _load_records_by_id(self, records: list[dict], ids: list[str] | None = None) -> dict[str, dict]:
         wanted = set(ids or [])
@@ -11348,10 +11053,9 @@ Return one compact JSON object only. No markdown or explanations.""",
 
     def _plain(self, value, sort_keys: bool = False):
         """
-    Copy a stage's result the way the submission's JSON files passed it to the next stage: new dicts and lists,
-    tuples as lists, plain numbers and strings, string keys, and, with ``sort_keys``, sorted keys (endpoint discovery
-    wrote its files with sorted keys).
-    """
+        Copy a step's result as plain JSON data before the next step reads it: new dicts and lists, tuples as lists,
+        plain numbers and strings, string keys, and, with ``sort_keys``, sorted keys.
+        """
         if isinstance(value, dict):
             items = sorted(value.items()) if sort_keys else value.items()
             return {self._plain_key(key): self._plain(item, sort_keys) for key, item in items}
@@ -11389,23 +11093,12 @@ Return one compact JSON object only. No markdown or explanations.""",
             print(f"\n[VUL337] {label}", flush=True)
 
     def _init_tables(self):
-        """Set the tables and patterns of the submission's code."""
-
-        # =====================================================================================================================
-        # Stage 1: evidence-grounded endpoint discovery (evidence_grounded_endpoint_discovery.py)
-        # =====================================================================================================================
-        # Evidence-grounded endpoint discovery for the Full configuration.
-        #
-        # The component selects document evidence windows, extracts local surface forms,
-        # aligns supported forms to a train-only canonical label bank, and exports a
-        # bounded endpoint pool with stable identifiers and provenance. Development and
-        # evaluation gold are not consumed by the prediction path.
+        """Set the fixed tables and patterns that the steps use (word lists, regular expressions, labels ...)."""
         self._stopwords = {
             "a", "an", "and", "are", "as", "at", "be", "by", "for", "from",
             "in", "into", "is", "it", "of", "on", "or", "that", "the", "their",
             "these", "this", "to", "with", "within",
         }
-
         self._weak_labels = {
             "accuracy", "activity", "analysis", "approach", "background", "category",
             "classification", "complexity", "component", "context", "data",
@@ -11413,7 +11106,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             "model", "operation", "process", "quality", "reference", "research",
             "result", "system", "technique", "technology", "type", "value",
         }
-
         self._cue_re = re.compile(
             r"\b("
             r"is a|is an|are a|are an|classified as|categorized as|known as|"
@@ -11422,32 +11114,12 @@ Return one compact JSON object only. No markdown or explanations.""",
             r")\b",
             re.I,
         )
-
-        # =====================================================================================================================
-        # Stage 1: evidence-grounded endpoint discovery (evidence_grounded_endpoint_discovery.py)
-        # =====================================================================================================================
-        # Evidence-grounded endpoint discovery for the Full configuration.
-        #
-        # The component selects document evidence windows, extracts local surface forms,
-        # aligns supported forms to a train-only canonical label bank, and exports a
-        # bounded endpoint pool with stable identifiers and provenance. Development and
-        # evaluation gold are not consumed by the prediction path.
         self._evidence_extraction_prompt_version = "endpoint_discovery_evidence_extraction"
         self._canonical_alignment_prompt_version = "endpoint_discovery_canonical_alignment"
         self._rationale_selection_prompt_version = "endpoint_discovery_rationale_selection"
         self._pair_preserving_repair_prompt_version = "endpoint_discovery_pair_repair"
         self._endpoint_discovery_prompt_version = "endpoint_discovery_full"
-
-        # ---------------------------------------------------------------------------
-        # Section 2: Label normalization and lexical features
-        # ---------------------------------------------------------------------------
-
         self._word_re = re.compile(r"[0-9a-z]+")
-
-        # ---------------------------------------------------------------------------
-        # Section 4: Parent-anchor and file-alias injection
-        # ---------------------------------------------------------------------------
-
         self._document_cue_re = re.compile(
             r"\b(document|documentation|repository|archive|archival|metadata|catalog|knowledge base|"
             r"technical documentation|document management|data archive|registry)\b",
@@ -11464,11 +11136,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             re.IGNORECASE,
         )
         self._file_suffix_re = re.compile(r"\b[A-Za-z0-9][A-Za-z0-9_ .()'/-]{0,80}\.(?:ttl|rdf)\b", re.IGNORECASE)
-
-        # ---------------------------------------------------------------------------
-        # Section 5: Rule-based pair proposal builder
-        # ---------------------------------------------------------------------------
-
         self._parent_after_cues = (
             " is a ",
             " is an ",
@@ -11489,7 +11156,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             " serves as ",
             " falls under ",
         )
-
         self._parent_before_cues = (
             " includes ",
             " include ",
@@ -11499,7 +11165,6 @@ Return one compact JSON object only. No markdown or explanations.""",
             " comprises ",
             " such as ",
         )
-
         self._relation_window_types = {"classification", "definition", "relation_cue", "enumeration", "long_enumeration"}
         self._parent_like_tokens = {
             "additive",
@@ -11572,9 +11237,7 @@ Return one compact JSON object only. No markdown or explanations.""",
         self._downstream_parent_anchor_source = "downstream_parent_anchor"
         self._downstream_file_alias_source = "downstream_file_alias"
         self._dynamic_doc_type_anchor_source = "dynamic_doc_type_anchor"
-
         self._parent_selection_allowed_predicates = {"is-a", "instance-of"}
-
         self._second_chance_strong_signals = {
             "llm_selected",
             "llm_added",
@@ -11588,20 +11251,8 @@ Return one compact JSON object only. No markdown or explanations.""",
             "definition_or_classification",
             "enumeration",
         }
-
-        # ---------------------------------------------------------------------------
-        # Section 3: Train-only case index
-        # ---------------------------------------------------------------------------
         self._allowed_predicates = {"is-a", "instance-of"}
         self._train_case_index_version = "train_case_index"
-
-        # =====================================================================================================================
-        # In-memory runner
-        # =====================================================================================================================
-        # The four stages in order, as the submission's command-line entry points ran them, with their results passed on as
-        # lists and dicts instead of JSON files.
-
-        # LLM response cache files of each stage, kept in ``run_stages``'s ``cache_dir``.
         self._stage_cache_files = {
             "endpoint": {
                 "stage2_cache_path": "candidates_stage2_{split}_cache.json",
@@ -11615,11 +11266,11 @@ Return one compact JSON object only. No markdown or explanations.""",
 
 class VUL337ZSLearner(PrimitiveOntologyLearner):
     """
-    VUL337-OL's learner for ontology expansion (LLMs4OL 2026, Task B, Reuse).
+    Ontology expansion that places each new term under a parent of the initial ontology, with one LLM request.
 
     For each record it finds the new terms: the record's terms and types that are not yet in its initial ontology. One
     request to a chat model then gives every new term one parent, chosen among the parents of the initial ontology,
-    and one relation. So each new term gets at most one triple. The team used Xiaomi's ``mimo-v2.5-pro``.
+    and one relation. So each new term gets at most one triple. The default model is Xiaomi's ``mimo-v2.5-pro``.
 
     It is zero-shot: ``fit`` does nothing.
 
@@ -11636,40 +11287,38 @@ class VUL337ZSLearner(PrimitiveOntologyLearner):
         api_key: str = "",
         base_url: str = "https://api.xiaomimimo.com/v1",
         *,
-        # Model calls
         temperature: float = 0.1,
         max_new_tokens: int = 4096,
         max_tokens_field: str = "max_tokens",
         thinking_type: Optional[str] = "disabled",
         request_timeout: float = 120.0,
         max_attempts: int = 3,
-        # Prompts
         relations: Optional[List[str]] = None,
         system_prompt: Optional[str] = None,
         user_prompt_template: Optional[str] = None,
-        # Record fields
         initial_ontology_field: str = "initial-primitive-ontology-triples",
         expansion_target: str = "extended-primitive-ontology-triples",
     ) -> None:
         """
         Args:
-            model_id: Name of the chat model. The team used ``mimo-v2.5-pro``.
+            model_id: Name of the chat model.
             api_key: Key for the model's API.
-            base_url: Address of the OpenAI-compatible API. The team used Xiaomi MiMo's.
+            base_url: Address of the OpenAI-compatible API (Xiaomi MiMo's by default).
             temperature: Randomness of the answers; 0 gives the same answer every time.
             max_new_tokens: Longest answer, in tokens.
             max_tokens_field: Request field for the answer-length limit: ``"max_tokens"``, or
                 ``"max_completion_tokens"`` for newer OpenAI models.
-            thinking_type: Sent as ``{"thinking": {"type": ...}}`` with each request; the team turned reasoning off
-                with ``"disabled"``. ``None`` sends nothing (use this for APIs without the field, such as OpenAI's).
+            thinking_type: Sent as ``{"thinking": {"type": ...}}`` with each request; ``"disabled"`` turns the
+                model's reasoning off. ``None`` sends nothing (use this for APIs without the field, such as OpenAI's).
             request_timeout: Seconds to wait for one answer.
             max_attempts: How often a record is tried when the request fails or the answer has no usable triples.
-                After the last try the record gets no triples.
+                If the last answer has no usable triples, the record gets none; if the last request fails, its error
+                is raised.
             relations: Relations the model may use, offered after the relations of the record's initial ontology.
-                ``None`` uses the team's 21.
-            system_prompt: Instructions sent with each request. ``None`` uses the team's.
+                ``None`` uses the default list of 21.
+            system_prompt: Instructions sent with each request. ``None`` uses the default instructions.
             user_prompt_template: Request for one record; it can use ``{context}``, ``{triples}``, ``{parents}``,
-                ``{relations}`` and ``{terms}``. ``None`` uses the team's.
+                ``{relations}`` and ``{terms}``. ``None`` uses the default template.
             initial_ontology_field: Record field with the initial triples.
             expansion_target: Record field where the predicted triples are written.
         """
@@ -11685,7 +11334,6 @@ class VUL337ZSLearner(PrimitiveOntologyLearner):
         self.thinking_type = thinking_type
         self.request_timeout = request_timeout
         self.max_attempts = max_attempts
-
         if relations is None:
             relations = [
                 "is-a", "instance-of", "equivalent class", "equivalent-class", "exact match", "same as",
@@ -11726,7 +11374,6 @@ New terms to classify: {terms}
 
 For each new term, assign it to the most appropriate parent class using the most fitting relation type. Prefer relation types that appear in the existing ontology triples, but use others if semantically justified. Respond with the JSON array."""
         self.user_prompt_template = user_prompt_template
-
         self.initial_ontology_field = initial_ontology_field
         self.expansion_target = expansion_target
         self.client = None
@@ -11745,8 +11392,6 @@ For each new term, assign it to the most appropriate parent class using the most
         """Create the API client. A ``model_id`` given here replaces the chat model."""
         if model_id is not None:
             self.model_id = model_id
-        from openai import OpenAI
-
         self.client = OpenAI(api_key=self.api_key, base_url=self.base_url, timeout=self.request_timeout)
 
     def _ontology_expansion(self, data: Any, test: bool = False) -> Optional[Any]:

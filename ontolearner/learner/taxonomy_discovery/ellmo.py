@@ -11,7 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
 import copy
 import gc
 import inspect
@@ -25,30 +24,52 @@ import re
 import tempfile
 import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
-
 import numpy as np
+import torch
+from openai import OpenAI
+from sentence_transformers import SentenceTransformer
+from sklearn.ensemble import RandomForestClassifier
+from torch.utils.data import DataLoader
+from transformers import AutoModelForSequenceClassification, AutoTokenizer, get_linear_schedule_with_warmup
 
 from ...base import AutoLearner
 
-
 class ELLMoZSLearner(AutoLearner):
     """
-    Zero-shot (direct) prompting: an LLM finds the is-a links among a list of types.
+    Zero-shot prompting: an LLM finds the is-a links among a list of types.
 
-    The LLM gets all test types as a numbered list and answers with a 0/1 matrix, where row ``r`` and
-    column ``c`` hold 1 when type ``r`` is-a type ``c``. Two other ways of asking can be switched on:
+    The LLM gets all test types as a numbered list and answers with a 0/1 matrix, where row ``r`` and column ``c`` hold
+    1 when type ``r`` is-a type ``c``. Two other ways of asking can be switched on:
 
     * ``ask_for_triples``: the LLM answers with ``["child", "is-a", "parent"]`` triples instead of a matrix.
     * ``ask_row_by_row``: one request per type, asking only for that type's parents.
 
-    Nothing is trained, so ``fit`` does nothing. ``find_is_a`` runs the whole prediction for a list of types,
-    and the prompt and parsing steps are public methods too. ``get_config()`` returns the current settings.
+    Nothing is trained. The LLM is called through an OpenAI-compatible API: OpenAI's, or your own server such as vLLM
+    (``base_url``).
+
+    How to use it:
+
+    1. Create the learner and call ``load()``.
+    2. Call ``predict`` with the test data and ``task="taxonomy-discovery"``. ``fit`` does nothing here; it exists
+       because every OntoLearner learner has it, and ``LearnerPipeline`` calls it.
+
+    The test data can be an ontology split, a list of ``{"parent": ..., "child": ...}`` pairs (only their types are
+    used) or a list of types. ``predict`` returns ``{"parent": ..., "child": ...}`` dicts.
 
     Example::
 
-        learner = ELLMoZSLearner(model_id="gpt-4o-mini", api_key="sk-...", ask_for_triples=True)
+        learner = ELLMoZSLearner(model_id="gpt-4o-mini", api_key=api_key, ask_for_triples=True)
         learner.load()
         predictions = learner.predict(test_data, task="taxonomy-discovery")
+
+    What ``load`` and ``fit`` do, and which methods need them:
+
+    * ``load()`` connects to the LLM's API. ``predict`` and ``find_is_a`` need it.
+    * ``fit`` does nothing for this learner, so no method needs it.
+    * ``build_prompt``, ``build_row_prompt``, ``parse_answer``, ``tasks_data_former`` and ``get_config`` need neither.
+
+    When you use ``LearnerPipeline``, it calls ``load`` and ``fit`` for you. The prompt and parsing steps are public
+    methods too, so you can look at what is sent to the LLM and how its answer is read.
     """
 
     def __init__(
@@ -237,49 +258,132 @@ Entities (1..{entity_count}):
 
     def get_config(self) -> Dict[str, Any]:
         """
-        Return the current settings as a dict, without the API key.
+        Return the current settings, without the API key. Works at any time.
 
-        ``ELLMoZSLearner(**learner.get_config())`` builds a learner with the same settings.
+        Returns:
+            A dict with each ``__init__`` argument except ``api_key``, and its current value. The prompts are included,
+            also when the defaults are used.
+
+        Example::
+
+            config = learner.get_config()
+            same_learner = ELLMoZSLearner(**config, api_key=api_key)  # a learner with the same settings
         """
         names = inspect.signature(type(self).__init__).parameters
         return {name: copy.deepcopy(getattr(self, name)) for name in names if name not in ("self", "api_key")}
 
     def load(self, model_id: Optional[str] = None, **kwargs: Any) -> None:
-        """Create the API client. A ``model_id`` given here replaces the chat model."""
+        """
+        Connect to the LLM's API.
+
+        Call it once before ``predict`` and ``find_is_a``. ``LearnerPipeline`` calls it for you.
+
+        Args:
+            model_id: A chat model to use instead of ``model_id``. ``None`` keeps ``model_id``.
+            **kwargs: Not used; accepted so that every learner's ``load`` can be called the same way.
+
+        Raises:
+            EnvironmentError: If there is no API key: no ``api_key``, no ``OPENAI_API_KEY`` environment variable and no
+                ``base_url`` (a server at ``base_url``, such as vLLM, needs no key, so any value is sent).
+
+        Example::
+
+            learner = ELLMoZSLearner(model_id="gpt-4o-mini", api_key=api_key)
+            learner.load()
+        """
         if model_id is not None:
             self.model_id = model_id
-        from openai import OpenAI
-
-        # A vLLM server ignores the key, so any value works there.
         api_key = self.api_key or os.getenv("OPENAI_API_KEY") or ("anything" if self.base_url else None)
         if not api_key:
             raise EnvironmentError(f"No API key for '{self.model_id}': pass api_key=... or base_url=....")
         self.client = OpenAI(api_key=api_key, base_url=self.base_url, timeout=self.request_timeout)
 
     def tasks_data_former(self, data: Any, task: str, test: bool = False) -> Any:
-        """Give the learner the sorted test types (training data is not used)."""
+        """
+        Prepare the data for ``fit`` or ``predict``. They call it for you (unless ``ontologizer=False``); needs no
+        ``load``.
+
+        Args:
+            data: An ontology split, a list of ``{"parent": ..., "child": ...}`` pairs or a list of types.
+            task: The task. Only ``"taxonomy-discovery"`` is handled here; other tasks go to the base class.
+            test: ``True`` for test data, ``False`` for training data.
+
+        Returns:
+            For test data, the unique types, sorted. Training data is returned as it is, since this learner does not use
+            it.
+
+        Example:
+            >>> learner = ELLMoZSLearner()
+            >>> learner.tasks_data_former([{"parent": "animal", "child": "dog"}], task="taxonomy-discovery", test=True)
+            ['animal', 'dog']
+        """
         if task != "taxonomy-discovery":
             return super().tasks_data_former(data, task, test)
         return self._read_types(data) if test else data
 
     def _taxonomy_discovery(self, data: Any, test: bool = False) -> Optional[List[Dict[str, str]]]:
-        """Nothing to train; at test time, find the is-a links among the test types."""
+        """
+        Do the work of ``fit`` and ``predict``, which call it. ``predict`` needs ``load``.
+
+        Training does nothing. At test time, the is-a links among the test types are found with ``find_is_a``.
+
+        Args:
+            data: The data from ``tasks_data_former``.
+            test: ``True`` to predict, ``False`` to train.
+
+        Returns:
+            ``None`` when training; otherwise ``{"parent": ..., "child": ...}`` dicts.
+
+        Raises:
+            RuntimeError: If ``load`` has not been called (at test time).
+        """
         if not test:
             return None
         return self.find_is_a(self._read_types(data))
 
-    # ---- Public steps ----
-
     def build_prompt(self, entities: Sequence[str]) -> str:
         """
-        Return the prompt that asks for all is-a links among ``entities`` (a matrix, or triples with
-        ``ask_for_triples``).
+        Return the prompt that asks for all is-a links among ``entities``. Needs no ``load``.
+
+        The prompt is ``matrix_prompt_template``, or ``triples_prompt_template`` with ``ask_for_triples``, filled in
+        with the number of entities and the numbered list. ``find_is_a`` sends it with the types sorted.
+
+        Args:
+            entities: The types, in the order they should be numbered.
+
+        Returns:
+            The prompt.
+
+        Example:
+            >>> prompt = ELLMoZSLearner().build_prompt(["animal", "dog"])
+            >>> prompt.splitlines()[-3:]
+            ['Entities (1..2):', '1. animal', '2. dog']
         """
         template = self.triples_prompt_template if self.ask_for_triples else self.matrix_prompt_template
         return template.format(entity_count=len(entities), numbered_entities=self._numbered(entities))
 
     def build_row_prompt(self, entities: Sequence[str], child_index: int) -> str:
-        """Return the prompt that asks for the parents of ``entities[child_index]`` only (``ask_row_by_row``)."""
+        """
+        Return the prompt that asks for the parents of ``entities[child_index]`` only. Needs no ``load``.
+
+        With ``ask_row_by_row``, ``find_is_a`` sends one such prompt per type. The prompt is ``row_prompt_template``, or
+        ``row_triples_prompt_template`` with ``ask_for_triples``.
+
+        Args:
+            entities: The types, in the order they should be numbered.
+            child_index: Position of the type whose parents are asked for, counted from 0 (the prompt counts from 1).
+
+        Returns:
+            The prompt.
+
+        Raises:
+            IndexError: If ``child_index`` is not a position in ``entities``.
+
+        Example:
+            >>> prompt = ELLMoZSLearner(ask_row_by_row=True).build_row_prompt(["animal", "dog"], 1)
+            >>> prompt.splitlines()[3]
+            "For child entity index 2 ('dog'), infer whether it is-a each entity in the same list as parent."
+        """
         template = self.row_triples_prompt_template if self.ask_for_triples else self.row_prompt_template
         return template.format(entity_count=len(entities), numbered_entities=self._numbered(entities),
                                child_entity=entities[child_index], child_number=child_index + 1)
@@ -287,13 +391,24 @@ Entities (1..{entity_count}):
     def parse_answer(self, answer: str, entities: Sequence[str],
                      child_index: Optional[int] = None) -> List[Tuple[str, str]]:
         """
-        Read the LLM's answer and return its is-a links as ``(child, parent)`` pairs.
+        Read the LLM's answer and return its is-a links. Needs no ``load``.
 
-        Give ``child_index`` for the answer to a row prompt. An answer that cannot be read gives no pairs.
+        The answer is read in the form the prompt asked for: a matrix, or triples with ``ask_for_triples``. Give
+        ``child_index`` for the answer to a row prompt (``build_row_prompt``). JSON inside a code fence or other text is
+        found. An answer that cannot be read gives no links.
 
-        Example::
+        Args:
+            answer: The LLM's answer.
+            entities: The types, in the order they were numbered in the prompt.
+            child_index: For the answer to a row prompt, the position of its type; ``None`` otherwise.
 
-            >>> learner.parse_answer("[[0, 1], [0, 0]]", ["dog", "animal"])
+        Returns:
+            ``(child, parent)`` pairs, sorted by the positions of child and parent.
+
+        Example:
+            >>> ELLMoZSLearner().parse_answer("[[0, 1], [0, 0]]", ["dog", "animal"])
+            [('dog', 'animal')]
+            >>> ELLMoZSLearner(ask_for_triples=True).parse_answer('[["Dog", "is-a", "animal"]]', ["animal", "dog"])
             [('dog', 'animal')]
         """
         try:
@@ -304,13 +419,32 @@ Entities (1..{entity_count}):
 
     def find_is_a(self, types: Sequence[str]) -> List[Dict[str, str]]:
         """
-        Find the is-a links among ``types`` and return them as ``{"parent": ..., "child": ...}`` dicts.
+        Find the is-a links among ``types`` with the LLM. Call ``load`` first: it connects to the LLM's API.
 
-        The types are sorted and sent to the LLM in one request, or one request per type
-        with ``ask_row_by_row``.
+        ``predict`` calls this with the test types. The types are made unique and sorted, then sent in one request, or
+        in one request per type with ``ask_row_by_row``. With ``use_batch_api``, the single request goes through
+        OpenAI's Batch API first, and directly if that fails. An answer that cannot be read gives no links.
+
+        Args:
+            types: The types.
+
+        Returns:
+            ``{"parent": ..., "child": ...}`` dicts, sorted by the positions of child and parent in the sorted types.
+
+        Raises:
+            RuntimeError: If ``load`` has not been called.
+            Exception: The API's error, if a request fails for a reason that does not pass, or still fails after
+                ``max_request_retries`` retries.
+
+        Example::
+
+            learner = ELLMoZSLearner(model_id="gpt-4o-mini", api_key=api_key)
+            learner.load()
+            learner.find_is_a(["animal", "dog", "cat", "mammal"])
+            # for example: [{'parent': 'animal', 'child': 'cat'}, {'parent': 'mammal', 'child': 'cat'}, ...]
         """
         if self.client is None:
-            raise RuntimeError("Call load() before predict().")
+            raise RuntimeError("Call load() first: it connects to the LLM's API.")
         entities = sorted({str(t) for t in types})
         if not entities:
             return []
@@ -321,7 +455,7 @@ Entities (1..{entity_count}):
                 try:
                     edges |= self._parse_edges(answer, entities, child_index)
                 except Exception:
-                    pass  # an unreadable row gives no links
+                    pass
         else:
             prompt = self.build_prompt(entities)
             answer = self._ask_with_batch_api(prompt) if self.use_batch_api else None
@@ -333,18 +467,50 @@ Entities (1..{entity_count}):
                 edges = set()
         return [{"parent": entities[c], "child": entities[r]} for r, c in sorted(edges)]
 
-    # ---- Requests ----
-
     def _numbered(self, entities: Sequence[str]) -> str:
-        """Number the entities from 1, one per line."""
+        """
+        Number the types from 1, one per line, as in the prompts.
+
+        Args:
+            entities: The types.
+
+        Returns:
+            Lines such as ``"1. animal"``.
+        """
         return "\n".join(f"{i + 1}. {e}" for i, e in enumerate(entities))
 
     def _messages(self, prompt: str) -> List[Dict[str, str]]:
-        """Build the chat messages for one prompt."""
+        """
+        Build the chat messages for one prompt: ``system_prompt``, then the prompt.
+
+        Args:
+            prompt: The prompt.
+
+        Returns:
+            A system message and a user message.
+        """
         return [{"role": "system", "content": self.system_prompt}, {"role": "user", "content": prompt}]
 
     def _ask(self, prompt: str) -> str:
-        """Send one prompt and return the answer, retrying failures that may pass (rate limits, timeouts)."""
+        """
+        Send one prompt to the LLM and return its answer. Used by ``find_is_a``; needs ``load``.
+
+        ``temperature`` and ``max_new_tokens`` are sent unless they are ``None``. A request that fails for a reason that
+        may pass (see ``_is_passing_error``) is sent again, up to ``max_request_retries`` times. The first wait is
+        ``retry_backoff_seconds``, each next one twice as long, plus up to one random second.
+
+        Args:
+            prompt: The prompt.
+
+        Returns:
+            The LLM's answer.
+
+        Raises:
+            RuntimeError: If ``load`` has not been called.
+            Exception: The API's error, if it does not pass or the retries are used up.
+        """
+        if self.client is None:
+            raise RuntimeError("Call load() first: it connects to the LLM's API.")
         options: Dict[str, Any] = {"timeout": float(self.request_timeout)}
         if self.temperature is not None:
             options["temperature"] = self.temperature
@@ -363,7 +529,16 @@ Entities (1..{entity_count}):
                 attempt += 1
 
     def _is_passing_error(self, error: Exception) -> bool:
-        """Tell whether an error may pass when the request is sent again."""
+        """
+        Tell whether an error may pass when the request is sent again: rate limits, server errors, time-outs and dropped
+        connections.
+
+        Args:
+            error: The error raised by the API client.
+
+        Returns:
+            ``True`` if the error's message or type shows one of these causes.
+        """
         message, kind = str(error).lower(), type(error).__name__.lower()
         signs = ("429", "rate limit", "no deployments available", "try again", "500", "502", "503", "504",
                  "gateway time-out", "gateway timeout", "internal server error", "service unavailable",
@@ -372,7 +547,25 @@ Entities (1..{entity_count}):
             s in kind for s in ("internalservererror", "apitimeouterror", "apiconnectionerror"))
 
     def _ask_with_batch_api(self, prompt: str) -> Optional[str]:
-        """Send the prompt through OpenAI's Batch API; ``None`` if that fails (the request is then sent directly)."""
+        """
+        Send one prompt through OpenAI's Batch API and return the answer. Used by ``find_is_a`` with ``use_batch_api``;
+        needs ``load``.
+
+        The request is uploaded as a one-line batch file, and the batch's status is checked every
+        ``batch_poll_interval_seconds``. A batch still running after ``batch_timeout_seconds`` is cancelled.
+
+        Args:
+            prompt: The prompt.
+
+        Returns:
+            The answer, or ``None`` if the batch failed, expired, was cancelled or timed out, or anything else went
+            wrong. ``find_is_a`` then sends the request directly.
+
+        Raises:
+            RuntimeError: If ``load`` has not been called.
+        """
+        if self.client is None:
+            raise RuntimeError("Call load() first: it connects to the LLM's API.")
         body: Dict[str, Any] = {"model": self.model_id, "messages": self._messages(prompt)}
         if self.temperature is not None:
             body["temperature"] = self.temperature
@@ -410,10 +603,21 @@ Entities (1..{entity_count}):
             return None
         return None
 
-    # ---- Reading answers ----
-
     def _parse_edges(self, answer: str, entities: List[str], child_index: Optional[int]) -> Set[Tuple[int, int]]:
-        """Return the ``(child index, parent index)`` links in an answer; raise if it cannot be read."""
+        """
+        Read the links in an answer, in the form the prompt asked for. Used by ``parse_answer`` and ``find_is_a``.
+
+        Args:
+            answer: The LLM's answer.
+            entities: The types, in the order they were numbered.
+            child_index: For the answer to a row prompt, the position of its type; ``None`` otherwise.
+
+        Returns:
+            ``(child position, parent position)`` pairs, without self-links.
+
+        Raises:
+            ValueError: If the answer holds no JSON of the expected shape.
+        """
         n = len(entities)
         if self.ask_for_triples:
             return self._parse_triples(answer, entities, child_index)
@@ -424,7 +628,21 @@ Entities (1..{entity_count}):
         return {(r, c) for r in range(n) for c in range(n) if r != c and matrix[r][c] == 1}
 
     def _load_json_answer(self, answer: str) -> Any:
-        """Read the JSON in an answer, skipping code fences and text around the first JSON array or object."""
+        """
+        Find and read the JSON in an answer.
+
+        A Markdown code fence around the answer is removed. If the rest is not valid JSON, the first complete JSON list
+        in it, or else the first complete object, is read.
+
+        Args:
+            answer: The LLM's answer.
+
+        Returns:
+            The JSON value.
+
+        Raises:
+            ValueError: If no JSON can be read from the answer.
+        """
         raw = (answer or "").strip()
         raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.IGNORECASE)
         raw = re.sub(r"\s*```$", "", raw).strip()
@@ -446,14 +664,37 @@ Entities (1..{entity_count}):
             raise ValueError("Could not find JSON payload in model output.")
 
     def _to_bit(self, value: Any) -> int:
-        """Turn a matrix cell into 0 or 1; anything that is not a positive number is 0."""
+        """
+        Turn a matrix cell into 0 or 1.
+
+        Args:
+            value: The cell, such as ``1``, ``"1"`` or ``0.7``.
+
+        Returns:
+            1 for a number above 0 (also when written as text), otherwise 0.
+        """
         try:
             return 1 if float(value) > 0 else 0
         except Exception:
             return 0
 
     def _parse_matrix(self, answer: str, n: int) -> List[List[int]]:
-        """Read an ``n`` x ``n`` 0/1 matrix; missing cells are 0 and the diagonal is 0."""
+        """
+        Read an ``n`` x ``n`` 0/1 matrix from an answer.
+
+        The answer is a list of rows or ``{"matrix": ...}``. Missing rows and cells count as 0, extra ones are ignored,
+        and the diagonal is always 0.
+
+        Args:
+            answer: The LLM's answer.
+            n: Number of types.
+
+        Returns:
+            ``n`` rows of ``n`` values, each 0 or 1.
+
+        Raises:
+            ValueError: If the answer holds no JSON, or no matrix.
+        """
         parsed = self._load_json_answer(answer)
         if isinstance(parsed, dict):
             matrix = parsed.get("matrix")
@@ -470,7 +711,23 @@ Entities (1..{entity_count}):
         return out
 
     def _parse_row(self, answer: str, n: int, child_index: int) -> List[int]:
-        """Read one 0/1 row of length ``n``; the child's own cell is 0."""
+        """
+        Read one 0/1 row of length ``n`` from the answer to a row prompt.
+
+        The answer is a list or ``{"row": ...}``. Missing cells count as 0, extra ones are ignored, and the type's own
+        cell is always 0.
+
+        Args:
+            answer: The LLM's answer.
+            n: Number of types.
+            child_index: Position of the type the row is for.
+
+        Returns:
+            ``n`` values, each 0 or 1.
+
+        Raises:
+            ValueError: If the answer holds no JSON, or no row.
+        """
         parsed = self._load_json_answer(answer)
         if isinstance(parsed, dict):
             row = parsed.get("row")
@@ -483,7 +740,27 @@ Entities (1..{entity_count}):
         return [0 if c == child_index else self._to_bit(row[c] if c < len(row) else 0) for c in range(n)]
 
     def _parse_triples(self, answer: str, entities: List[str], child_index: Optional[int]) -> Set[Tuple[int, int]]:
-        """Read ``[child, "is-a", parent]`` triples (lists or dicts); unknown entities and self-links are skipped."""
+        """
+        Read ``[child, "is-a", parent]`` triples from an answer.
+
+        The answer is a list, or an object with the list under ``"triples"``, ``"edges"`` or ``"relations"`` (an object
+        without these is read as one triple). A triple can also be a dict with ``entity_1``, ``child`` or ``subject``;
+        ``relation``, ``predicate`` or ``pred``; and ``entity_2``, ``parent`` or ``object``. A triple is skipped if its
+        relation is not is-a (``is-a``, ``isa``, ``is_a`` or ``is a``, in any case), if a type is not in the list (types
+        are matched exactly, or else ignoring case), or if it links a type to itself. With ``child_index``, only triples
+        with that child are kept.
+
+        Args:
+            answer: The LLM's answer.
+            entities: The types, in the order they were numbered.
+            child_index: For the answer to a row prompt, the position of its type; ``None`` otherwise.
+
+        Returns:
+            ``(child position, parent position)`` pairs.
+
+        Raises:
+            ValueError: If the answer holds no JSON, or JSON that is neither a list nor an object.
+        """
         parsed = self._load_json_answer(answer)
         if isinstance(parsed, dict):
             for key in ("triples", "edges", "relations"):
@@ -505,7 +782,6 @@ Entities (1..{entity_count}):
                 return None
             found = exact.get(text)
             return found if found is not None else any_case.get(text.lower())
-
         edges = set()
         for item in items:
             if isinstance(item, (list, tuple)) and len(item) >= 3:
@@ -524,10 +800,17 @@ Entities (1..{entity_count}):
             edges.add((c, p))
         return edges
 
-    # ---- Data ----
-
     def _read_types(self, data: Any) -> List[str]:
-        """Return the sorted, unique types of an ontology split, a list of types, or a list of pairs."""
+        """
+        Collect the types in the data. Used by ``tasks_data_former`` and ``_taxonomy_discovery``.
+
+        Args:
+            data: An ontology split (its is-a links are used), ``{"parent": ..., "child": ...}`` dicts,
+                ``(child, parent)`` tuples (their first and last items are used) or types.
+
+        Returns:
+            The unique types, sorted, without spaces at either end; empty ones are left out.
+        """
         if hasattr(data, "type_taxonomies"):
             items = [v for rel in data.type_taxonomies.taxonomies for v in (rel.parent, rel.child)]
         else:
@@ -544,29 +827,47 @@ Entities (1..{entity_count}):
 
 class ELLMoRFLearner(AutoLearner):
     """
-    Embedding downselect: embeddings and a random forest pick related type pairs, and a fine-tuned
-    cross-encoder decides which type of each pair is the parent.
+    Embedding downselect: embeddings and a random forest pick related type pairs, and a fine-tuned cross-encoder decides
+    which type of each pair is the parent.
 
     ``fit`` trains two models on the training is-a pairs:
 
-    1. A random forest that tells related pairs from unrelated ones. For each pair (A, B) and each embedding
-       model, it sees six cosine distances: between A and B, and between A, B, "A B" and "B A". Unrelated
-       pairs are sampled at random, as many as there are is-a pairs.
-    2. A direction model: a cross-encoder (ModernBERT-large) that learns "child, parent" (label 1) against
-       "parent, child" (label 0).
+    1. A random forest that tells related pairs from unrelated ones. For each pair (A, B) and each embedding model, it
+       sees six cosine distances: between A and B, and between A, B, "A B" and "B A". Unrelated pairs are sampled at
+       random, as many as there are is-a pairs.
+    2. A direction model: a cross-encoder (ModernBERT-large) that learns "child, parent" (label 1) against "parent,
+       child" (label 0).
 
-    To predict, every pair of test types is scored by the random forest, and for each related pair the
-    direction model reads it both ways and picks the more likely child.
+    To predict, every pair of test types is scored by the random forest, and for each related pair the direction model
+    reads it both ways and picks the more likely child.
 
-    The steps are public methods too. ``get_config()`` returns the current settings. A GPU makes training
-    much faster.
+    How to use it:
+
+    1. Create the learner. Calling ``load()`` is optional (see below).
+    2. Call ``fit`` with the training data and ``task="taxonomy-discovery"``.
+    3. Call ``predict`` with the test data and the same task.
+
+    The training data is an ontology split or a list of ``{"parent": ..., "child": ...}`` pairs; the test data can also
+    be a list of types. ``predict`` returns ``{"parent": ..., "child": ...}`` dicts. A GPU makes training much faster.
 
     Example::
 
-        learner = ELLMoRFLearner()
+        learner = ELLMoRFLearner(work_dir="./results/ellmo_rf/")
         learner.load()
         learner.fit(train_data, task="taxonomy-discovery")
         predictions = learner.predict(test_data, task="taxonomy-discovery")
+
+    What ``load`` and ``fit`` do, and which methods need them:
+
+    * ``load()`` only chooses the device: a GPU when there is one, unless ``device`` is set. If you skip it, the device
+      is chosen the first time it is needed. The models load in ``fit`` and ``predict``, not here.
+    * ``fit`` trains the random forest and the direction model and saves them in ``work_dir``. ``predict`` and
+      ``find_is_a`` need it, ``select_candidate_pairs`` needs the random forest and ``orient_pairs`` the direction
+      model. You can also train one model at a time with ``train_forest`` and ``train_direction_model``.
+    * ``build_training_examples``, ``tasks_data_former`` and ``get_config`` need neither.
+
+    When you use ``LearnerPipeline``, it calls ``load`` and ``fit`` for you. Each step is also a public method, so you
+    can run the steps one by one and look at what each returns.
     """
 
     def __init__(
@@ -685,30 +986,90 @@ class ELLMoRFLearner(AutoLearner):
 
     def get_config(self) -> Dict[str, Any]:
         """
-        Return the current settings as a dict.
+        Return the current settings. Works at any time.
 
-        ``ELLMoRFLearner(**learner.get_config())`` builds a learner with the same settings.
+        After ``load`` and ``fit``, ``device`` and ``work_dir`` hold the device and the folder that were chosen.
+
+        Returns:
+            A dict with each ``__init__`` argument and its current value.
+
+        Example::
+
+            config = learner.get_config()
+            same_learner = ELLMoRFLearner(**config)  # a learner with the same settings
         """
         names = inspect.signature(type(self).__init__).parameters
         return {name: copy.deepcopy(getattr(self, name)) for name in names if name != "self"}
 
     def load(self, model_id: Optional[str] = None, **kwargs: Any) -> None:
-        """Choose the device. A ``model_id`` given here replaces the direction model (models load in ``fit``)."""
+        """
+        Choose the device: a GPU when there is one, unless ``device`` is set. The models load in ``fit``, not here.
+
+        Calling it is optional: if you skip it, the device is chosen the first time it is needed. ``LearnerPipeline``
+        calls it for you.
+
+        Args:
+            model_id: A Hugging Face model to fine-tune as the direction model instead of ``direction_model_id``.
+                ``None`` keeps ``direction_model_id``.
+            **kwargs: Not used; accepted so that every learner's ``load`` can be called the same way.
+
+        Example::
+
+            learner = ELLMoRFLearner()
+            learner.load()
+            learner.device  # 'cuda' or 'cpu'
+        """
         if model_id is not None:
             self.direction_model_id = model_id
         if self.device is None:
-            import torch
-
             self.device = "cuda" if torch.cuda.is_available() else "cpu"
 
     def tasks_data_former(self, data: Any, task: str, test: bool = False) -> Any:
-        """Give the learner the training is-a pairs, or the sorted test types."""
+        """
+        Prepare the data for ``fit`` or ``predict``. They call it for you (unless ``ontologizer=False``); needs no
+        ``load``.
+
+        Args:
+            data: An ontology split or a list of ``{"parent": ..., "child": ...}`` pairs. Test data can also be a list
+                of types.
+            task: The task. Only ``"taxonomy-discovery"`` is handled here; other tasks go to the base class.
+            test: ``True`` for test data, ``False`` for training data.
+
+        Returns:
+            For training data, ``(child, parent)`` pairs; for test data, the unique types, sorted.
+
+        Raises:
+            ValueError: If an item of the training data is neither a dict nor a pair.
+            KeyError: If a dict in the training data has no ``"parent"`` or ``"child"``.
+
+        Example:
+            >>> learner = ELLMoRFLearner()
+            >>> learner.tasks_data_former([{"parent": "animal", "child": "dog"}], task="taxonomy-discovery")
+            [('dog', 'animal')]
+        """
         if task != "taxonomy-discovery":
             return super().tasks_data_former(data, task, test)
         return self._read_types(data) if test else self._read_pairs(data)
 
     def _taxonomy_discovery(self, data: Any, test: bool = False) -> Optional[List[Dict[str, str]]]:
-        """Train both models on the is-a pairs, or find the is-a links among the test types."""
+        """
+        Do the work of ``fit`` and ``predict``, which call it.
+
+        When training, the random forest learns from all is-a pairs (``train_forest``), and the direction model from all
+        of them except the ``validation_fraction`` kept out to choose its best training pass
+        (``train_direction_model``). At test time, the is-a links among the test types are found with ``find_is_a``.
+
+        Args:
+            data: The data from ``tasks_data_former``.
+            test: ``True`` to predict, ``False`` to train.
+
+        Returns:
+            ``None`` when training; otherwise ``{"parent": ..., "child": ...}`` dicts.
+
+        Raises:
+            ValueError: If the training data holds no is-a pairs.
+            RuntimeError: If ``predict`` is called before ``fit``, or an embedding model cannot be loaded.
+        """
         if test:
             return self.find_is_a(self._read_types(data))
         pairs = self._read_pairs(data)
@@ -718,14 +1079,31 @@ class ELLMoRFLearner(AutoLearner):
         self.train_direction_model(*self._split_validation(pairs))
         return None
 
-    # ---- Public steps ----
-
     def build_training_examples(self, pairs: Any) -> List[Dict[str, Any]]:
         """
-        Return the random forest's training pairs: each is-a pair as ``(child, parent)`` with label 1, then as
-        many random unrelated pairs with label 0.
+        Return the random forest's training pairs. Needs no ``load`` or ``fit``; ``train_forest`` calls it.
 
-        ``pairs`` can be ``(child, parent)`` tuples, ``{"parent": ..., "child": ...}`` dicts or an ontology split.
+        Each is-a pair comes once as ``(child, parent)``, with label 1. Then as many unrelated pairs (label 0) are drawn
+        at random from the types of the is-a pairs, with ``negative_sampling_seed``. A drawn pair that is an is-a pair
+        in that order is skipped; the reversed order counts as unrelated. With very few types, fewer unrelated pairs may
+        be found.
+
+        Args:
+            pairs: ``(child, parent)`` tuples, ``{"parent": ..., "child": ...}`` dicts or an ontology split.
+
+        Returns:
+            ``{"entity_1": ..., "entity_2": ..., "label": ...}`` dicts: the is-a pairs first, then the unrelated pairs.
+
+        Raises:
+            ValueError: If an item is neither a dict nor a pair.
+
+        Example:
+            >>> learner = ELLMoRFLearner()
+            >>> examples = learner.build_training_examples([("dog", "animal"), ("cat", "animal")])
+            >>> examples[0]
+            {'entity_1': 'dog', 'entity_2': 'animal', 'label': 1}
+            >>> [example["label"] for example in examples]
+            [1, 1, 0, 0]
         """
         positives, pair_set, entity_set = [], set(), set()
         for child, parent in self._read_pairs(pairs):
@@ -747,12 +1125,26 @@ class ELLMoRFLearner(AutoLearner):
 
     def train_forest(self, pairs: Any) -> None:
         """
-        Train the random forest that tells related type pairs from unrelated ones (``fit`` calls this).
+        Train the random forest that tells related type pairs from unrelated ones. ``fit`` calls it; needs no ``load``.
 
-        ``learner.used_embedding_models`` lists the embedding models that could be loaded and give the features.
+        The training pairs come from ``build_training_examples``. For each embedding model in ``embedding_models``, the
+        types and the texts "A B" and "B A" are embedded, and six cosine distances per pair become the features. A model
+        that cannot be loaded without remote code is skipped; ``used_embedding_models`` lists the ones used. The forest
+        is saved as ``random_forest_model.pkl`` in ``work_dir``.
+
+        Args:
+            pairs: ``(child, parent)`` tuples, ``{"parent": ..., "child": ...}`` dicts or an ontology split.
+
+        Raises:
+            RuntimeError: If none of the embedding models can be loaded.
+            ValueError: If an item is neither a dict nor a pair.
+
+        Example::
+
+            learner = ELLMoRFLearner(work_dir="./results/ellmo_rf/")
+            learner.train_forest([("dog", "animal"), ("cat", "animal"), ("oak", "tree")])
+            learner.used_embedding_models  # for example: ['bge-m3', 'e5-multilingual-large', 'mpnet', ...]
         """
-        from sklearn.ensemble import RandomForestClassifier
-
         examples = self.build_training_examples(pairs)
         entities = sorted({e for ex in examples for e in (ex["entity_1"], ex["entity_2"])})
         pair_texts = sorted({t for ex in examples for t in (f"{ex['entity_1']} {ex['entity_2']}",
@@ -790,15 +1182,29 @@ class ELLMoRFLearner(AutoLearner):
 
     def train_direction_model(self, pairs: Any, validation_pairs: Any = None) -> None:
         """
-        Fine-tune the direction model on ``(child, parent)`` = 1 and ``(parent, child)`` = 0 (``fit`` calls this).
+        Fine-tune the direction model. ``fit`` calls it; needs no ``load``.
 
-        With ``validation_pairs``, the training pass with the best accuracy on them is kept; otherwise the last
-        pass is kept. The model is saved in ``work_dir``.
+        The model (``direction_model_id``) learns ``(child, parent)`` as label 1 and ``(parent, child)`` as label 0;
+        with ``normalize_direction_training_labels``, the type names are cleaned first. Training runs for
+        ``direction_epochs`` passes, with mixed precision on a GPU. Before each pass, one batch iterator is made and
+        dropped: it uses up one random number, which sets the batch order of the pass. With ``validation_pairs``, the
+        pass with the best accuracy on them is kept; otherwise the last pass is kept. The model is saved in the folder
+        ``direction_model`` in ``work_dir``.
+
+        Args:
+            pairs: The training is-a pairs: ``(child, parent)`` tuples, ``{"parent": ..., "child": ...}`` dicts or an
+                ontology split.
+            validation_pairs: Is-a pairs to choose the best pass with, in the same forms. ``None`` keeps the last pass.
+
+        Raises:
+            ValueError: If there are no pairs to train on, or an item is neither a dict nor a pair.
+
+        Example::
+
+            learner = ELLMoRFLearner(work_dir="./results/ellmo_rf/")
+            learner.train_direction_model([("dog", "animal"), ("cat", "animal")], validation_pairs=[("oak", "tree")])
+            learner.direction_model_dir  # './results/ellmo_rf/direction_model'
         """
-        import torch
-        from torch.utils.data import DataLoader
-        from transformers import AutoModelForSequenceClassification, AutoTokenizer, get_linear_schedule_with_warmup
-
         self._seed_everything(self.direction_seed)
         train_rows = self._direction_rows(pairs)
         val_rows = self._direction_rows(validation_pairs) if validation_pairs else []
@@ -811,7 +1217,6 @@ class ELLMoRFLearner(AutoLearner):
                             max_length=self.direction_max_length, padding=True, return_tensors="pt")
             enc["labels"] = torch.tensor([x["label"] for x in batch], dtype=torch.long)
             return enc
-
         train_loader = DataLoader(train_rows, batch_size=self.direction_train_batch_size, shuffle=True,
                                   collate_fn=collate)
         val_loader = DataLoader(val_rows, batch_size=self.direction_eval_batch_size, shuffle=False,
@@ -831,7 +1236,6 @@ class ELLMoRFLearner(AutoLearner):
         os.makedirs(best_dir, exist_ok=True)
         for _ in range(self.direction_epochs):
             model.train()
-            # An unused iterator first: it draws one random number, which fixes the batch order of each pass.
             iter(train_loader)
             for batch in train_loader:
                 labels = batch["labels"].to(device)
@@ -854,11 +1258,30 @@ class ELLMoRFLearner(AutoLearner):
 
     def select_candidate_pairs(self, types: Sequence[str]) -> List[Dict[str, Any]]:
         """
-        Score every pair of ``types`` with the random forest and return the related ones as
-        ``{"entity_a": ..., "entity_b": ..., "probability": ...}``, in the order the pairs were scored.
-        """
-        import torch
+        Find the related pairs among ``types`` with the random forest. Call ``fit`` (or ``train_forest``) first: it
+        trains the random forest.
 
+        Every pair of the unique, sorted types is embedded with the embedding models used in training, in chunks of
+        ``test_pair_chunk_size`` pairs to bound memory, and scored. Pairs with a probability of at least
+        ``forest_threshold`` are kept.
+
+        Args:
+            types: The types, or an ontology split or list of pairs whose types are used.
+
+        Returns:
+            ``{"entity_a": ..., "entity_b": ..., "probability": ...}`` dicts, in the order the pairs were scored
+            (``entity_a`` comes first in the sorted types). This order says nothing about which type is the parent.
+
+        Raises:
+            RuntimeError: If the random forest has not been trained, or an embedding model used in training cannot be
+                loaded now.
+
+        Example::
+
+            learner.fit(train_data, task="taxonomy-discovery")
+            learner.select_candidate_pairs(["animal", "cat", "dog", "oak"])
+            # for example: [{'entity_a': 'animal', 'entity_b': 'cat', 'probability': 0.83}, ...]
+        """
         if self.forest is None:
             raise RuntimeError("Train the random forest first, with fit() or train_forest().")
         entities = self._read_types(types)
@@ -904,14 +1327,28 @@ class ELLMoRFLearner(AutoLearner):
 
     def orient_pairs(self, candidates: Sequence[Any]) -> List[Tuple[str, str]]:
         """
-        Read each related pair both ways with the direction model and return ``(child, parent)`` pairs.
+        Decide which type of each related pair is the child. Call ``fit`` (or ``train_direction_model``) first: it
+        trains the direction model.
 
-        ``candidates`` are ``select_candidate_pairs`` results or ``(a, b)`` tuples. Each pair is kept once,
-        in alphabetical order.
+        Each pair is read both ways, "A, B" and "B, A", and the way with the higher "child, parent" probability wins; on
+        a tie, the type that comes first alphabetically is the child. Each pair is kept once, whichever way round it is
+        given; empty names and self-pairs are skipped.
+
+        Args:
+            candidates: ``select_candidate_pairs`` results, or ``(a, b)`` tuples.
+
+        Returns:
+            ``(child, parent)`` pairs, sorted alphabetically by their two types.
+
+        Raises:
+            RuntimeError: If the direction model has not been trained.
+
+        Example::
+
+            learner.fit(train_data, task="taxonomy-discovery")
+            learner.orient_pairs([("animal", "dog"), ("cat", "mammal")])
+            # for example: [('dog', 'animal'), ('cat', 'mammal')]
         """
-        import torch
-        from transformers import AutoModelForSequenceClassification, AutoTokenizer
-
         if self.direction_model_dir is None:
             raise RuntimeError("Train the direction model first, with fit() or train_direction_model().")
         unique: Dict[Tuple[str, str], bool] = {}
@@ -946,39 +1383,76 @@ class ELLMoRFLearner(AutoLearner):
 
     def find_is_a(self, types: Sequence[str]) -> List[Dict[str, str]]:
         """
-        Find the is-a links among ``types`` and return them as ``{"parent": ..., "child": ...}`` dicts.
+        Find the is-a links among ``types``. Call ``fit`` first: it trains both models.
 
-        The types are sorted, every pair is scored by the random forest, and each related pair is oriented by the
-        direction model.
+        ``predict`` calls this with the test types. It runs ``select_candidate_pairs``, then ``orient_pairs``.
+
+        Args:
+            types: The types, or an ontology split or list of pairs whose types are used.
+
+        Returns:
+            ``{"parent": ..., "child": ...}`` dicts, sorted alphabetically by their two types.
+
+        Raises:
+            RuntimeError: If ``fit`` has not been called, or an embedding model used in training cannot be loaded now.
+
+        Example::
+
+            learner.fit(train_data, task="taxonomy-discovery")
+            learner.find_is_a(["animal", "cat", "dog", "mammal"])
+            # for example: [{'parent': 'animal', 'child': 'cat'}, {'parent': 'mammal', 'child': 'cat'}, ...]
         """
         return [{"parent": parent, "child": child}
                 for child, parent in self.orient_pairs(self.select_candidate_pairs(types))]
 
-    # ---- Helpers ----
-
     def _distance_names(self) -> List[str]:
-        """Names of the six distances computed per embedding model."""
+        """
+        Name the six cosine distances computed per embedding model, in the order they are computed.
+
+        Returns:
+            The six names, such as ``"single_single_cosine_distance"`` (the distance between A and B).
+        """
         return ["single_single_cosine_distance", "ab_ba_cosine_distance", "a_ab_cosine_distance",
                 "b_ab_cosine_distance", "a_ba_cosine_distance", "b_ba_cosine_distance"]
 
     def _feature_columns(self) -> List[str]:
-        """The random forest's feature names, sorted."""
+        """
+        Name the random forest's features: each used embedding model's ``feature_prefix`` with each distance name.
+
+        Returns:
+            The feature names, sorted; the forest's columns are in this order.
+        """
         return sorted(f"{self.embedding_models[name]['feature_prefix']}_{suffix}"
                       for name in self.used_embedding_models for suffix in self._distance_names())
 
     def _load_embedding_model(self, spec: Dict[str, str]) -> Any:
-        """Load a sentence-transformers model without remote code; ``None`` if it cannot be loaded."""
-        from sentence_transformers import SentenceTransformer
+        """
+        Load one sentence-transformers embedding model on the chosen device, without remote code.
 
+        Args:
+            spec: One entry of ``embedding_models``; its ``"hf_name"`` is loaded.
+
+        Returns:
+            The model, or ``None`` if it cannot be loaded (for example because it needs ``trust_remote_code``).
+        """
         try:
             return SentenceTransformer(spec["hf_name"], device=self._torch_device(), trust_remote_code=False)
         except Exception:
             return None
 
     def _embed_list(self, model: Any, texts: List[str], prefix: str, batch_size: int) -> Any:
-        """Embed texts in batches (normalized) and return one CPU tensor."""
-        import torch
+        """
+        Embed texts in batches. The embeddings have length 1, so a dot product gives the cosine similarity.
 
+        Args:
+            model: A sentence-transformers model.
+            texts: The texts.
+            prefix: Text put before every text; some models expect one, such as ``"query: "``.
+            batch_size: Texts per batch.
+
+        Returns:
+            One CPU tensor with a row per text.
+        """
         prefixed = [prefix + t for t in texts] if prefix else texts
         parts = []
         with torch.inference_mode():
@@ -989,18 +1463,55 @@ class ELLMoRFLearner(AutoLearner):
         return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
 
     def _embed(self, model: Any, texts: List[str], prefix: str, batch_size: int) -> Dict[str, Any]:
-        """Embed texts and return ``{text: embedding}``."""
+        """
+        Embed texts and return each text's embedding.
+
+        Args:
+            model: A sentence-transformers model.
+            texts: The texts.
+            prefix: Text put before every text; some models expect one, such as ``"query: "``.
+            batch_size: Texts per batch.
+
+        Returns:
+            ``{text: embedding}``.
+        """
         vectors = self._embed_list(model, texts, prefix, batch_size)
         return {text: vectors[i] for i, text in enumerate(texts)}
 
     def _normalize_label(self, label: str) -> str:
-        """Turn hyphens and underscores into spaces and split joined words."""
+        """
+        Clean a type name for the direction model's training.
+
+        Hyphens, dashes and underscores become spaces, joined words are split before a capital letter ("MediaType"
+        becomes "Media Type"), and runs of spaces become one.
+
+        Args:
+            label: The type name.
+
+        Returns:
+            The cleaned name.
+        """
         text = re.sub(r"[‐‑‒–—−\-]", " ", str(label)).replace("_", " ")
         text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)
         return re.sub(r"\s+", " ", text).strip()
 
     def _direction_rows(self, pairs: Any) -> List[Dict[str, Any]]:
-        """Build the direction model's rows: ``(child, parent)`` = 1 and ``(parent, child)`` = 0."""
+        """
+        Build the direction model's rows from is-a pairs. Used by ``train_direction_model``.
+
+        Each pair gives ``(child, parent)`` with label 1 and ``(parent, child)`` with label 0. With
+        ``normalize_direction_training_labels``, the names are cleaned first (``_normalize_label``), and pairs that
+        become empty or repeat a cleaned pair are skipped. Self-links and repeated rows are always skipped.
+
+        Args:
+            pairs: ``(child, parent)`` tuples, ``{"parent": ..., "child": ...}`` dicts or an ontology split.
+
+        Returns:
+            ``{"text_a": ..., "text_b": ..., "label": ...}`` dicts.
+
+        Raises:
+            ValueError: If an item is neither a dict nor a pair.
+        """
         rows, seen, cleaned_edges = [], set(), set()
         for child, parent in self._read_pairs(pairs):
             if self.normalize_direction_training_labels:
@@ -1017,12 +1528,23 @@ class ELLMoRFLearner(AutoLearner):
         return rows
 
     def _direction_accuracy(self, model: Any, loader: Any, device: Any) -> float:
-        """Accuracy of the direction model on the validation pairs."""
-        import torch
+        """
+        Measure the direction model's accuracy on the validation pairs. Used by ``train_direction_model``.
 
+        The model is switched to evaluation mode. As in training, one batch iterator is made and dropped first: it uses
+        up one random number.
+
+        Args:
+            model: The direction model.
+            loader: The validation pairs, in batches.
+            device: The torch device the model is on.
+
+        Returns:
+            The share of rows whose label is predicted correctly; 0.0 when there are no rows.
+        """
         model.eval()
         truth, guesses = [], []
-        iter(loader)  # an unused iterator first, as in training
+        iter(loader)
         with torch.no_grad():
             for batch in loader:
                 logits = model(input_ids=batch["input_ids"].to(device),
@@ -1033,7 +1555,18 @@ class ELLMoRFLearner(AutoLearner):
         return float(np.mean(np.array(truth) == np.array(guesses))) if truth else 0.0
 
     def _split_validation(self, pairs: List[Tuple[str, str]]) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]:
-        """Keep ``validation_fraction`` of the pairs out for validation (at random, with ``direction_seed``)."""
+        """
+        Keep ``validation_fraction`` of the is-a pairs out for validation. Used by ``fit``.
+
+        The pairs to keep out are drawn at random with ``direction_seed``. If the share rounds to no pairs or to all
+        pairs, nothing is kept out.
+
+        Args:
+            pairs: ``(child, parent)`` pairs.
+
+        Returns:
+            The training pairs and the validation pairs, each in their original order.
+        """
         count = int(round(len(pairs) * float(self.validation_fraction or 0)))
         if count <= 0 or count >= len(pairs):
             return pairs, []
@@ -1044,9 +1577,12 @@ class ELLMoRFLearner(AutoLearner):
                 [p for i, p in enumerate(pairs) if i in held_out])
 
     def _seed_everything(self, seed: int) -> None:
-        """Seed Python, NumPy and PyTorch."""
-        import torch
+        """
+        Seed the random numbers of Python, NumPy and PyTorch (on the GPU too), so that training can be repeated.
 
+        Args:
+            seed: The seed.
+        """
         random.seed(seed)
         np.random.seed(seed)
         torch.manual_seed(seed)
@@ -1054,28 +1590,54 @@ class ELLMoRFLearner(AutoLearner):
             torch.cuda.manual_seed_all(seed)
 
     def _torch_device(self) -> str:
-        """The device to use."""
+        """
+        Return the device to use, choosing it with ``load`` if that has not been done.
+
+        Returns:
+            ``device``: ``"cuda"`` or ``"cpu"``, or the device that was set.
+        """
         if self.device is None:
             self.load()
         return self.device
 
     def _free_memory(self) -> None:
-        """Free memory between the heavy steps."""
-        import torch
-
+        """
+        Free memory between the heavy steps: Python's unused objects and PyTorch's cached GPU memory.
+        """
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
     def _work_path(self) -> str:
-        """The folder for trained models (a temporary one if ``work_dir`` is not set)."""
+        """
+        Return the folder for the trained models, and create it if needed.
+
+        If ``work_dir`` is not set, a new temporary folder is made and kept in ``work_dir``.
+
+        Returns:
+            The folder's path.
+        """
         if self.work_dir is None:
             self.work_dir = tempfile.mkdtemp(prefix="ellmo_taxonomy_")
         os.makedirs(self.work_dir, exist_ok=True)
         return self.work_dir
 
     def _read_pairs(self, data: Any) -> List[Tuple[str, str]]:
-        """Return ``(child, parent)`` pairs from an ontology split, ``{"parent", "child"}`` dicts or tuples."""
+        """
+        Collect the is-a pairs in the data. Used by ``tasks_data_former``, ``_taxonomy_discovery`` and the training
+        steps.
+
+        Args:
+            data: An ontology split (its is-a links), ``{"parent": ..., "child": ...}`` dicts, or ``(child, parent)`` or
+                ``(child, relation, parent)`` tuples.
+
+        Returns:
+            ``(child, parent)`` pairs as text, in the order given.
+
+        Raises:
+            ValueError: If an item is neither a dict nor a tuple or list of two or three items.
+            KeyError: If a dict has no ``"parent"`` or ``"child"``.
+        """
         if hasattr(data, "type_taxonomies"):
             return [(str(r.child), str(r.parent)) for r in data.type_taxonomies.taxonomies]
         pairs = []
@@ -1089,7 +1651,16 @@ class ELLMoRFLearner(AutoLearner):
         return pairs
 
     def _read_types(self, data: Any) -> List[str]:
-        """Return the sorted, unique types of an ontology split, a list of types, or a list of pairs."""
+        """
+        Collect the types in the data. Used by ``tasks_data_former`` and ``_taxonomy_discovery``.
+
+        Args:
+            data: An ontology split (its is-a links are used), ``{"parent": ..., "child": ...}`` dicts,
+                ``(child, parent)`` tuples (their first and last items are used) or types.
+
+        Returns:
+            The unique types, sorted, without spaces at either end; empty ones are left out.
+        """
         if hasattr(data, "type_taxonomies"):
             items = [v for rel in data.type_taxonomies.taxonomies for v in (rel.parent, rel.child)]
         else:
@@ -1106,25 +1677,41 @@ class ELLMoRFLearner(AutoLearner):
 
 class ELLMoSFTLearner(AutoLearner):
     """
-    Three-way cross-encoder: one fine-tuned model reads a type pair (A, B) and says
-    "A is-a B", "B is-a A" or "not related".
+    Three-way cross-encoder: one fine-tuned model reads a type pair (A, B) and says "A is-a B", "B is-a A" or "not
+    related".
 
-    ``fit`` fine-tunes a cross-encoder (ModernBERT-large) on three kinds of training pairs: each is-a pair as
-    (child, parent) with label 1, the same pair reversed with label 2, and random unrelated pairs with label 0.
-    Part of the training pairs (``validation_fraction``) is kept out, and the training pass that scores best on
-    it is kept.
+    ``fit`` fine-tunes a cross-encoder (ModernBERT-large) on three kinds of training pairs: each is-a pair as (child,
+    parent) with label 1, the same pair reversed with label 2, and random unrelated pairs with label 0. Part of the is-a
+    pairs (``validation_fraction``) is kept out, and the weights that score best on it are kept.
 
     To predict, every pair of test types is classified, and labels 1 and 2 become is-a links.
 
-    The steps are public methods too. ``get_config()`` returns the current settings. A GPU makes training
-    much faster.
+    How to use it:
+
+    1. Create the learner. Calling ``load()`` is optional (see below).
+    2. Call ``fit`` with the training data and ``task="taxonomy-discovery"``.
+    3. Call ``predict`` with the test data and the same task.
+
+    The training data is an ontology split or a list of ``{"parent": ..., "child": ...}`` pairs; the test data can also
+    be a list of types. ``predict`` returns ``{"parent": ..., "child": ...}`` dicts. A GPU makes training much faster.
 
     Example::
 
-        learner = ELLMoSFTLearner()
+        learner = ELLMoSFTLearner(work_dir="./results/ellmo_sft/")
         learner.load()
         learner.fit(train_data, task="taxonomy-discovery")
         predictions = learner.predict(test_data, task="taxonomy-discovery")
+
+    What ``load`` and ``fit`` do, and which methods need them:
+
+    * ``load()`` only chooses the device: a GPU when there is one, unless ``device`` is set. If you skip it, the device
+      is chosen the first time it is needed. The model loads in ``fit`` and ``predict``, not here.
+    * ``fit`` fine-tunes the model and saves its weights in ``work_dir``. ``predict``, ``find_is_a`` and
+      ``classify_pairs`` need it. You can also train with ``train``.
+    * ``build_training_examples``, ``tasks_data_former`` and ``get_config`` need neither.
+
+    When you use ``LearnerPipeline``, it calls ``load`` and ``fit`` for you. Each step is also a public method, so you
+    can run the steps one by one and look at what each returns.
     """
 
     def __init__(
@@ -1205,30 +1792,88 @@ class ELLMoSFTLearner(AutoLearner):
 
     def get_config(self) -> Dict[str, Any]:
         """
-        Return the current settings as a dict.
+        Return the current settings. Works at any time.
 
-        ``ELLMoSFTLearner(**learner.get_config())`` builds a learner with the same settings.
+        After ``load`` and ``fit``, ``device`` and ``work_dir`` hold the device and the folder that were chosen.
+
+        Returns:
+            A dict with each ``__init__`` argument and its current value.
+
+        Example::
+
+            config = learner.get_config()
+            same_learner = ELLMoSFTLearner(**config)  # a learner with the same settings
         """
         names = inspect.signature(type(self).__init__).parameters
         return {name: copy.deepcopy(getattr(self, name)) for name in names if name != "self"}
 
     def load(self, model_id: Optional[str] = None, **kwargs: Any) -> None:
-        """Choose the device. A ``model_id`` given here replaces the model (it loads in ``fit``)."""
+        """
+        Choose the device: a GPU when there is one, unless ``device`` is set. The model loads in ``fit``, not here.
+
+        Calling it is optional: if you skip it, the device is chosen the first time it is needed. ``LearnerPipeline``
+        calls it for you.
+
+        Args:
+            model_id: A Hugging Face model to fine-tune instead of ``model_id``. ``None`` keeps ``model_id``.
+            **kwargs: Not used; accepted so that every learner's ``load`` can be called the same way.
+
+        Example::
+
+            learner = ELLMoSFTLearner()
+            learner.load()
+            learner.device  # 'cuda' or 'cpu'
+        """
         if model_id is not None:
             self.model_id = model_id
         if self.device is None:
-            import torch
-
             self.device = "cuda" if torch.cuda.is_available() else "cpu"
 
     def tasks_data_former(self, data: Any, task: str, test: bool = False) -> Any:
-        """Give the learner the training is-a pairs, or the sorted test types."""
+        """
+        Prepare the data for ``fit`` or ``predict``. They call it for you (unless ``ontologizer=False``); needs no
+        ``load``.
+
+        Args:
+            data: An ontology split or a list of ``{"parent": ..., "child": ...}`` pairs. Test data can also be a list
+                of types.
+            task: The task. Only ``"taxonomy-discovery"`` is handled here; other tasks go to the base class.
+            test: ``True`` for test data, ``False`` for training data.
+
+        Returns:
+            For training data, ``(child, parent)`` pairs; for test data, the unique types, sorted.
+
+        Raises:
+            ValueError: If an item of the training data is neither a dict nor a pair.
+            KeyError: If a dict in the training data has no ``"parent"`` or ``"child"``.
+
+        Example:
+            >>> learner = ELLMoSFTLearner()
+            >>> learner.tasks_data_former([{"parent": "animal", "child": "dog"}], task="taxonomy-discovery")
+            [('dog', 'animal')]
+        """
         if task != "taxonomy-discovery":
             return super().tasks_data_former(data, task, test)
         return self._read_types(data) if test else self._read_pairs(data)
 
     def _taxonomy_discovery(self, data: Any, test: bool = False) -> Optional[List[Dict[str, str]]]:
-        """Fine-tune the model on the is-a pairs, or find the is-a links among the test types."""
+        """
+        Do the work of ``fit`` and ``predict``, which call it.
+
+        When training, the model is fine-tuned on all is-a pairs except the ``validation_fraction`` kept out to choose
+        the best weights (``train``). At test time, the is-a links among the test types are found with ``find_is_a``.
+
+        Args:
+            data: The data from ``tasks_data_former``.
+            test: ``True`` to predict, ``False`` to train.
+
+        Returns:
+            ``None`` when training; otherwise ``{"parent": ..., "child": ...}`` dicts.
+
+        Raises:
+            ValueError: If the training data holds no is-a pairs.
+            RuntimeError: If ``predict`` is called before ``fit``.
+        """
         if test:
             return self.find_is_a(self._read_types(data))
         pairs = self._read_pairs(data)
@@ -1237,14 +1882,29 @@ class ELLMoSFTLearner(AutoLearner):
         self.train(*self._split_validation(pairs))
         return None
 
-    # ---- Public steps ----
-
     def build_training_examples(self, pairs: Any) -> List[Tuple[str, str, int]]:
         """
-        Return the training pairs as ``(a, b, label)``: 1 for (child, parent), 2 for (parent, child) and 0 for
-        unrelated pairs, shuffled.
+        Return the training examples. Needs no ``load`` or ``fit``; ``train`` calls it.
 
-        ``pairs`` can be ``(child, parent)`` tuples, ``{"parent": ..., "child": ...}`` dicts or an ontology split.
+        Each is-a pair gives ``(child, parent, 1)`` and ``(parent, child, 2)``, once. Then ``negative_ratio`` unrelated
+        pairs per is-a pair are drawn at random from the types, with ``seed``; pairs that are linked either way are
+        skipped. With very few types, fewer unrelated pairs may be found. Type names lose spaces at either end, and the
+        examples are shuffled with ``seed``.
+
+        Args:
+            pairs: ``(child, parent)`` tuples, ``{"parent": ..., "child": ...}`` dicts or an ontology split.
+
+        Returns:
+            ``(a, b, label)`` tuples.
+
+        Raises:
+            ValueError: If an item is neither a dict nor a pair.
+
+        Example:
+            >>> learner = ELLMoSFTLearner()
+            >>> examples = learner.build_training_examples([("dog", "animal"), ("oak", "tree")])
+            >>> sorted(label for _, _, label in examples)
+            [0, 0, 1, 1, 2, 2]
         """
         rng = random.Random(self.seed)
         directed: Set[Tuple[str, str]] = set()
@@ -1274,16 +1934,34 @@ class ELLMoSFTLearner(AutoLearner):
 
     def train(self, pairs: Any, validation_pairs: Any = None) -> None:
         """
-        Fine-tune the three-way model on ``pairs`` (``fit`` calls this with the training pairs).
+        Fine-tune the three-way model. ``fit`` calls it with the training pairs; needs no ``load``.
 
-        With ``validation_pairs``, the model is scored on them before training and after each pass (or every
-        ``evaluate_every_n_batches`` steps), and the best one is kept; otherwise the last one is kept. The model
-        is saved in ``work_dir``.
+        The training examples come from ``build_training_examples``. Training runs for ``epochs`` passes of at most
+        ``max_train_batches`` steps each, with mixed precision on a GPU when ``mixed_precision`` is on. With
+        ``freeze_backbone``, only the classification head learns.
+
+        With ``validation_pairs``, the model is scored on their examples (built the same way) before training and after
+        each pass, or every ``evaluate_every_n_batches`` steps with ``evaluate_every_batch``, and the weights with the
+        best accuracy are kept. After a check in the middle of a pass, training goes on in evaluation mode (dropout off)
+        until the next pass starts. Without ``validation_pairs``, the last weights are kept. The weights are saved as
+        ``best_model.pt`` in ``work_dir``.
+
+        Args:
+            pairs: The training is-a pairs: ``(child, parent)`` tuples, ``{"parent": ..., "child": ...}`` dicts or an
+                ontology split.
+            validation_pairs: Is-a pairs to choose the best weights with, in the same forms. ``None`` keeps the last
+                weights.
+
+        Raises:
+            ValueError: If there are no pairs to train on, an item is neither a dict nor a pair, or ``freeze_backbone``
+                is on and the model has no ``base_model``.
+
+        Example::
+
+            learner = ELLMoSFTLearner(epochs=1, work_dir="./results/ellmo_sft/")
+            learner.train([("dog", "animal"), ("cat", "animal"), ("oak", "tree")])
+            learner.model_path  # './results/ellmo_sft/best_model.pt'
         """
-        import torch
-        from torch.utils.data import DataLoader
-        from transformers import AutoModelForSequenceClassification, AutoTokenizer, get_linear_schedule_with_warmup
-
         random.seed(self.seed)
         torch.manual_seed(self.seed)
         if torch.cuda.is_available():
@@ -1308,7 +1986,6 @@ class ELLMoSFTLearner(AutoLearner):
             enc = tokenizer([x[0] for x in batch], [x[1] for x in batch], **options)
             enc["labels"] = torch.tensor([x[2] for x in batch], dtype=torch.long)
             return enc
-
         train_loader = DataLoader(train_examples, batch_size=self.train_batch_size, shuffle=True,
                                   num_workers=self.dataloader_workers, collate_fn=collate)
         val_loader = DataLoader(val_examples, batch_size=self.eval_batch_size, shuffle=False,
@@ -1332,7 +2009,6 @@ class ELLMoSFTLearner(AutoLearner):
             if accuracy > best_accuracy:
                 best_accuracy = accuracy
                 torch.save(model.state_dict(), best_path)
-
         if val_examples:
             keep_if_best()
         for _ in range(self.epochs):
@@ -1348,7 +2024,7 @@ class ELLMoSFTLearner(AutoLearner):
                 scheduler.step()
                 every = max(int(self.evaluate_every_n_batches), 1)
                 if val_examples and self.evaluate_every_batch and batch_index % every == 0:
-                    keep_if_best()  # training then goes on in eval mode until the next pass
+                    keep_if_best()
                 if self.max_train_batches is not None and batch_index >= self.max_train_batches:
                     break
             if val_examples and not self.evaluate_every_batch:
@@ -1361,16 +2037,25 @@ class ELLMoSFTLearner(AutoLearner):
 
     def classify_pairs(self, pairs: Sequence[Tuple[str, str]]) -> List[int]:
         """
-        Classify ``(a, b)`` pairs with the trained model: 0 = not related, 1 = a is-a b, 2 = b is-a a.
+        Classify type pairs with the trained model. Call ``fit`` (or ``train``) first: it trains the model.
+
+        The model is built from ``model_id`` with the trained weights, for each call.
+
+        Args:
+            pairs: ``(a, b)`` pairs.
+
+        Returns:
+            One label per pair: 0 = not related, 1 = a is-a b, 2 = b is-a a.
+
+        Raises:
+            RuntimeError: If the model has not been trained.
 
         Example::
 
-            >>> learner.classify_pairs([("dog", "animal"), ("animal", "dog"), ("dog", "car")])
-            [1, 2, 0]
+            learner.fit(train_data, task="taxonomy-discovery")
+            learner.classify_pairs([("dog", "animal"), ("animal", "dog"), ("dog", "car")])
+            # for example: [1, 2, 0]
         """
-        import torch
-        from transformers import AutoModelForSequenceClassification, AutoTokenizer
-
         if self.model_path is None:
             raise RuntimeError("Train the model first, with fit() or train().")
         pairs = list(pairs)
@@ -1397,9 +2082,25 @@ class ELLMoSFTLearner(AutoLearner):
 
     def find_is_a(self, types: Sequence[str]) -> List[Dict[str, str]]:
         """
-        Find the is-a links among ``types`` and return them as ``{"parent": ..., "child": ...}`` dicts.
+        Find the is-a links among ``types``. Call ``fit`` first: it trains the model.
 
-        The types are sorted and every pair is classified once, in the order (first, second).
+        ``predict`` calls this with the test types. The types are made unique and sorted, and every pair is classified
+        once, as (first, second) in that order.
+
+        Args:
+            types: The types, or an ontology split or list of pairs whose types are used.
+
+        Returns:
+            ``{"parent": ..., "child": ...}`` dicts, in the order of the pairs.
+
+        Raises:
+            RuntimeError: If ``fit`` has not been called.
+
+        Example::
+
+            learner.fit(train_data, task="taxonomy-discovery")
+            learner.find_is_a(["animal", "cat", "dog", "mammal"])
+            # for example: [{'parent': 'animal', 'child': 'cat'}, {'parent': 'animal', 'child': 'dog'}, ...]
         """
         entities = self._read_types(types)
         pairs = list(itertools.combinations(entities, 2))
@@ -1411,12 +2112,20 @@ class ELLMoSFTLearner(AutoLearner):
                 links.append({"parent": link[1], "child": link[0]})
         return links
 
-    # ---- Helpers ----
-
     def _accuracy(self, model: Any, loader: Any, device: Any) -> float:
-        """Share of validation pairs whose label the model gets right."""
-        import torch
+        """
+        Measure the model's accuracy on the validation examples. Used by ``train``.
 
+        The model is switched to evaluation mode.
+
+        Args:
+            model: The model.
+            loader: The validation examples, in batches.
+            device: The torch device the model is on.
+
+        Returns:
+            The share of examples whose label (0, 1 or 2) is predicted correctly.
+        """
         model.eval()
         logits, labels = [], []
         with torch.no_grad():
@@ -1427,7 +2136,18 @@ class ELLMoSFTLearner(AutoLearner):
         return float((torch.cat(logits).argmax(dim=-1) == torch.cat(labels)).float().mean().item())
 
     def _split_validation(self, pairs: List[Tuple[str, str]]) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]:
-        """Keep ``validation_fraction`` of the pairs out for validation (at random, with ``seed``)."""
+        """
+        Keep ``validation_fraction`` of the is-a pairs out for validation. Used by ``fit``.
+
+        The pairs to keep out are drawn at random with ``seed``. If the share rounds to no pairs or to all pairs,
+        nothing is kept out.
+
+        Args:
+            pairs: ``(child, parent)`` pairs.
+
+        Returns:
+            The training pairs and the validation pairs, each in their original order.
+        """
         count = int(round(len(pairs) * float(self.validation_fraction or 0)))
         if count <= 0 or count >= len(pairs):
             return pairs, []
@@ -1438,28 +2158,54 @@ class ELLMoSFTLearner(AutoLearner):
                 [p for i, p in enumerate(pairs) if i in held_out])
 
     def _torch_device(self) -> str:
-        """The device to use."""
+        """
+        Return the device to use, choosing it with ``load`` if that has not been done.
+
+        Returns:
+            ``device``: ``"cuda"`` or ``"cpu"``, or the device that was set.
+        """
         if self.device is None:
             self.load()
         return self.device
 
     def _free_memory(self) -> None:
-        """Free memory after training or prediction."""
-        import torch
-
+        """
+        Free memory after training or prediction: Python's unused objects and PyTorch's cached GPU memory.
+        """
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
     def _work_path(self) -> str:
-        """The folder for the trained model (a temporary one if ``work_dir`` is not set)."""
+        """
+        Return the folder for the trained model, and create it if needed.
+
+        If ``work_dir`` is not set, a new temporary folder is made and kept in ``work_dir``.
+
+        Returns:
+            The folder's path.
+        """
         if self.work_dir is None:
             self.work_dir = tempfile.mkdtemp(prefix="ellmo_taxonomy_")
         os.makedirs(self.work_dir, exist_ok=True)
         return self.work_dir
 
     def _read_pairs(self, data: Any) -> List[Tuple[str, str]]:
-        """Return ``(child, parent)`` pairs from an ontology split, ``{"parent", "child"}`` dicts or tuples."""
+        """
+        Collect the is-a pairs in the data. Used by ``tasks_data_former``, ``_taxonomy_discovery`` and the training
+        steps.
+
+        Args:
+            data: An ontology split (its is-a links), ``{"parent": ..., "child": ...}`` dicts, or ``(child, parent)`` or
+                ``(child, relation, parent)`` tuples.
+
+        Returns:
+            ``(child, parent)`` pairs as text, in the order given.
+
+        Raises:
+            ValueError: If an item is neither a dict nor a tuple or list of two or three items.
+            KeyError: If a dict has no ``"parent"`` or ``"child"``.
+        """
         if hasattr(data, "type_taxonomies"):
             return [(str(r.child), str(r.parent)) for r in data.type_taxonomies.taxonomies]
         pairs = []
@@ -1473,7 +2219,16 @@ class ELLMoSFTLearner(AutoLearner):
         return pairs
 
     def _read_types(self, data: Any) -> List[str]:
-        """Return the sorted, unique types of an ontology split, a list of types, or a list of pairs."""
+        """
+        Collect the types in the data. Used by ``tasks_data_former`` and ``_taxonomy_discovery``.
+
+        Args:
+            data: An ontology split (its is-a links are used), ``{"parent": ..., "child": ...}`` dicts,
+                ``(child, parent)`` tuples (their first and last items are used) or types.
+
+        Returns:
+            The unique types, sorted, without spaces at either end; empty ones are left out.
+        """
         if hasattr(data, "type_taxonomies"):
             items = [v for rel in data.type_taxonomies.taxonomies for v in (rel.parent, rel.child)]
         else:

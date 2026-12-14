@@ -11,8 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
-
 import ast
 import copy
 import gc
@@ -22,22 +20,76 @@ import re
 import string
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
-
+import torch
+from datasets import Dataset
+from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
+from sklearn.model_selection import train_test_split
 from tqdm import tqdm
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    BitsAndBytesConfig,
+    DataCollatorForLanguageModeling,
+    EarlyStoppingCallback,
+    Trainer,
+    TrainingArguments,
+    set_seed,
+)
 
 from ...base import PrimitiveOntologyLearner
 
-Triple = List[str]
-
-
 class HybridAISquaredZSLearner(PrimitiveOntologyLearner):
     """
-    Zero-shot learner: one prompt per record predicts all new triples (0.7357 in the submission).
+    Ontology expansion with one zero-shot prompt per record.
 
-    The model sees the record's terms, types, title and text and the allowed relations; the answer is then
-    cleaned with the ``remove_*`` steps. ``get_config()`` returns the current settings.
+    The learner adds new triples to an existing ontology. For each document, one prompt gives a Qwen3 model the
+    document, its terms and types and the list of allowed relations, and asks for the new
+    ``[subject, relation, object]`` triples. "Zero-shot" means that the prompt shows no solved examples and nothing is
+    trained. The answer is then cleaned (the ``remove_...`` settings): by default, triples that the ontology already has
+    are removed, and so is a weaker relation that a stronger one makes unnecessary, such as ``[A, type, B]`` next to
+    ``[A, is-a, B]``. Ontology construction is not supported.
+
+    The model runs on your own machine, with Hugging Face ``transformers``; no API is called. ``Qwen/Qwen3-0.6B`` runs
+    on a CPU; larger Qwen3 models, such as ``Qwen/Qwen3-30B-A3B``, give better triples but need a GPU.
+
+    How to use it:
+
+    1. Create the learner with a model and call ``load()``.
+    2. Call ``fit`` with the training records. Nothing is trained, so ``fit`` does nothing here; it exists because every
+       OntoLearner learner has it, and ``LearnerPipeline`` calls it.
+    3. Call ``predict`` with the test records.
+
+    Records are dicts, as ``SyntheticDataPreprocessor`` makes them with ``task="ontology_expansion"``:
+
+    * ``"id"``, and ``"context"``: the document, as ``"Title: ... \\n\\n Content: \\n..."``;
+    * ``"terms"`` and ``"types"``: the entities that the new triples may use;
+    * ``"initial-primitive-ontology-triples"`` (``initial_key``): the triples that the ontology already has, as
+      ``[subject, relation, object]`` lists;
+    * only in training records: ``"extended-primitive-ontology-triples"`` (``expansion_target``), the triples to add.
+
+    ``predict`` returns one ``{"id": ..., "extended-primitive-ontology-triples": [...]}`` dict per test record, holding
+    the new triples only.
+
+    Example::
+
+        learner = HybridAISquaredZSLearner(model_id="Qwen/Qwen3-0.6B", device="cpu")
+        learner.load()
+        predictions = learner.predict(test_data, task="ontology_expansion", ontologizer=False)
+
+    What ``load`` and ``fit`` do, and which methods need them:
+
+    * ``load()`` downloads the model (the first time) and loads it into memory, on ``device``. Everything that runs the
+      model needs it: ``predict`` and ``generate``.
+    * ``fit`` does nothing for this learner, so no method needs it.
+    * ``build_prompt``, ``parse_response``, ``clean_triples``, the ``drop_...`` methods and ``get_config`` need
+      neither: they only work on what you give them.
+
+    When you use ``LearnerPipeline``, it calls ``load`` and ``fit`` for you.
+
+    Each step of ``predict`` is also a public method, so you can look at what happens to one record: ``build_prompt``
+    writes the prompt, ``generate`` runs the model, ``parse_response`` reads the triples in the answer and
+    ``clean_triples`` cleans them. ``get_config()`` returns the current settings.
     """
-
     def __init__(
         self,
         model_id: str,
@@ -46,46 +98,58 @@ class HybridAISquaredZSLearner(PrimitiveOntologyLearner):
         temperature: float = 0.1,
         enable_thinking: bool = True,
         load_in_4bit: bool = False,
-        *,
-        # Sampling
         top_p: Optional[float] = None,
         top_k: Optional[int] = None,
-        # Cleaning of the predicted triples
         remove_duplicate_triples: bool = False,
         remove_seed_triples: bool = True,
         remove_self_relations: bool = False,
         remove_redundant_relations: bool = True,
         redundant_relations: Optional[Dict[str, Sequence[str]]] = None,
         removed_relations: Sequence[str] = ("is defined by", "is-defined-by"),
-        # Prompt
         prompt_templates: Optional[Dict[str, str]] = None,
-        # Record fields
         expansion_target: str = "extended-primitive-ontology-triples",
         initial_key: str = "initial-primitive-ontology-triples",
     ) -> None:
         """
         Args:
-            model_id: Hugging Face model or local path, e.g. ``Qwen/Qwen3-0.6B`` on CPU (submission:
-                ``Qwen/Qwen3-30B-A3B``).
-            device: Device for inference (``"cuda"`` or ``"cpu"``).
-            max_new_tokens: Maximum number of generated tokens, reasoning included.
-            temperature: Sampling temperature; 0 decodes greedily.
-            enable_thinking: Let Qwen3 reason before answering.
-            load_in_4bit: Load the model in 4-bit (CUDA only).
-            top_p: Optional nucleus sampling threshold.
-            top_k: Optional top-k sampling threshold.
-            remove_duplicate_triples: Remove repeated triples.
-            remove_seed_triples: Remove triples that the seed ontology already has.
-            remove_self_relations: Remove triples from an entity to itself, and triples with a relation in
-                ``removed_relations``.
-            remove_redundant_relations: Remove relations made redundant by a stronger one on the same pair.
-            redundant_relations: Relation -> relations it makes redundant on the same pair; ``None`` uses the
-                submission's (``is-a`` over ``type``, ``broader`` and others; ``instance-of`` over ``broader``).
-            removed_relations: Relations that ``remove_self_relations`` always removes.
-            prompt_templates: Prompt to replace, by name: ``{"direct_predict": text}``; see
-                ``learner.prompt_templates``.
-            expansion_target: Record field holding the triples to add.
-            initial_key: Record field holding the seed triples.
+            model_id: The language model: a Hugging Face model name or a local folder. ``Qwen/Qwen3-0.6B`` runs on a
+                CPU; larger Qwen3 models, such as ``Qwen/Qwen3-30B-A3B``, give better triples but need a GPU. A
+                ``model_id`` given to ``load`` replaces it.
+            device: Where the model runs: ``"cuda"`` (a GPU) or ``"cpu"``.
+            max_new_tokens: Longest answer, in tokens (a token is a word or a part of a word), reasoning included. A
+                smaller limit is faster, but an answer that is cut off while the model is still reasoning gives no
+                triples.
+            temperature: Randomness of the answers; 0 gives the same answer every time.
+            enable_thinking: Let the model reason step by step before it answers (Qwen3 models). The answers are often
+                better, but take much longer.
+            load_in_4bit: Load the model with 4 bits per weight, which needs about a quarter of the memory (GPU only).
+            top_p: Only pick the next token from the most likely tokens that together have this probability, such as
+                0.95. ``None`` uses the model's own setting. Used only when ``temperature`` is above 0.
+            top_k: Only pick the next token from this many most likely tokens, such as 20. ``None`` uses the model's own
+                setting. Used only when ``temperature`` is above 0.
+            remove_duplicate_triples: Keep only the first of repeated triples.
+            remove_seed_triples: Remove the triples that the ontology already has (``initial_key``), so that only new
+                triples are returned.
+            remove_self_relations: Remove triples whose subject and object are the same, such as ``[A, is-a, A]``, and
+                all triples with a relation in ``removed_relations``.
+            remove_redundant_relations: Remove a weaker relation when a stronger one links the same subject and object,
+                as set in ``redundant_relations``.
+            redundant_relations: For each relation, the relations that it makes unnecessary between the same subject and
+                object. For example, with ``{"is-a": ["type"]}``, ``[A, type, B]`` is removed when ``[A, is-a, B]`` is
+                there too. ``None``: ``is-a`` removes ``is defined by``, ``type``, ``equivalent class`` and ``broader``
+                (also spelled with hyphens), and ``instance-of`` removes ``broader``.
+            removed_relations: Relations that ``remove_self_relations`` removes everywhere.
+            prompt_templates: Your own prompt, as ``{"direct_predict": text}``. A prompt can use the placeholders
+                ``{terms}``, ``{types}``, ``{existing_triples}`` (the ontology's triples), ``{title}`` and ``{content}``
+                (the document's text), and should ask for a Python list of ``[subject, relation, object]`` lists,
+                because that is how the answer is read. Write literal braces as ``{{`` and ``}}``. ``None`` keeps the
+                default prompt; ``learner.prompt_templates`` shows it.
+            expansion_target: Record field that holds the new triples in the predictions.
+            initial_key: Record field that holds the triples that the ontology already has.
+
+        Raises:
+            ValueError: If ``prompt_templates`` has a name other than ``"direct_predict"``, or if a prompt uses an
+                unknown placeholder or has an unmatched brace.
         """
         super().__init__()
         self.model_id = model_id
@@ -96,7 +160,6 @@ class HybridAISquaredZSLearner(PrimitiveOntologyLearner):
         self.top_k = top_k
         self.enable_thinking = enable_thinking
         self.load_in_4bit = load_in_4bit
-
         self.remove_duplicate_triples = remove_duplicate_triples
         self.remove_seed_triples = remove_seed_triples
         self.remove_self_relations = remove_self_relations
@@ -109,15 +172,11 @@ class HybridAISquaredZSLearner(PrimitiveOntologyLearner):
             }
         self.redundant_relations = {relation: list(dropped) for relation, dropped in redundant_relations.items()}
         self.removed_relations = list(removed_relations)
-
         self.expansion_target = expansion_target
         self.initial_key = initial_key
-
         self.tokenizer = None
         self.model = None
         self._loaded_model_id: Optional[str] = None
-
-        # ---- Prompts: the submission's; prompt_templates={name: text} replaces one ----
         self._set_prompt_templates(prompt_templates, defaults={
             "direct_predict": """Analyze the provided **TITLE** and **CONTENT** to identify relations from **RELATIONS** among the given **TERMS** and **TYPES**. Follow the steps below explicitly:
 
@@ -166,7 +225,20 @@ Respond only with the Python list of new relations as specified.
         })
 
     def _check_template(self, name: str, template: str) -> str:
-        """Return the template if it uses only the placeholders that ``build_prompt`` fills."""
+        """
+        Check that a prompt template uses only the placeholders that ``build_prompt`` can fill. Used by ``__init__``.
+
+        Args:
+            name: Name of the prompt, for the error message.
+            template: The prompt text.
+
+        Returns:
+            The template, unchanged.
+
+        Raises:
+            ValueError: If the template has an unknown placeholder, or a brace that is not part of a placeholder
+                (literal braces are written as ``{{`` and ``}}``).
+        """
         try:
             fields = {field for _, field, _, _ in string.Formatter().parse(template) if field is not None}
         except ValueError as exc:
@@ -184,7 +256,20 @@ Respond only with the Python list of new relations as specified.
 
     def _set_prompt_templates(self, prompt_templates: Optional[Dict[str, str]], defaults: Dict[str, str],
                               allow_new: bool = False) -> None:
-        """Use the default prompts, each replaced by the prompt of the same name in ``prompt_templates``."""
+        """
+        Set ``prompt_templates``: the default prompts, each replaced by the user's prompt of the same name. Used by
+        ``__init__``.
+
+        Args:
+            prompt_templates: The user's prompts by name, or ``None`` to keep the default prompts.
+            defaults: The learner's default prompts by name.
+            allow_new: Also accept names that are not in ``defaults``; the per-relation learner uses this for new
+                relation categories.
+
+        Raises:
+            ValueError: If a name is not one of the default prompts and ``allow_new`` is ``False``, or if a prompt is
+                not a valid template (see ``_check_template``).
+        """
         unknown = sorted(set(prompt_templates or {}) - set(defaults))
         if unknown and not allow_new:
             raise ValueError(f"Unknown prompt templates {unknown}; {type(self).__name__} uses {sorted(defaults)}.")
@@ -193,7 +278,18 @@ Respond only with the Python list of new relations as specified.
             self.prompt_templates[name] = self._check_template(name, text)
 
     def get_config(self) -> Dict[str, Any]:
-        """Return the current settings as a dict of ``__init__`` arguments."""
+        """
+        Return the current settings. Works at any time.
+
+        Returns:
+            A dict with each ``__init__`` argument and its current value.
+
+        Example::
+
+            config = learner.get_config()
+            print(config["temperature"])  # 0.1
+            same_learner = HybridAISquaredZSLearner(**config)  # a learner with the same settings
+        """
         config = {}
         for name in inspect.signature(type(self).__init__).parameters:
             if name != "self":
@@ -202,7 +298,26 @@ Respond only with the Python list of new relations as specified.
         return config
 
     def load(self, model_id: Optional[str] = None, **kwargs: Any) -> None:
-        """Load the language model and tokenizer: ``model_id``, or the model given here."""
+        """
+        Load the language model and its tokenizer into memory, on ``device``.
+
+        Call it once before anything that runs the model: ``predict`` and ``generate``. ``LearnerPipeline`` calls it for
+        you. The first time, the model is downloaded from Hugging Face, which can take a while for a large model.
+        Calling it again for the same model does nothing.
+
+        Args:
+            model_id: A model to use instead of ``model_id`` (a Hugging Face model name or a local folder). ``None``
+                keeps ``model_id``.
+            **kwargs: Not used; accepted so that every learner's ``load`` can be called the same way.
+
+        Raises:
+            ValueError: If ``load_in_4bit=True`` and ``device="cpu"``: 4-bit loading needs a GPU.
+
+        Example::
+
+            learner = HybridAISquaredZSLearner(model_id="Qwen/Qwen3-0.6B", device="cpu")
+            learner.load()
+        """
         if model_id is not None:
             self.model_id = model_id
         if self.model is not None and self._loaded_model_id == self.model_id:
@@ -211,10 +326,22 @@ Respond only with the Python list of new relations as specified.
         self._loaded_model_id = self.model_id
 
     def _load_causal_lm(self, model_id: str) -> Tuple[Any, Any]:
-        """Load a tokenizer and causal language model, optionally in 4-bit."""
-        import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+        """
+        Load a tokenizer and a language model, from Hugging Face or a local folder. Used by ``load``.
 
+        With ``device="cpu"``, the model is loaded in full precision. On a GPU, it is loaded in 16-bit (bfloat16 where
+        the GPU supports it, else float16) and spread over the available GPUs; with ``load_in_4bit``, it is stored with
+        4 bits per weight instead.
+
+        Args:
+            model_id: A Hugging Face model name or a local folder.
+
+        Returns:
+            ``(tokenizer, model)``, with the model ready for generating (evaluation mode).
+
+        Raises:
+            ValueError: If ``load_in_4bit`` is on and ``device="cpu"``: 4-bit loading needs a GPU.
+        """
         tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True, padding_side="left")
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
@@ -241,18 +368,52 @@ Respond only with the Python list of new relations as specified.
         return tokenizer, model
 
     def _ontology_construction(self, data: Any, test: bool = False) -> Optional[Any]:
-        """Not supported: the submission addresses ontology expansion only."""
+        """
+        Not supported: this learner adds triples to an existing ontology, but does not build one from text alone.
+
+        ``fit`` and ``predict`` call this method when ``task="ontology_construction"``.
+
+        Args:
+            data: The records.
+            test: ``True`` when called by ``predict``, ``False`` when called by ``fit``.
+
+        Raises:
+            NotImplementedError: Always.
+        """
         raise NotImplementedError(
-            f"{type(self).__name__} supports ontology expansion only (LLMs4OL 2026 Task B, Reuse)."
+            f"{type(self).__name__} supports ontology expansion only: it adds triples to an existing ontology."
         )
 
     def _ontology_expansion(self, data: Any, test: bool = False) -> Optional[Any]:
-        """Predict the new triples of each test record; there is nothing to train."""
+        """
+        Handle the records that ``fit`` and ``predict`` pass on with ``task="ontology_expansion"``.
+
+        Nothing is trained, so training records (``test=False``) are ignored. Test records are predicted with
+        ``_predict``, which needs ``load``.
+
+        Args:
+            data: One record or a list of records.
+            test: ``True`` when called by ``predict``, ``False`` when called by ``fit``.
+
+        Returns:
+            With ``test=True``, one ``{"id": ..., expansion_target: [...]}`` dict per record; otherwise ``None``.
+        """
         samples = data if isinstance(data, list) else [data]
         return self._predict(samples) if test else None
 
     def _predict(self, data: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Predict all new triples of each record with one prompt."""
+        """
+        Predict the new triples of each record with one prompt per record. Used by ``predict``; needs ``load``.
+
+        For each record: ``build_prompt`` with ``"direct_predict"``, ``generate``, ``parse_response`` and
+        ``clean_triples``.
+
+        Args:
+            data: The test records.
+
+        Returns:
+            One ``{"id": ..., expansion_target: [...]}`` dict per record, in the same order.
+        """
         conversations = [[{"role": "user", "content": self.build_prompt(sample, "direct_predict")}] for sample in data]
         responses = self.generate(conversations)
         return [
@@ -261,7 +422,18 @@ Respond only with the Python list of new relations as specified.
         ]
 
     def _title_and_content(self, context: str) -> Tuple[str, str]:
-        """Split a context into its title and content."""
+        """
+        Split a record's ``"context"`` into its title and its text. Used by ``_prompt_values``.
+
+        The context is expected as ``"Title: ... \\n\\n Content: \\n..."``, as ``SyntheticDataPreprocessor`` writes it.
+
+        Args:
+            context: The record's context.
+
+        Returns:
+            ``(title, content)``. If the context has no blank line, the title is ``""`` and the content is the whole
+            context.
+        """
         if "\n\n" not in context:
             return "", context.strip()
         title, content = context.split("\n\n", 1)
@@ -270,7 +442,22 @@ Respond only with the Python list of new relations as specified.
         return title, content
 
     def _prompt_values(self, sample: Dict[str, Any], existing_triples: Any = None) -> Dict[str, Any]:
-        """Return the value of each placeholder for a record; these are the placeholders a template may use."""
+        """
+        Return the value of each placeholder for a record. Used by ``build_prompt`` and ``_check_template``: its keys
+        are the placeholders that a prompt may use.
+
+        Args:
+            sample: A record.
+            existing_triples: The value for ``{existing_triples}``. ``None`` uses the record's seed triples
+                (``initial_key``).
+
+        Returns:
+            A dict with ``"terms"``, ``"types"``, ``"existing_triples"``, ``"title"`` and ``"content"``. A field that
+            the record does not have gives an empty list.
+
+        Raises:
+            KeyError: If the record has no ``"context"``.
+        """
         title, content = self._title_and_content(sample["context"])
         return {
             "terms": sample.get("terms", []),
@@ -281,11 +468,53 @@ Respond only with the Python list of new relations as specified.
         }
 
     def build_prompt(self, sample: Dict[str, Any], template_name: str, existing_triples: Any = None) -> str:
-        """Fill a template with a record's terms, types, seed triples (or ``existing_triples``), title and content."""
+        """
+        Return the prompt for a record: the prompt template, with the record's terms, types, triples, title and text
+        filled in. Needs no ``load``: the model is not run.
+
+        Args:
+            sample: A record, with ``"context"`` and usually ``"terms"``, ``"types"`` and the seed triples
+                (``initial_key``).
+            template_name: Name of the prompt in ``prompt_templates``; this learner uses ``"direct_predict"``.
+            existing_triples: Triples for the ``{existing_triples}`` placeholder, if the prompt has it (the default
+                prompt does not). ``None`` uses the record's seed triples.
+
+        Returns:
+            The filled-in prompt.
+
+        Raises:
+            KeyError: If there is no prompt called ``template_name``.
+
+        Example::
+
+            learner = HybridAISquaredZSLearner(model_id="Qwen/Qwen3-0.6B")
+            record = {
+                "id": "r1",
+                "context": "Title: Units \\n\\n Content: \\nThe metre is a unit of length.",
+                "terms": ["metre"],
+                "types": ["unit of length", "unit"],
+                "initial-primitive-ontology-triples": [["unit of length", "is-a", "unit"]],
+            }
+            print(learner.build_prompt(record, "direct_predict"))
+        """
+        if template_name not in self.prompt_templates:
+            raise KeyError(f"No prompt called {template_name!r}; the prompts are {sorted(self.prompt_templates)}.")
         return self.prompt_templates[template_name].format(**self._prompt_values(sample, existing_triples))
 
     def _chat_prompt(self, messages: List[Dict[str, str]]) -> str:
-        """Format messages with the chat template, with Qwen3 reasoning if enabled."""
+        """
+        Turn chat messages into the prompt text, with the model's chat template. Used by ``generate``; needs the
+        tokenizer that ``load`` loads.
+
+        The text ends where the model's answer starts. ``enable_thinking`` switches the reasoning of Qwen3 models on or
+        off; for a model whose chat template has no such switch, it is left out.
+
+        Args:
+            messages: Chat messages, such as ``[{"role": "user", "content": prompt}]``.
+
+        Returns:
+            The prompt text.
+        """
         kwargs = {"tokenize": False, "add_generation_prompt": True}
         try:
             return self.tokenizer.apply_chat_template(messages, enable_thinking=self.enable_thinking, **kwargs)
@@ -293,11 +522,35 @@ Respond only with the Python list of new relations as specified.
             return self.tokenizer.apply_chat_template(messages, **kwargs)
 
     def generate(self, conversations: List[List[Dict[str, str]]], include_prompt: bool = False) -> List[str]:
-        """Generate one answer per conversation (a list of chat messages). Needs ``load``."""
-        import torch
+        """
+        Run the model on chat conversations and return its answers.
 
+        Call ``load`` first: it loads the model into memory. ``fit`` is not needed.
+
+        The conversations run one after the other, with a progress bar. With ``temperature`` above 0, the answer is
+        sampled (``top_p`` and ``top_k`` also apply), so it can differ from run to run; with 0 it is always the same.
+
+        Args:
+            conversations: One conversation per answer. Each is a list of chat messages, such as
+                ``[{"role": "user", "content": prompt}]``.
+            include_prompt: Return the prompt text in front of each answer. ``False`` returns the answers only.
+
+        Returns:
+            One answer per conversation, as text. With ``enable_thinking``, an answer starts with the model's reasoning,
+            which ends with ``</think>``.
+
+        Raises:
+            RuntimeError: If ``load`` has not been called.
+
+        Example::
+
+            learner = HybridAISquaredZSLearner(model_id="Qwen/Qwen3-0.6B", device="cpu", enable_thinking=False)
+            learner.load()
+            answers = learner.generate([[{"role": "user", "content": "Name two units of length."}]])
+            print(answers[0])
+        """
         if self.model is None or self.tokenizer is None:
-            raise RuntimeError("Call load() before predict().")
+            raise RuntimeError("Call load() first: it loads the language model.")
         generate_kwargs: Dict[str, Any] = {
             "max_new_tokens": self.max_new_tokens,
             "pad_token_id": self.tokenizer.pad_token_id,
@@ -321,7 +574,20 @@ Respond only with the Python list of new relations as specified.
         return responses
 
     def _split_zero_shot_answer(self, response: str) -> Tuple[str, Any]:
-        """Split a zero-shot answer into its reasoning and its list of triples."""
+        """
+        Split a model answer into its reasoning and its list of triples. Used by ``parse_response``.
+
+        The reasoning is the text before the last ``</think>``, and the list is read from the text after it: as JSON,
+        else as a Python list, else after repairs such as adding missing brackets or dropping a heading like
+        ``**Final Answer:**``.
+
+        Args:
+            response: The model's answer.
+
+        Returns:
+            ``(reasoning, triples)``. ``triples`` is ``[]`` if the answer has no ``</think>``, if no list could be read,
+            or if the answer is a JSON object or a number. A single triple is returned inside a list.
+        """
         response = response.replace("```", "")
         parts = response.rsplit("</think>", 1)
         reasoning = parts[0].replace("<think>", "").strip()
@@ -363,12 +629,21 @@ Respond only with the Python list of new relations as specified.
                 if prediction and type(prediction[0]) is not list:
                     prediction = [prediction]
             except (KeyError, TypeError):
-                # A JSON object or number as the answer; the original script raises here.
+                # The answer is a JSON object or a number, not a list: no triples.
                 prediction = []
         return reasoning, prediction
 
-    def _as_triples(self, prediction: Any) -> List[Triple]:
-        """Keep the three-item rows of a parsed answer, as strings."""
+    def _as_triples(self, prediction: Any) -> List[List[str]]:
+        """
+        Keep the rows of a parsed answer that have three items, with every item as a string. Used by ``clean_triples``
+        and ``_predict``.
+
+        Args:
+            prediction: What ``parse_response`` returned.
+
+        Returns:
+            The ``[subject, relation, object]`` lists, or ``[]`` if ``prediction`` is not a list.
+        """
         if not isinstance(prediction, (list, tuple)):
             return []
         return [[str(item) for item in row] for row in prediction
@@ -376,7 +651,19 @@ Respond only with the Python list of new relations as specified.
 
     def parse_response(self, response: str) -> Any:
         """
-        Read the predicted triples from a model answer, before cleaning.
+        Read the triples in a model answer, before cleaning. Needs no ``load``: the model is not run.
+
+        The answer should be the model's reasoning, ending with ``</think>``, then a JSON or Python list of
+        ``[subject, relation, object]`` lists. Markdown code fences, text around the list and some mistakes in the list
+        are handled. With ``enable_thinking`` off, an answer without ``</think>`` is read as a whole; with it on, such
+        an answer (for example, one cut off by ``max_new_tokens`` while the model was reasoning) gives ``[]``.
+
+        Args:
+            response: The model's answer, as ``generate`` returns it.
+
+        Returns:
+            The list read from the answer, usually ``[subject, relation, object]`` lists, or ``[]`` if no list could be
+            read. Rows that are not triples are removed later, by ``clean_triples``.
 
         Example:
             >>> learner = HybridAISquaredZSLearner("Qwen/Qwen3-0.6B")
@@ -388,8 +675,21 @@ Respond only with the Python list of new relations as specified.
             response = "</think>" + response
         return self._split_zero_shot_answer(response)[1]
 
-    def drop_duplicate_triples(self, triples: List[Triple]) -> List[Triple]:
-        """Remove duplicate triples, keeping the order."""
+    def drop_duplicate_triples(self, triples: List[List[str]]) -> List[List[str]]:
+        """
+        Remove repeated triples, keeping the first of each, in order. Needs no ``load``: the model is not run.
+
+        Args:
+            triples: ``[subject, relation, object]`` lists.
+
+        Returns:
+            The triples without repeats.
+
+        Example:
+            >>> learner = HybridAISquaredZSLearner("Qwen/Qwen3-0.6B")
+            >>> learner.drop_duplicate_triples([["a", "is-a", "b"], ["c", "is-a", "d"], ["a", "is-a", "b"]])
+            [['a', 'is-a', 'b'], ['c', 'is-a', 'd']]
+        """
         unique, seen = [], set()
         for triple in triples:
             if tuple(triple) not in seen:
@@ -397,18 +697,62 @@ Respond only with the Python list of new relations as specified.
                 unique.append(triple)
         return unique
 
-    def drop_seed_triples(self, triples: List[Triple], existing: List[Any]) -> List[Triple]:
-        """Drop triples that are already in the seed ontology."""
-        # Compare as lists, as the submission did with triples loaded from JSON.
+    def drop_seed_triples(self, triples: List[List[str]], existing: List[Any]) -> List[List[str]]:
+        """
+        Remove the triples that the ontology already has. Needs no ``load``: the model is not run.
+
+        Args:
+            triples: Predicted ``[subject, relation, object]`` lists.
+            existing: The record's seed triples (its ``initial_key`` field), as lists or tuples.
+
+        Returns:
+            The triples that are not in ``existing``. A triple must match exactly, case included, to be removed.
+
+        Example:
+            >>> learner = HybridAISquaredZSLearner("Qwen/Qwen3-0.6B")
+            >>> learner.drop_seed_triples([["a", "is-a", "b"], ["c", "is-a", "d"]], existing=[("a", "is-a", "b")])
+            [['c', 'is-a', 'd']]
+        """
+        # Compare as lists: seed triples may be tuples, while predicted triples are lists.
         existing = [list(t) if isinstance(t, tuple) else t for t in existing]
         return [t for t in triples if t not in existing]
 
-    def drop_self_relations(self, triples: List[Triple]) -> List[Triple]:
-        """Drop triples from an entity to itself, and triples with a relation in ``removed_relations``."""
+    def drop_self_relations(self, triples: List[List[str]]) -> List[List[str]]:
+        """
+        Remove triples whose subject and object are the same, and all triples with a relation in ``removed_relations``
+        (by default ``is defined by``). Needs no ``load``: the model is not run.
+
+        Args:
+            triples: ``[subject, relation, object]`` lists.
+
+        Returns:
+            The remaining triples.
+
+        Example:
+            >>> learner = HybridAISquaredZSLearner("Qwen/Qwen3-0.6B")
+            >>> learner.drop_self_relations([["a", "is-a", "a"], ["a", "is defined by", "b"], ["a", "is-a", "b"]])
+            [['a', 'is-a', 'b']]
+        """
         return [t for t in triples if t[1] not in self.removed_relations and t[0] != t[-1]]
 
-    def drop_redundant_relations(self, triples: List[Triple]) -> List[Triple]:
-        """Drop triples made redundant by a stronger relation on the same pair (see ``redundant_relations``)."""
+    def drop_redundant_relations(self, triples: List[List[str]]) -> List[List[str]]:
+        """
+        Remove a weaker relation when a stronger one links the same subject and object, as set in
+        ``redundant_relations``: for example, ``[A, type, B]`` is removed when ``[A, is-a, B]`` is there too. Needs no
+        ``load``: the model is not run.
+
+        Args:
+            triples: ``[subject, relation, object]`` lists. The list you pass is not changed.
+
+        Returns:
+            The triples without the weaker ones.
+
+        Example:
+            >>> learner = HybridAISquaredZSLearner("Qwen/Qwen3-0.6B")
+            >>> learner.drop_redundant_relations([["a", "is-a", "b"], ["a", "type", "b"], ["a", "broader", "c"]])
+            [['a', 'is-a', 'b'], ['a', 'broader', 'c']]
+        """
+        triples = list(triples)  # leave the caller's list as it is
         # Loop over a copy: removing from the list being looped over would skip the next triple.
         for subj, reln, obj in list(triples):
             for drop_relation in self.redundant_relations.get(reln, []):
@@ -418,15 +762,30 @@ Respond only with the Python list of new relations as specified.
                     triples.remove([subj, drop_relation, obj])
         return triples
 
-    def clean_triples(self, prediction: Any, existing: List[Any]) -> List[Triple]:
+    def clean_triples(self, prediction: Any, existing: List[Any]) -> List[List[str]]:
         """
-        Apply the cleaning steps that are switched on (``remove_*``); ``existing`` holds the record's seed triples.
+        Clean predicted triples, as ``predict`` does. Needs no ``load``: the model is not run.
+
+        First, rows that are not lists of three items are dropped, and every item becomes a string. Then the steps that
+        are switched on run, in this order:
+
+        1. ``remove_duplicate_triples`` (off by default): ``drop_duplicate_triples``.
+        2. ``remove_seed_triples`` (on): ``drop_seed_triples``.
+        3. ``remove_self_relations`` (off): ``drop_self_relations``.
+        4. ``remove_redundant_relations`` (on): ``drop_redundant_relations``.
+
+        Args:
+            prediction: The triples read from an answer, as ``parse_response`` returns them.
+            existing: The record's seed triples (its ``initial_key`` field), for step 2.
+
+        Returns:
+            The cleaned ``[subject, relation, object]`` lists.
 
         Example:
             >>> learner = HybridAISquaredZSLearner("Qwen/Qwen3-0.6B")
-            >>> learner.clean_triples([["person", "is-a", "agent"], ["person", "type", "agent"], ["car", "is-a", "vehicle"]],
-            ...               existing=[["car", "is-a", "vehicle"]])
-            [['person', 'is-a', 'agent']]
+            >>> predicted = [["dog", "is-a", "animal"], ["dog", "type", "animal"], ["cat", "is-a", "pet"]]
+            >>> learner.clean_triples(predicted, existing=[["cat", "is-a", "pet"]])
+            [['dog', 'is-a', 'animal']]
         """
         triples = self._as_triples(prediction)
         if self.remove_duplicate_triples:
@@ -439,19 +798,78 @@ Respond only with the Python list of new relations as specified.
             triples = self.drop_redundant_relations(triples)
         return triples
 
-    def _finalise(self, sample: Dict[str, Any], cleaned: List[Triple]) -> Dict[str, Any]:
-        """Return a record's prediction in the OntoLearner format."""
+    def _finalise(self, sample: Dict[str, Any], cleaned: List[List[str]]) -> Dict[str, Any]:
+        """
+        Return a record's prediction in the form that ``predict`` returns. Used by ``_predict``.
+
+        Args:
+            sample: The test record.
+            cleaned: Its cleaned triples.
+
+        Returns:
+            ``{"id": sample["id"], expansion_target: cleaned}``.
+        """
         return {"id": sample["id"], self.expansion_target: cleaned}
 
 
 class HybridAISquaredPerRelationLearner(PrimitiveOntologyLearner):
     """
-    Zero-shot learner with one prompt per relation category (0.7113 in the submission, 3 categories).
+    Ontology expansion with one zero-shot prompt per kind of relation.
 
-    The predictions of all prompts are combined, then cleaned. With ``chain_prompts=True``, each prompt also sees the
-    earlier prompts' predictions. ``get_config()`` returns the current settings.
+    Like ``HybridAISquaredZSLearner``, but each record gets several prompts, and each prompt asks for one kind of
+    relation only (a "relation category"). The triples of all prompts are combined and then cleaned (the ``remove_...``
+    settings). With the default ``relation_categories=3``, the prompts ask for:
+
+    1. ``is-a`` triples between types,
+    2. ``instance-of`` triples from terms to types,
+    3. all other allowed relations.
+
+    ``relation_categories=7`` gives ``is defined by``, ``equivalent class``, ``disjoint with`` and ``type`` their own
+    prompts too. With ``chain_prompts=True``, each prompt also lists the triples that the earlier prompts found, and
+    asks for new ones only. Every prompt is a separate run of the model, so a record takes three (or seven) times as
+    long as with ``HybridAISquaredZSLearner``. Ontology construction is not supported.
+
+    The model runs on your own machine, with Hugging Face ``transformers``; no API is called. ``Qwen/Qwen3-0.6B`` runs
+    on a CPU; larger Qwen3 models, such as ``Qwen/Qwen3-30B-A3B``, give better triples but need a GPU.
+
+    How to use it:
+
+    1. Create the learner with a model and call ``load()``.
+    2. Call ``fit`` with the training records. Nothing is trained, so ``fit`` does nothing here; it exists because every
+       OntoLearner learner has it, and ``LearnerPipeline`` calls it.
+    3. Call ``predict`` with the test records.
+
+    Records are dicts, as ``SyntheticDataPreprocessor`` makes them with ``task="ontology_expansion"``:
+
+    * ``"id"``, and ``"context"``: the document, as ``"Title: ... \\n\\n Content: \\n..."``;
+    * ``"terms"`` and ``"types"``: the entities that the new triples may use;
+    * ``"initial-primitive-ontology-triples"`` (``initial_key``): the triples that the ontology already has, as
+      ``[subject, relation, object]`` lists;
+    * only in training records: ``"extended-primitive-ontology-triples"`` (``expansion_target``), the triples to add.
+
+    ``predict`` returns one ``{"id": ..., "extended-primitive-ontology-triples": [...]}`` dict per test record, holding
+    the new triples only.
+
+    Example::
+
+        learner = HybridAISquaredPerRelationLearner(model_id="Qwen/Qwen3-0.6B", device="cpu")
+        learner.load()
+        predictions = learner.predict(test_data, task="ontology_expansion", ontologizer=False)
+
+    What ``load`` and ``fit`` do, and which methods need them:
+
+    * ``load()`` downloads the model (the first time) and loads it into memory, on ``device``. Everything that runs the
+      model needs it: ``predict`` and ``generate``.
+    * ``fit`` does nothing for this learner, so no method needs it.
+    * ``build_prompt``, ``parse_response``, ``clean_triples``, the ``drop_...`` methods and ``get_config`` need
+      neither: they only work on what you give them.
+
+    When you use ``LearnerPipeline``, it calls ``load`` and ``fit`` for you.
+
+    Each step of ``predict`` is also a public method: ``build_prompt`` writes the prompt of one category (the names are
+    in ``learner.prompt_templates``), ``generate`` runs the model, ``parse_response`` reads the triples in the answer
+    and ``clean_triples`` cleans them. ``get_config()`` returns the current settings.
     """
-
     def __init__(
         self,
         model_id: str,
@@ -463,57 +881,76 @@ class HybridAISquaredPerRelationLearner(PrimitiveOntologyLearner):
         enable_thinking: bool = True,
         load_in_4bit: bool = False,
         clean_after_combining: bool = True,
-        *,
-        # Sampling
         top_p: Optional[float] = None,
         top_k: Optional[int] = None,
-        # Cleaning of the predicted triples
         remove_duplicate_triples: bool = False,
         remove_seed_triples: bool = True,
         remove_self_relations: bool = False,
         remove_redundant_relations: bool = True,
         redundant_relations: Optional[Dict[str, Sequence[str]]] = None,
         removed_relations: Sequence[str] = ("is defined by", "is-defined-by"),
-        # Prompts
         prompt_templates: Optional[Dict[str, str]] = None,
-        # Record fields
         expansion_target: str = "extended-primitive-ontology-triples",
         initial_key: str = "initial-primitive-ontology-triples",
     ) -> None:
         """
         Args:
-            model_id: Hugging Face model or local path, e.g. ``Qwen/Qwen3-0.6B`` on CPU (submission:
-                ``Qwen/Qwen3-30B-A3B``).
-            relation_categories: 3 (``is-a``, ``instance-of``, the rest), 7 (five relations on their own, then the rest), or
-                a list of category names, each with a ``per_relation_<name>`` prompt.
-            chain_prompts: Chain the prompts; each then uses its ``per_relation_chain_<name>`` prompt.
-            device: Device for inference (``"cuda"`` or ``"cpu"``).
-            max_new_tokens: Maximum number of generated tokens per prompt; ``None``: 20000, or 25000 when chained.
-            temperature: Sampling temperature; 0 decodes greedily.
-            enable_thinking: Let Qwen3 reason before answering.
-            load_in_4bit: Load the model in 4-bit (CUDA only).
-            clean_after_combining: Clean the combined predictions; ``False`` cleans each category's predictions.
-            top_p: Optional nucleus sampling threshold.
-            top_k: Optional top-k sampling threshold.
-            remove_duplicate_triples: Remove repeated triples.
-            remove_seed_triples: Remove triples that the seed ontology already has.
-            remove_self_relations: Remove triples from an entity to itself, and triples with a relation in
-                ``removed_relations``.
-            remove_redundant_relations: Remove relations made redundant by a stronger one on the same pair.
-            redundant_relations: Relation -> relations it makes redundant on the same pair; ``None`` uses the
-                submission's (``is-a`` over ``type``, ``broader`` and others; ``instance-of`` over ``broader``).
-            removed_relations: Relations that ``remove_self_relations`` always removes.
-            prompt_templates: Prompts to replace or add, by name (``per_relation_<category>``); see
-                ``learner.prompt_templates``.
-            expansion_target: Record field holding the triples to add.
-            initial_key: Record field holding the seed triples.
+            model_id: The language model: a Hugging Face model name or a local folder. ``Qwen/Qwen3-0.6B`` runs on a
+                CPU; larger Qwen3 models, such as ``Qwen/Qwen3-30B-A3B``, give better triples but need a GPU. A
+                ``model_id`` given to ``load`` replaces it.
+            relation_categories: Which prompts each record gets, one per category. ``3``: ``is-a``, ``instance-of``, and
+                all other relations. ``7``: ``is-a``, ``instance-of``, ``is defined by``, ``equivalent class``,
+                ``disjoint with``, ``type``, and the rest. Or a list of category names, each with a prompt
+                ``per_relation_<name>`` (add your own with ``prompt_templates``).
+            chain_prompts: Show each prompt the triples that the earlier prompts found, and ask for new ones only. Uses
+                the ``per_relation_chain_<name>`` prompts, which exist for the three default categories.
+            device: Where the model runs: ``"cuda"`` (a GPU) or ``"cpu"``.
+            max_new_tokens: Longest answer of one prompt, in tokens (a token is a word or a part of a word), reasoning
+                included. A smaller limit is faster, but an answer that is cut off while the model is still reasoning
+                gives no triples. ``None``: 20000, or 25000 with ``chain_prompts``.
+            temperature: Randomness of the answers; 0 gives the same answer every time.
+            enable_thinking: Let the model reason step by step before it answers (Qwen3 models). The answers are often
+                better, but take much longer.
+            load_in_4bit: Load the model with 4 bits per weight, which needs about a quarter of the memory (GPU only).
+            clean_after_combining: Clean the triples of all prompts together. ``False`` cleans the triples of each
+                prompt on their own, so that a relation from one prompt does not remove a weaker one from another
+                prompt, and repeats across prompts stay.
+            top_p: Only pick the next token from the most likely tokens that together have this probability, such as
+                0.95. ``None`` uses the model's own setting. Used only when ``temperature`` is above 0.
+            top_k: Only pick the next token from this many most likely tokens, such as 20. ``None`` uses the model's own
+                setting. Used only when ``temperature`` is above 0.
+            remove_duplicate_triples: Keep only the first of repeated triples.
+            remove_seed_triples: Remove the triples that the ontology already has (``initial_key``), so that only new
+                triples are returned.
+            remove_self_relations: Remove triples whose subject and object are the same, such as ``[A, is-a, A]``, and
+                all triples with a relation in ``removed_relations``.
+            remove_redundant_relations: Remove a weaker relation when a stronger one links the same subject and object,
+                as set in ``redundant_relations``.
+            redundant_relations: For each relation, the relations that it makes unnecessary between the same subject and
+                object. For example, with ``{"is-a": ["type"]}``, ``[A, type, B]`` is removed when ``[A, is-a, B]`` is
+                there too. ``None``: ``is-a`` removes ``is defined by``, ``type``, ``equivalent class`` and ``broader``
+                (also spelled with hyphens), and ``instance-of`` removes ``broader``.
+            removed_relations: Relations that ``remove_self_relations`` removes everywhere.
+            prompt_templates: Prompts to replace or add, by name: ``per_relation_<category>`` and, for
+                ``chain_prompts``, ``per_relation_chain_<category>``; ``learner.prompt_templates`` shows the default
+                ones. A prompt can use the placeholders ``{terms}``, ``{types}``, ``{existing_triples}`` (the ontology's
+                triples), ``{title}`` and ``{content}`` (the document's text), and should ask for a Python list of
+                ``[subject, relation, object]`` lists, because that is how the answer is read. Write literal braces as
+                ``{{`` and ``}}``.
+            expansion_target: Record field that holds the new triples in the predictions.
+            initial_key: Record field that holds the triples that the ontology already has.
+
+        Raises:
+            ValueError: If ``relation_categories`` is not 3, 7 or a list, if ``chain_prompts`` is used with 7
+                categories, if a category has no prompt, or if a prompt uses an unknown placeholder or has an unmatched
+                brace.
         """
         if isinstance(relation_categories, int):
             if relation_categories not in (3, 7):
                 raise ValueError("relation_categories must be 3, 7 or a list of category names.")
             if chain_prompts and relation_categories != 3:
                 raise ValueError("Chained prompting is defined for the three-category setup only.")
-            # The submission's categories: 3 prompts, or 7 with five relations on their own.
+            # 3 prompts (is-a, instance-of, the rest), or 7, in which five relations get a prompt of their own.
             category_names = {
                 3: ["is-a", "instance-of", "rest_all"],
                 7: ["is-a", "instance-of", "is_defined_by", "equivalent_class", "disjoint_with", "type", "rest"],
@@ -531,7 +968,6 @@ class HybridAISquaredPerRelationLearner(PrimitiveOntologyLearner):
         self.top_k = top_k
         self.enable_thinking = enable_thinking
         self.load_in_4bit = load_in_4bit
-
         self.remove_duplicate_triples = remove_duplicate_triples
         self.remove_seed_triples = remove_seed_triples
         self.remove_self_relations = remove_self_relations
@@ -544,10 +980,8 @@ class HybridAISquaredPerRelationLearner(PrimitiveOntologyLearner):
             }
         self.redundant_relations = {relation: list(dropped) for relation, dropped in redundant_relations.items()}
         self.removed_relations = list(removed_relations)
-
         self.expansion_target = expansion_target
         self.initial_key = initial_key
-
         self.tokenizer = None
         self.model = None
         self._loaded_model_id: Optional[str] = None
@@ -556,8 +990,6 @@ class HybridAISquaredPerRelationLearner(PrimitiveOntologyLearner):
         self.chain_prompts = chain_prompts
         self.clean_after_combining = clean_after_combining
         self.category_names = category_names
-
-        # ---- Prompts: the submission's, one per category; prompt_templates={name: text} replaces or adds one ----
         self._set_prompt_templates(prompt_templates, allow_new=True, defaults={
             "per_relation_is-a": """Analyze the provided **TITLE** and **CONTENT** to identify 'is-a' relations among the given **TYPES**. Follow the steps below explicitly:
 
@@ -993,7 +1425,20 @@ Respond only with the Python list of new relations as specified.
             raise ValueError(f"No prompt template for {missing}; add them with prompt_templates={{name: text}}.")
 
     def _check_template(self, name: str, template: str) -> str:
-        """Return the template if it uses only the placeholders that ``build_prompt`` fills."""
+        """
+        Check that a prompt template uses only the placeholders that ``build_prompt`` can fill. Used by ``__init__``.
+
+        Args:
+            name: Name of the prompt, for the error message.
+            template: The prompt text.
+
+        Returns:
+            The template, unchanged.
+
+        Raises:
+            ValueError: If the template has an unknown placeholder, or a brace that is not part of a placeholder
+                (literal braces are written as ``{{`` and ``}}``).
+        """
         try:
             fields = {field for _, field, _, _ in string.Formatter().parse(template) if field is not None}
         except ValueError as exc:
@@ -1011,7 +1456,20 @@ Respond only with the Python list of new relations as specified.
 
     def _set_prompt_templates(self, prompt_templates: Optional[Dict[str, str]], defaults: Dict[str, str],
                               allow_new: bool = False) -> None:
-        """Use the default prompts, each replaced by the prompt of the same name in ``prompt_templates``."""
+        """
+        Set ``prompt_templates``: the default prompts, each replaced by the user's prompt of the same name. Used by
+        ``__init__``.
+
+        Args:
+            prompt_templates: The user's prompts by name, or ``None`` to keep the default prompts.
+            defaults: The learner's default prompts by name.
+            allow_new: Also accept names that are not in ``defaults``; the per-relation learner uses this for new
+                relation categories.
+
+        Raises:
+            ValueError: If a name is not one of the default prompts and ``allow_new`` is ``False``, or if a prompt is
+                not a valid template (see ``_check_template``).
+        """
         unknown = sorted(set(prompt_templates or {}) - set(defaults))
         if unknown and not allow_new:
             raise ValueError(f"Unknown prompt templates {unknown}; {type(self).__name__} uses {sorted(defaults)}.")
@@ -1020,7 +1478,18 @@ Respond only with the Python list of new relations as specified.
             self.prompt_templates[name] = self._check_template(name, text)
 
     def get_config(self) -> Dict[str, Any]:
-        """Return the current settings as a dict of ``__init__`` arguments."""
+        """
+        Return the current settings. Works at any time.
+
+        Returns:
+            A dict with each ``__init__`` argument and its current value.
+
+        Example::
+
+            config = learner.get_config()
+            print(config["temperature"])  # 0.1
+            same_learner = HybridAISquaredPerRelationLearner(**config)  # a learner with the same settings
+        """
         config = {}
         for name in inspect.signature(type(self).__init__).parameters:
             if name != "self":
@@ -1029,7 +1498,26 @@ Respond only with the Python list of new relations as specified.
         return config
 
     def load(self, model_id: Optional[str] = None, **kwargs: Any) -> None:
-        """Load the language model and tokenizer: ``model_id``, or the model given here."""
+        """
+        Load the language model and its tokenizer into memory, on ``device``.
+
+        Call it once before anything that runs the model: ``predict`` and ``generate``. ``LearnerPipeline`` calls it for
+        you. The first time, the model is downloaded from Hugging Face, which can take a while for a large model.
+        Calling it again for the same model does nothing.
+
+        Args:
+            model_id: A model to use instead of ``model_id`` (a Hugging Face model name or a local folder). ``None``
+                keeps ``model_id``.
+            **kwargs: Not used; accepted so that every learner's ``load`` can be called the same way.
+
+        Raises:
+            ValueError: If ``load_in_4bit=True`` and ``device="cpu"``: 4-bit loading needs a GPU.
+
+        Example::
+
+            learner = HybridAISquaredPerRelationLearner(model_id="Qwen/Qwen3-0.6B", device="cpu")
+            learner.load()
+        """
         if model_id is not None:
             self.model_id = model_id
         if self.model is not None and self._loaded_model_id == self.model_id:
@@ -1038,10 +1526,22 @@ Respond only with the Python list of new relations as specified.
         self._loaded_model_id = self.model_id
 
     def _load_causal_lm(self, model_id: str) -> Tuple[Any, Any]:
-        """Load a tokenizer and causal language model, optionally in 4-bit."""
-        import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+        """
+        Load a tokenizer and a language model, from Hugging Face or a local folder. Used by ``load``.
 
+        With ``device="cpu"``, the model is loaded in full precision. On a GPU, it is loaded in 16-bit (bfloat16 where
+        the GPU supports it, else float16) and spread over the available GPUs; with ``load_in_4bit``, it is stored with
+        4 bits per weight instead.
+
+        Args:
+            model_id: A Hugging Face model name or a local folder.
+
+        Returns:
+            ``(tokenizer, model)``, with the model ready for generating (evaluation mode).
+
+        Raises:
+            ValueError: If ``load_in_4bit`` is on and ``device="cpu"``: 4-bit loading needs a GPU.
+        """
         tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True, padding_side="left")
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
@@ -1068,29 +1568,74 @@ Respond only with the Python list of new relations as specified.
         return tokenizer, model
 
     def _ontology_construction(self, data: Any, test: bool = False) -> Optional[Any]:
-        """Not supported: the submission addresses ontology expansion only."""
+        """
+        Not supported: this learner adds triples to an existing ontology, but does not build one from text alone.
+
+        ``fit`` and ``predict`` call this method when ``task="ontology_construction"``.
+
+        Args:
+            data: The records.
+            test: ``True`` when called by ``predict``, ``False`` when called by ``fit``.
+
+        Raises:
+            NotImplementedError: Always.
+        """
         raise NotImplementedError(
-            f"{type(self).__name__} supports ontology expansion only (LLMs4OL 2026 Task B, Reuse)."
+            f"{type(self).__name__} supports ontology expansion only: it adds triples to an existing ontology."
         )
 
     def _ontology_expansion(self, data: Any, test: bool = False) -> Optional[Any]:
-        """Predict the new triples of each test record; there is nothing to train."""
+        """
+        Handle the records that ``fit`` and ``predict`` pass on with ``task="ontology_expansion"``.
+
+        Nothing is trained, so training records (``test=False``) are ignored. Test records are predicted with
+        ``_predict``, which needs ``load``.
+
+        Args:
+            data: One record or a list of records.
+            test: ``True`` when called by ``predict``, ``False`` when called by ``fit``.
+
+        Returns:
+            With ``test=True``, one ``{"id": ..., expansion_target: [...]}`` dict per record; otherwise ``None``.
+        """
         samples = data if isinstance(data, list) else [data]
         return self._predict(samples) if test else None
 
     def _template_key(self, category: str) -> str:
-        """Return the prompt template of a relation category."""
+        """
+        Return the name of a relation category's prompt. Used by ``__init__`` and ``_predict``.
+
+        Args:
+            category: A category name, such as ``"is-a"``.
+
+        Returns:
+            ``"per_relation_chain_<category>"`` with ``chain_prompts``, otherwise ``"per_relation_<category>"``.
+        """
         return f"per_relation_chain_{category}" if self.chain_prompts else f"per_relation_{category}"
 
     def _predict(self, data: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Run each category's prompt and combine and clean the predictions of each record."""
-        combined: List[List[Triple]] = [[] for _ in data]
-        # Chained prompts see the seed triples plus each earlier prediction.
+        """
+        Predict the new triples of each record with one prompt per relation category. Used by ``predict``; needs
+        ``load``.
+
+        The categories run one after the other, and each one prompts every record. The triples of each prompt are added
+        to the record's triples; with ``chain_prompts``, the later prompts also see them. With
+        ``clean_after_combining``, a record's triples are cleaned once at the end; otherwise the triples of each prompt
+        are cleaned on their own.
+
+        Args:
+            data: The test records.
+
+        Returns:
+            One ``{"id": ..., expansion_target: [...]}`` dict per record, in the same order.
+        """
+        combined: List[List[List[str]]] = [[] for _ in data]
         context: List[List[Any]] = [list(sample.get(self.initial_key, [])) for sample in data]
         for category in self.category_names:
             key = self._template_key(category)
             conversations = [
-                [{"role": "user", "content": self.build_prompt(sample, key, context[index] if self.chain_prompts else None)}]
+                [{"role": "user",
+                  "content": self.build_prompt(sample, key, context[index] if self.chain_prompts else None)}]
                 for index, sample in enumerate(data)
             ]
             responses = self.generate(conversations)
@@ -1108,7 +1653,18 @@ Respond only with the Python list of new relations as specified.
         return [self._finalise(sample, triples) for sample, triples in zip(data, combined)]
 
     def _title_and_content(self, context: str) -> Tuple[str, str]:
-        """Split a context into its title and content."""
+        """
+        Split a record's ``"context"`` into its title and its text. Used by ``_prompt_values``.
+
+        The context is expected as ``"Title: ... \\n\\n Content: \\n..."``, as ``SyntheticDataPreprocessor`` writes it.
+
+        Args:
+            context: The record's context.
+
+        Returns:
+            ``(title, content)``. If the context has no blank line, the title is ``""`` and the content is the whole
+            context.
+        """
         if "\n\n" not in context:
             return "", context.strip()
         title, content = context.split("\n\n", 1)
@@ -1117,7 +1673,22 @@ Respond only with the Python list of new relations as specified.
         return title, content
 
     def _prompt_values(self, sample: Dict[str, Any], existing_triples: Any = None) -> Dict[str, Any]:
-        """Return the value of each placeholder for a record; these are the placeholders a template may use."""
+        """
+        Return the value of each placeholder for a record. Used by ``build_prompt`` and ``_check_template``: its keys
+        are the placeholders that a prompt may use.
+
+        Args:
+            sample: A record.
+            existing_triples: The value for ``{existing_triples}``. ``None`` uses the record's seed triples
+                (``initial_key``).
+
+        Returns:
+            A dict with ``"terms"``, ``"types"``, ``"existing_triples"``, ``"title"`` and ``"content"``. A field that
+            the record does not have gives an empty list.
+
+        Raises:
+            KeyError: If the record has no ``"context"``.
+        """
         title, content = self._title_and_content(sample["context"])
         return {
             "terms": sample.get("terms", []),
@@ -1128,11 +1699,55 @@ Respond only with the Python list of new relations as specified.
         }
 
     def build_prompt(self, sample: Dict[str, Any], template_name: str, existing_triples: Any = None) -> str:
-        """Fill a template with a record's terms, types, seed triples (or ``existing_triples``), title and content."""
+        """
+        Return the prompt of one category for a record: the prompt template, with the record's terms, types, triples,
+        title and text filled in. Needs no ``load``: the model is not run.
+
+        Args:
+            sample: A record, with ``"context"`` and usually ``"terms"``, ``"types"`` and the seed triples
+                (``initial_key``).
+            template_name: Name of the prompt in ``prompt_templates``: ``"per_relation_<category>"``, such as
+                ``"per_relation_is-a"``, or ``"per_relation_chain_<category>"`` with ``chain_prompts``.
+            existing_triples: Triples for the ``{existing_triples}`` placeholder: ``predict`` gives the chained prompts
+                the seed triples plus the triples of the earlier prompts. ``None`` uses the record's seed triples.
+
+        Returns:
+            The filled-in prompt.
+
+        Raises:
+            KeyError: If there is no prompt called ``template_name``.
+
+        Example::
+
+            learner = HybridAISquaredPerRelationLearner(model_id="Qwen/Qwen3-0.6B")
+            print(sorted(learner.prompt_templates))  # the prompt names
+            record = {
+                "id": "r1",
+                "context": "Title: Units \\n\\n Content: \\nThe metre is a unit of length.",
+                "terms": ["metre"],
+                "types": ["unit of length", "unit"],
+                "initial-primitive-ontology-triples": [["unit of length", "is-a", "unit"]],
+            }
+            print(learner.build_prompt(record, "per_relation_is-a"))
+        """
+        if template_name not in self.prompt_templates:
+            raise KeyError(f"No prompt called {template_name!r}; the prompts are {sorted(self.prompt_templates)}.")
         return self.prompt_templates[template_name].format(**self._prompt_values(sample, existing_triples))
 
     def _chat_prompt(self, messages: List[Dict[str, str]]) -> str:
-        """Format messages with the chat template, with Qwen3 reasoning if enabled."""
+        """
+        Turn chat messages into the prompt text, with the model's chat template. Used by ``generate``; needs the
+        tokenizer that ``load`` loads.
+
+        The text ends where the model's answer starts. ``enable_thinking`` switches the reasoning of Qwen3 models on or
+        off; for a model whose chat template has no such switch, it is left out.
+
+        Args:
+            messages: Chat messages, such as ``[{"role": "user", "content": prompt}]``.
+
+        Returns:
+            The prompt text.
+        """
         kwargs = {"tokenize": False, "add_generation_prompt": True}
         try:
             return self.tokenizer.apply_chat_template(messages, enable_thinking=self.enable_thinking, **kwargs)
@@ -1140,11 +1755,35 @@ Respond only with the Python list of new relations as specified.
             return self.tokenizer.apply_chat_template(messages, **kwargs)
 
     def generate(self, conversations: List[List[Dict[str, str]]], include_prompt: bool = False) -> List[str]:
-        """Generate one answer per conversation (a list of chat messages). Needs ``load``."""
-        import torch
+        """
+        Run the model on chat conversations and return its answers.
 
+        Call ``load`` first: it loads the model into memory. ``fit`` is not needed.
+
+        The conversations run one after the other, with a progress bar. With ``temperature`` above 0, the answer is
+        sampled (``top_p`` and ``top_k`` also apply), so it can differ from run to run; with 0 it is always the same.
+
+        Args:
+            conversations: One conversation per answer. Each is a list of chat messages, such as
+                ``[{"role": "user", "content": prompt}]``.
+            include_prompt: Return the prompt text in front of each answer. ``False`` returns the answers only.
+
+        Returns:
+            One answer per conversation, as text. With ``enable_thinking``, an answer starts with the model's reasoning,
+            which ends with ``</think>``.
+
+        Raises:
+            RuntimeError: If ``load`` has not been called.
+
+        Example::
+
+            learner = HybridAISquaredPerRelationLearner(model_id="Qwen/Qwen3-0.6B", device="cpu", enable_thinking=False)
+            learner.load()
+            answers = learner.generate([[{"role": "user", "content": "Name two units of length."}]])
+            print(answers[0])
+        """
         if self.model is None or self.tokenizer is None:
-            raise RuntimeError("Call load() before predict().")
+            raise RuntimeError("Call load() first: it loads the language model.")
         generate_kwargs: Dict[str, Any] = {
             "max_new_tokens": self.max_new_tokens,
             "pad_token_id": self.tokenizer.pad_token_id,
@@ -1168,7 +1807,20 @@ Respond only with the Python list of new relations as specified.
         return responses
 
     def _split_zero_shot_answer(self, response: str) -> Tuple[str, Any]:
-        """Split a zero-shot answer into its reasoning and its list of triples."""
+        """
+        Split a model answer into its reasoning and its list of triples. Used by ``parse_response``.
+
+        The reasoning is the text before the last ``</think>``, and the list is read from the text after it: as JSON,
+        else as a Python list, else after repairs such as adding missing brackets or dropping a heading like
+        ``**Final Answer:**``.
+
+        Args:
+            response: The model's answer.
+
+        Returns:
+            ``(reasoning, triples)``. ``triples`` is ``[]`` if the answer has no ``</think>``, if no list could be read,
+            or if the answer is a JSON object or a number. A single triple is returned inside a list.
+        """
         response = response.replace("```", "")
         parts = response.rsplit("</think>", 1)
         reasoning = parts[0].replace("<think>", "").strip()
@@ -1210,12 +1862,21 @@ Respond only with the Python list of new relations as specified.
                 if prediction and type(prediction[0]) is not list:
                     prediction = [prediction]
             except (KeyError, TypeError):
-                # A JSON object or number as the answer; the original script raises here.
+                # The answer is a JSON object or a number, not a list: no triples.
                 prediction = []
         return reasoning, prediction
 
-    def _as_triples(self, prediction: Any) -> List[Triple]:
-        """Keep the three-item rows of a parsed answer, as strings."""
+    def _as_triples(self, prediction: Any) -> List[List[str]]:
+        """
+        Keep the rows of a parsed answer that have three items, with every item as a string. Used by ``clean_triples``
+        and ``_predict``.
+
+        Args:
+            prediction: What ``parse_response`` returned.
+
+        Returns:
+            The ``[subject, relation, object]`` lists, or ``[]`` if ``prediction`` is not a list.
+        """
         if not isinstance(prediction, (list, tuple)):
             return []
         return [[str(item) for item in row] for row in prediction
@@ -1223,7 +1884,19 @@ Respond only with the Python list of new relations as specified.
 
     def parse_response(self, response: str) -> Any:
         """
-        Read the predicted triples from a model answer, before cleaning.
+        Read the triples in a model answer, before cleaning. Needs no ``load``: the model is not run.
+
+        The answer should be the model's reasoning, ending with ``</think>``, then a JSON or Python list of
+        ``[subject, relation, object]`` lists. Markdown code fences, text around the list and some mistakes in the list
+        are handled. With ``enable_thinking`` off, an answer without ``</think>`` is read as a whole; with it on, such
+        an answer (for example, one cut off by ``max_new_tokens`` while the model was reasoning) gives ``[]``.
+
+        Args:
+            response: The model's answer, as ``generate`` returns it.
+
+        Returns:
+            The list read from the answer, usually ``[subject, relation, object]`` lists, or ``[]`` if no list could be
+            read. Rows that are not triples are removed later, by ``clean_triples``.
 
         Example:
             >>> learner = HybridAISquaredPerRelationLearner("Qwen/Qwen3-0.6B")
@@ -1235,8 +1908,21 @@ Respond only with the Python list of new relations as specified.
             response = "</think>" + response
         return self._split_zero_shot_answer(response)[1]
 
-    def drop_duplicate_triples(self, triples: List[Triple]) -> List[Triple]:
-        """Remove duplicate triples, keeping the order."""
+    def drop_duplicate_triples(self, triples: List[List[str]]) -> List[List[str]]:
+        """
+        Remove repeated triples, keeping the first of each, in order. Needs no ``load``: the model is not run.
+
+        Args:
+            triples: ``[subject, relation, object]`` lists.
+
+        Returns:
+            The triples without repeats.
+
+        Example:
+            >>> learner = HybridAISquaredPerRelationLearner("Qwen/Qwen3-0.6B")
+            >>> learner.drop_duplicate_triples([["a", "is-a", "b"], ["c", "is-a", "d"], ["a", "is-a", "b"]])
+            [['a', 'is-a', 'b'], ['c', 'is-a', 'd']]
+        """
         unique, seen = [], set()
         for triple in triples:
             if tuple(triple) not in seen:
@@ -1244,18 +1930,62 @@ Respond only with the Python list of new relations as specified.
                 unique.append(triple)
         return unique
 
-    def drop_seed_triples(self, triples: List[Triple], existing: List[Any]) -> List[Triple]:
-        """Drop triples that are already in the seed ontology."""
-        # Compare as lists, as the submission did with triples loaded from JSON.
+    def drop_seed_triples(self, triples: List[List[str]], existing: List[Any]) -> List[List[str]]:
+        """
+        Remove the triples that the ontology already has. Needs no ``load``: the model is not run.
+
+        Args:
+            triples: Predicted ``[subject, relation, object]`` lists.
+            existing: The record's seed triples (its ``initial_key`` field), as lists or tuples.
+
+        Returns:
+            The triples that are not in ``existing``. A triple must match exactly, case included, to be removed.
+
+        Example:
+            >>> learner = HybridAISquaredPerRelationLearner("Qwen/Qwen3-0.6B")
+            >>> learner.drop_seed_triples([["a", "is-a", "b"], ["c", "is-a", "d"]], existing=[("a", "is-a", "b")])
+            [['c', 'is-a', 'd']]
+        """
+        # Compare as lists: seed triples may be tuples, while predicted triples are lists.
         existing = [list(t) if isinstance(t, tuple) else t for t in existing]
         return [t for t in triples if t not in existing]
 
-    def drop_self_relations(self, triples: List[Triple]) -> List[Triple]:
-        """Drop triples from an entity to itself, and triples with a relation in ``removed_relations``."""
+    def drop_self_relations(self, triples: List[List[str]]) -> List[List[str]]:
+        """
+        Remove triples whose subject and object are the same, and all triples with a relation in ``removed_relations``
+        (by default ``is defined by``). Needs no ``load``: the model is not run.
+
+        Args:
+            triples: ``[subject, relation, object]`` lists.
+
+        Returns:
+            The remaining triples.
+
+        Example:
+            >>> learner = HybridAISquaredPerRelationLearner("Qwen/Qwen3-0.6B")
+            >>> learner.drop_self_relations([["a", "is-a", "a"], ["a", "is defined by", "b"], ["a", "is-a", "b"]])
+            [['a', 'is-a', 'b']]
+        """
         return [t for t in triples if t[1] not in self.removed_relations and t[0] != t[-1]]
 
-    def drop_redundant_relations(self, triples: List[Triple]) -> List[Triple]:
-        """Drop triples made redundant by a stronger relation on the same pair (see ``redundant_relations``)."""
+    def drop_redundant_relations(self, triples: List[List[str]]) -> List[List[str]]:
+        """
+        Remove a weaker relation when a stronger one links the same subject and object, as set in
+        ``redundant_relations``: for example, ``[A, type, B]`` is removed when ``[A, is-a, B]`` is there too. Needs no
+        ``load``: the model is not run.
+
+        Args:
+            triples: ``[subject, relation, object]`` lists. The list you pass is not changed.
+
+        Returns:
+            The triples without the weaker ones.
+
+        Example:
+            >>> learner = HybridAISquaredPerRelationLearner("Qwen/Qwen3-0.6B")
+            >>> learner.drop_redundant_relations([["a", "is-a", "b"], ["a", "type", "b"], ["a", "broader", "c"]])
+            [['a', 'is-a', 'b'], ['a', 'broader', 'c']]
+        """
+        triples = list(triples)  # leave the caller's list as it is
         # Loop over a copy: removing from the list being looped over would skip the next triple.
         for subj, reln, obj in list(triples):
             for drop_relation in self.redundant_relations.get(reln, []):
@@ -1265,15 +1995,30 @@ Respond only with the Python list of new relations as specified.
                     triples.remove([subj, drop_relation, obj])
         return triples
 
-    def clean_triples(self, prediction: Any, existing: List[Any]) -> List[Triple]:
+    def clean_triples(self, prediction: Any, existing: List[Any]) -> List[List[str]]:
         """
-        Apply the cleaning steps that are switched on (``remove_*``); ``existing`` holds the record's seed triples.
+        Clean predicted triples, as ``predict`` does. Needs no ``load``: the model is not run.
+
+        First, rows that are not lists of three items are dropped, and every item becomes a string. Then the steps that
+        are switched on run, in this order:
+
+        1. ``remove_duplicate_triples`` (off by default): ``drop_duplicate_triples``.
+        2. ``remove_seed_triples`` (on): ``drop_seed_triples``.
+        3. ``remove_self_relations`` (off): ``drop_self_relations``.
+        4. ``remove_redundant_relations`` (on): ``drop_redundant_relations``.
+
+        Args:
+            prediction: The triples read from an answer, as ``parse_response`` returns them.
+            existing: The record's seed triples (its ``initial_key`` field), for step 2.
+
+        Returns:
+            The cleaned ``[subject, relation, object]`` lists.
 
         Example:
             >>> learner = HybridAISquaredPerRelationLearner("Qwen/Qwen3-0.6B")
-            >>> learner.clean_triples([["person", "is-a", "agent"], ["person", "type", "agent"], ["car", "is-a", "vehicle"]],
-            ...               existing=[["car", "is-a", "vehicle"]])
-            [['person', 'is-a', 'agent']]
+            >>> predicted = [["dog", "is-a", "animal"], ["dog", "type", "animal"], ["cat", "is-a", "pet"]]
+            >>> learner.clean_triples(predicted, existing=[["cat", "is-a", "pet"]])
+            [['dog', 'is-a', 'animal']]
         """
         triples = self._as_triples(prediction)
         if self.remove_duplicate_triples:
@@ -1286,19 +2031,83 @@ Respond only with the Python list of new relations as specified.
             triples = self.drop_redundant_relations(triples)
         return triples
 
-    def _finalise(self, sample: Dict[str, Any], cleaned: List[Triple]) -> Dict[str, Any]:
-        """Return a record's prediction in the OntoLearner format."""
+    def _finalise(self, sample: Dict[str, Any], cleaned: List[List[str]]) -> Dict[str, Any]:
+        """
+        Return a record's prediction in the form that ``predict`` returns. Used by ``_predict``.
+
+        Args:
+            sample: The test record.
+            cleaned: Its cleaned triples.
+
+        Returns:
+            ``{"id": sample["id"], expansion_target: cleaned}``.
+        """
         return {"id": sample["id"], self.expansion_target: cleaned}
 
 
 class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
     """
-    Fine-tuned learner: a LoRA adapter on the base model predicts all new triples (0.9013 in the submission).
+    Ontology expansion with a fine-tuned model.
 
-    ``fit`` fine-tunes the adapter on the training records (4-bit on CUDA, as in the submission; full precision on
-    CPU); ``predict`` generates with it and cleans the answers. ``get_config()`` returns the current settings.
+    ``fit`` fine-tunes a Qwen3 model on the training records: the model sees each training document with its terms,
+    types and existing triples, and learns to answer with the triples to add. Only a small set of extra weights, a LoRA
+    adapter, is trained and saved; the base model itself is not changed. ``predict`` then asks the fine-tuned model for
+    the new triples of each test record and cleans its answer (the ``remove_...`` settings): by default, triples that
+    the ontology already has are removed, and so is a weaker relation that a stronger one makes unnecessary. Ontology
+    construction is not supported.
+
+    The model runs on your own machine, with Hugging Face ``transformers``; no API is called. With ``device="cuda"``,
+    the base model is loaded in 4-bit, which needs much less GPU memory (this is called QLoRA). With ``device="cpu"``,
+    it is trained in full precision, which suits small models such as ``Qwen/Qwen3-0.6B`` only.
+
+    How to use it:
+
+    1. Create the learner with a base model.
+    2. Call ``fit`` with the training records. It trains the adapter, saves it in ``output_dir/adapter`` and loads the
+       model with it. If you already have an adapter, pass its folder as ``adapter_path`` and call ``load()`` instead;
+       ``fit`` then trains nothing.
+    3. Call ``predict`` with the test records.
+
+    Records are dicts, as ``SyntheticDataPreprocessor`` makes them with ``task="ontology_expansion"``:
+
+    * ``"id"``, and ``"context"``: the document, as ``"Title: ... \\n\\n Content: \\n..."``;
+    * ``"terms"`` and ``"types"``: the entities that the new triples may use;
+    * ``"initial-primitive-ontology-triples"`` (``initial_key``): the triples that the ontology already has, as
+      ``[subject, relation, object]`` lists;
+    * only in training records: ``"extended-primitive-ontology-triples"`` (``expansion_target``), the triples to add.
+
+    ``predict`` returns one ``{"id": ..., "extended-primitive-ontology-triples": [...]}`` dict per test record, holding
+    the new triples only.
+
+    Example::
+
+        learner = HybridAISquaredSFTLearner(model_id="Qwen/Qwen3-0.6B", device="cpu")
+        learner.fit(train_data, task="ontology_expansion", ontologizer=False)  # trains, then loads the model
+        predictions = learner.predict(test_data, task="ontology_expansion", ontologizer=False)
+
+        # Later: reuse the saved adapter instead of training again
+        learner = HybridAISquaredSFTLearner(model_id="Qwen/Qwen3-0.6B", device="cpu",
+                                            adapter_path="./results/hybridaisquared/adapter")
+        learner.load()
+        predictions = learner.predict(test_data, task="ontology_expansion", ontologizer=False)
+
+    What ``load`` and ``fit`` do, and which methods need them:
+
+    * ``fit(train_data, task="ontology_expansion", ontologizer=False)`` trains the adapter on the training records (they
+      need their ``"extended-primitive-ontology-triples"``), saves it, and loads the base model with it. With an
+      ``adapter_path``, it trains nothing.
+    * ``load()`` loads the base model with the adapter in ``adapter_path``. Without an adapter it does nothing, because
+      there is no fine-tuned model yet; ``fit`` loads the model itself once it has trained one.
+    * ``predict`` and ``generate`` need the fine-tuned model: call ``fit``, or ``load`` with an ``adapter_path``.
+    * ``build_messages``, ``build_prompt``, ``parse_response``, ``clean_triples``, the ``drop_...`` methods and
+      ``get_config`` need neither: they only work on what you give them.
+
+    When you use ``LearnerPipeline``, it calls ``load`` and ``fit`` for you.
+
+    Each step of ``predict`` is also a public method: ``build_messages`` writes the chat messages, ``generate`` runs the
+    model, ``parse_response`` reads the triples in the answer and ``clean_triples`` cleans them. ``get_config()``
+    returns the current settings.
     """
-
     def __init__(
         self,
         model_id: str,
@@ -1311,8 +2120,6 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
         top_p: float = 0.95,
         top_k: int = 20,
         enable_thinking: bool = True,
-        *,
-        # Fine-tuning (the submission's 4-bit LoRA settings)
         lora_rank: int = 32,
         lora_alpha: int = 32,
         lora_dropout: float = 0.0,
@@ -1329,59 +2136,78 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
         max_train_sequence_length: int = 20000,
         eval_split_seed: int = 3047,
         training_seed: int = 3407,
-        # Cleaning of the predicted triples
         remove_duplicate_triples: bool = False,
         remove_seed_triples: bool = True,
         remove_self_relations: bool = False,
         remove_redundant_relations: bool = True,
         redundant_relations: Optional[Dict[str, Sequence[str]]] = None,
         removed_relations: Sequence[str] = ("is defined by", "is-defined-by"),
-        # Prompts
         prompt_templates: Optional[Dict[str, str]] = None,
-        # Record fields
         expansion_target: str = "extended-primitive-ontology-triples",
         initial_key: str = "initial-primitive-ontology-triples",
     ) -> None:
         """
         Args:
-            model_id: Hugging Face base model to fine-tune, e.g. ``Qwen/Qwen3-0.6B`` on CPU (submission:
-                ``Qwen/Qwen3-14B``).
-            device: ``"cuda"`` (4-bit LoRA, as in the submission) or ``"cpu"`` (full-precision LoRA).
-            adapter_path: Existing adapter directory; ``fit`` then skips training.
-            output_dir: Directory for checkpoints and the trained adapter.
-            eval_fraction: Share of the training records held out for early stopping.
-            max_new_tokens: Maximum number of generated tokens, reasoning included.
-            temperature: Sampling temperature; 0 decodes greedily.
-            top_p: Nucleus sampling threshold.
-            top_k: Top-k sampling threshold.
-            enable_thinking: Let Qwen3 reason before answering.
-            lora_rank: LoRA rank.
-            lora_alpha: LoRA scaling factor.
-            lora_dropout: LoRA dropout.
-            lora_target_modules: Modules that get LoRA weights.
-            learning_rate: Learning rate.
-            num_train_epochs: Training epochs.
-            train_batch_size: Batch size, for training and evaluation.
-            gradient_accumulation_steps: Batches accumulated per optimizer step.
-            warmup_steps: Learning-rate warm-up steps.
-            weight_decay: Weight decay.
-            eval_interval_steps: Steps between evaluations and checkpoints.
-            early_stopping_patience: Evaluations without improvement before training stops.
-            max_train_sequence_length: Longest training sequence, in tokens.
-            eval_split_seed: Seed of the train/eval split.
-            training_seed: Seed of the training run.
-            remove_duplicate_triples: Remove repeated triples.
-            remove_seed_triples: Remove triples that the seed ontology already has.
-            remove_self_relations: Remove triples from an entity to itself, and triples with a relation in
-                ``removed_relations``.
-            remove_redundant_relations: Remove relations made redundant by a stronger one on the same pair.
-            redundant_relations: Relation -> relations it makes redundant on the same pair; ``None`` uses the
-                submission's (``is-a`` over ``type``, ``broader`` and others; ``instance-of`` over ``broader``).
-            removed_relations: Relations that ``remove_self_relations`` always removes.
-            prompt_templates: Prompts to replace, by name: ``"finetune_system"`` and ``"finetune_input"``;
-                see ``learner.prompt_templates``.
-            expansion_target: Record field holding the triples to add.
-            initial_key: Record field holding the seed triples.
+            model_id: The base model to fine-tune: a Hugging Face model name or a local folder. ``Qwen/Qwen3-0.6B`` can
+                be trained on a CPU; larger Qwen3 models, such as ``Qwen/Qwen3-14B``, give better triples but need a
+                GPU. With an ``adapter_path``, this must be the model that the adapter was trained on.
+            device: ``"cuda"`` trains and runs the model on a GPU, loaded in 4-bit (4 bits per weight, about a quarter
+                of the memory). ``"cpu"`` uses full precision, which suits small models only.
+            adapter_path: Folder of an adapter that ``fit`` saved before. ``fit`` then trains nothing, and ``load``
+                loads the base model with this adapter. ``None``: ``fit`` trains a new adapter.
+            output_dir: Folder for the training checkpoints; the trained adapter is saved in ``output_dir/adapter``.
+            eval_fraction: Share of the training records held out from training, to check the model while it trains (see
+                ``early_stopping_patience``).
+            max_new_tokens: Longest answer, in tokens (a token is a word or a part of a word), reasoning included.
+            temperature: Randomness of the answers; 0 gives the same answer every time.
+            top_p: Only pick the next token from the most likely tokens that together have this probability. Used only
+                with a ``temperature`` above 0.
+            top_k: Only pick the next token from this many most likely tokens. Used only with a ``temperature`` above 0.
+            enable_thinking: Let the model reason step by step before it answers (Qwen3 models). Takes much longer.
+            lora_rank: Size of the adapter: a larger one can learn more, but trains slower and needs more memory.
+            lora_alpha: How strongly the adapter changes the model's answers.
+            lora_dropout: Share of the adapter's inputs set to 0 at random while training, which can help against
+                learning the training records by heart. 0 sets none.
+            lora_target_modules: Layers of the model that get adapter weights; the default names are Qwen3's attention
+                and feed-forward layers.
+            learning_rate: How big each training update is.
+            num_train_epochs: How many times training goes through all training records.
+            train_batch_size: Records per training step (and per evaluation step).
+            gradient_accumulation_steps: Number of steps whose changes are added up before the model is updated; each
+                update then learns from ``train_batch_size`` times this many records.
+            warmup_steps: Number of first updates during which the learning rate grows from 0 to ``learning_rate``.
+            weight_decay: Pulls the adapter's weights a little towards 0 at each update, which can help against learning
+                the training records by heart.
+            eval_interval_steps: Every this many updates, the model is checked on the held-out records and a checkpoint
+                is saved.
+            early_stopping_patience: Training stops when the error on the held-out records (their loss) has not gone
+                down this many checks in a row. The best checkpoint is kept.
+            max_train_sequence_length: Training conversations (prompt and answer) longer than this many tokens are cut.
+            eval_split_seed: Random seed for choosing the held-out records; the same seed holds out the same records.
+            training_seed: Random seed of the training, so that a run can be repeated.
+            remove_duplicate_triples: Keep only the first of repeated triples.
+            remove_seed_triples: Remove the triples that the ontology already has (``initial_key``), so that only new
+                triples are returned.
+            remove_self_relations: Remove triples whose subject and object are the same, such as ``[A, is-a, A]``, and
+                all triples with a relation in ``removed_relations``.
+            remove_redundant_relations: Remove a weaker relation when a stronger one links the same subject and object,
+                as set in ``redundant_relations``.
+            redundant_relations: For each relation, the relations that it makes unnecessary between the same subject and
+                object. For example, with ``{"is-a": ["type"]}``, ``[A, type, B]`` is removed when ``[A, is-a, B]`` is
+                there too. ``None``: ``is-a`` removes ``is defined by``, ``type``, ``equivalent class`` and ``broader``
+                (also spelled with hyphens), and ``instance-of`` removes ``broader``.
+            removed_relations: Relations that ``remove_self_relations`` removes everywhere.
+            prompt_templates: Prompts to replace, by name: ``"finetune_system"`` (the instructions) and
+                ``"finetune_input"`` (the record; it can use ``{terms}``, ``{types}``, ``{existing_triples}``,
+                ``{title}`` and ``{content}``). ``learner.prompt_templates`` shows the default ones. Training and
+                prediction must use the same prompts. Write literal braces as ``{{`` and ``}}``.
+            expansion_target: Record field that holds the triples to add: in the training records, and in the
+                predictions.
+            initial_key: Record field that holds the triples that the ontology already has.
+
+        Raises:
+            ValueError: If ``prompt_templates`` has a name other than ``"finetune_system"`` and ``"finetune_input"``, or
+                if a prompt uses an unknown placeholder or has an unmatched brace.
         """
         super().__init__()
         self.model_id = model_id
@@ -1391,34 +2217,27 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
         self.top_p = top_p
         self.top_k = top_k
         self.enable_thinking = enable_thinking
-        self.load_in_4bit = device.startswith("cuda")  # 4-bit on CUDA, as in the submission
-
+        self.load_in_4bit = device.startswith("cuda")  # 4-bit on a GPU (QLoRA), full precision on a CPU
         self.remove_duplicate_triples = remove_duplicate_triples
         self.remove_seed_triples = remove_seed_triples
         self.remove_self_relations = remove_self_relations
         self.remove_redundant_relations = remove_redundant_relations
         if redundant_relations is None:
-            # A relation (key) makes the listed relations redundant for the same subject and object.
             redundant_relations = {
                 "is-a": ["is defined by", "is-defined-by", "type", "equivalent class", "equivalent-class", "broader"],
                 "instance-of": ["broader"],
             }
         self.redundant_relations = {relation: list(dropped) for relation, dropped in redundant_relations.items()}
         self.removed_relations = list(removed_relations)
-
         self.expansion_target = expansion_target
         self.initial_key = initial_key
-
         self.tokenizer = None
         self.model = None
         self._loaded_model_id: Optional[str] = None
-
         self.adapter_path = Path(adapter_path) if adapter_path is not None else None
         self._existing_adapter = adapter_path is not None
         self.output_dir = Path(output_dir)
         self.eval_fraction = eval_fraction
-
-        # Fine-tuning settings; the defaults are the submission's (4-bit LoRA).
         self.lora_rank = lora_rank
         self.lora_alpha = lora_alpha
         self.lora_dropout = lora_dropout
@@ -1434,8 +2253,6 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
         self.max_train_sequence_length = max_train_sequence_length
         self.eval_split_seed = eval_split_seed
         self.training_seed = training_seed
-
-        # ---- Prompts: the submission's system prompt and input; prompt_templates={name: text} replaces one ----
         self._set_prompt_templates(prompt_templates, defaults={
             "finetune_system": """Analyze the provided **TITLE** and **CONTENT** to identify relations from **RELATIONS** among the given **TERMS** and **TYPES**. Follow the steps below explicitly:
 
@@ -1486,7 +2303,20 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
         })
 
     def _check_template(self, name: str, template: str) -> str:
-        """Return the template if it uses only the placeholders that ``build_prompt`` fills."""
+        """
+        Check that a prompt template uses only the placeholders that ``build_prompt`` can fill. Used by ``__init__``.
+
+        Args:
+            name: Name of the prompt, for the error message.
+            template: The prompt text.
+
+        Returns:
+            The template, unchanged.
+
+        Raises:
+            ValueError: If the template has an unknown placeholder, or a brace that is not part of a placeholder
+                (literal braces are written as ``{{`` and ``}}``).
+        """
         try:
             fields = {field for _, field, _, _ in string.Formatter().parse(template) if field is not None}
         except ValueError as exc:
@@ -1504,7 +2334,20 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
 
     def _set_prompt_templates(self, prompt_templates: Optional[Dict[str, str]], defaults: Dict[str, str],
                               allow_new: bool = False) -> None:
-        """Use the default prompts, each replaced by the prompt of the same name in ``prompt_templates``."""
+        """
+        Set ``prompt_templates``: the default prompts, each replaced by the user's prompt of the same name. Used by
+        ``__init__``.
+
+        Args:
+            prompt_templates: The user's prompts by name, or ``None`` to keep the default prompts.
+            defaults: The learner's default prompts by name.
+            allow_new: Also accept names that are not in ``defaults``; the per-relation learner uses this for new
+                relation categories.
+
+        Raises:
+            ValueError: If a name is not one of the default prompts and ``allow_new`` is ``False``, or if a prompt is
+                not a valid template (see ``_check_template``).
+        """
         unknown = sorted(set(prompt_templates or {}) - set(defaults))
         if unknown and not allow_new:
             raise ValueError(f"Unknown prompt templates {unknown}; {type(self).__name__} uses {sorted(defaults)}.")
@@ -1513,7 +2356,18 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
             self.prompt_templates[name] = self._check_template(name, text)
 
     def get_config(self) -> Dict[str, Any]:
-        """Return the current settings as a dict of ``__init__`` arguments."""
+        """
+        Return the current settings. Works at any time.
+
+        Returns:
+            A dict with each ``__init__`` argument and its current value.
+
+        Example::
+
+            config = learner.get_config()
+            print(config["temperature"])  # 0.6
+            same_learner = HybridAISquaredSFTLearner(**config)  # a learner with the same settings
+        """
         config = {}
         for name in inspect.signature(type(self).__init__).parameters:
             if name != "self":
@@ -1522,7 +2376,24 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
         return config
 
     def load(self, model_id: Optional[str] = None, **kwargs: Any) -> None:
-        """Load the base model with its adapter; without an adapter, loading waits until ``fit`` has trained one."""
+        """
+        Load the base model with the fine-tuned adapter in ``adapter_path``.
+
+        Without an adapter (no ``adapter_path`` given, and no ``fit`` yet) it does nothing, because there is no
+        fine-tuned model to load yet: ``fit`` trains the adapter and then loads the model itself. ``LearnerPipeline``
+        calls ``load`` before ``fit``, so this is the usual case there.
+
+        Args:
+            model_id: A base model to use instead of ``model_id``; it must be the model that the adapter was trained on.
+                ``None`` keeps ``model_id``.
+            **kwargs: Not used; accepted so that every learner's ``load`` can be called the same way.
+
+        Example::
+
+            learner = HybridAISquaredSFTLearner(model_id="Qwen/Qwen3-0.6B", device="cpu",
+                                                adapter_path="./results/hybridaisquared/adapter")
+            learner.load()
+        """
         if model_id is not None:
             self.model_id = model_id
         if self.adapter_path is None:
@@ -1531,10 +2402,19 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
         self._loaded_model_id = self.model_id
 
     def _load_causal_lm(self, model_id: str, adapter_path: Optional[Path] = None) -> Tuple[Any, Any]:
-        """Load a tokenizer and causal language model, optionally in 4-bit and with a LoRA adapter."""
-        import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+        """
+        Load a tokenizer and the base model, with a LoRA adapter on top if one is given. Used by ``load``.
 
+        With ``device="cpu"``, the model is loaded in full precision. On a GPU, it is stored with 4 bits per weight and
+        computes in 16-bit (bfloat16 where the GPU supports it, else float16), as in training.
+
+        Args:
+            model_id: The base model: a Hugging Face model name or a local folder.
+            adapter_path: Folder of a trained adapter. ``None`` loads the base model only.
+
+        Returns:
+            ``(tokenizer, model)``, with the model ready for generating (evaluation mode).
+        """
         tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True, padding_side="left")
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
@@ -1556,8 +2436,6 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
                 )
         model = AutoModelForCausalLM.from_pretrained(model_id, **kwargs)
         if adapter_path is not None:
-            from peft import PeftModel
-
             model = PeftModel.from_pretrained(model, str(adapter_path))
         if self.device == "cpu":
             model = model.to("cpu")
@@ -1565,13 +2443,36 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
         return tokenizer, model
 
     def _ontology_construction(self, data: Any, test: bool = False) -> Optional[Any]:
-        """Not supported: the submission addresses ontology expansion only."""
+        """
+        Not supported: this learner adds triples to an existing ontology, but does not build one from text alone.
+
+        ``fit`` and ``predict`` call this method when ``task="ontology_construction"``.
+
+        Args:
+            data: The records.
+            test: ``True`` when called by ``predict``, ``False`` when called by ``fit``.
+
+        Raises:
+            NotImplementedError: Always.
+        """
         raise NotImplementedError(
-            f"{type(self).__name__} supports ontology expansion only (LLMs4OL 2026 Task B, Reuse)."
+            f"{type(self).__name__} supports ontology expansion only: it adds triples to an existing ontology."
         )
 
     def _ontology_expansion(self, data: Any, test: bool = False) -> Optional[Any]:
-        """Train on the labeled records, or predict the new triples of each test record."""
+        """
+        Handle the records that ``fit`` and ``predict`` pass on with ``task="ontology_expansion"``.
+
+        Training records (``test=False``) are used to fine-tune the model, with ``_fit``. Test records are predicted
+        with ``_predict``, which needs the fine-tuned model.
+
+        Args:
+            data: One record or a list of records.
+            test: ``True`` when called by ``predict``, ``False`` when called by ``fit``.
+
+        Returns:
+            With ``test=True``, one ``{"id": ..., expansion_target: [...]}`` dict per record; otherwise ``None``.
+        """
         samples = data if isinstance(data, list) else [data]
         if test:
             return self._predict(samples)
@@ -1579,16 +2480,29 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
         return None
 
     def _fit(self, data: List[Dict[str, Any]]) -> None:
-        """Fine-tune the LoRA adapter on the training records, unless an adapter was given."""
+        """
+        Fine-tune a LoRA adapter on the training records, save it and load the model with it. Used by ``fit``.
+
+        A share of the records (``eval_fraction``) is held out to check the model while it trains. The adapter is saved
+        in ``output_dir/adapter``, which becomes ``adapter_path``. If ``adapter_path`` was given to ``__init__``,
+        nothing is trained.
+
+        Args:
+            data: The training records, each with the triples to add (``expansion_target``).
+
+        Raises:
+            KeyError: If a record has no ``expansion_target`` field.
+            ValueError: If there are fewer than two records.
+        """
         if self._existing_adapter:
             return
         for sample in data:
             if self.expansion_target not in sample:
-                raise KeyError(f"Missing '{self.expansion_target}' in expansion training sample.")
+                raise KeyError(f"A training record has no '{self.expansion_target}' field: fine-tuning needs "
+                               "the triples to add.")
         if len(data) < 2:
-            raise ValueError("Fine-tuning needs at least two labeled samples for the train/eval split.")
-
-        from sklearn.model_selection import train_test_split
+            raise ValueError("Fine-tuning needs at least two training records: some are held out to check the "
+                             "model while it trains (eval_fraction).")
 
         train_rows, eval_rows = train_test_split(
             data, test_size=self.eval_fraction, shuffle=True, random_state=self.eval_split_seed
@@ -1598,17 +2512,41 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
         self.load()
 
     def _predict(self, data: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Predict all new triples of each record with the fine-tuned model."""
+        """
+        Predict the new triples of each record with the fine-tuned model. Used by ``predict``; needs ``fit``, or
+        ``load`` with an ``adapter_path``.
+
+        For each record: ``build_messages``, ``generate`` (with the prompt in front of the answer), ``parse_response``
+        and ``clean_triples``.
+
+        Args:
+            data: The test records.
+
+        Returns:
+            One ``{"id": ..., expansion_target: [...]}`` dict per record, in the same order.
+        """
         conversations = [self.build_messages(sample) for sample in data]
         responses = self.generate(conversations, include_prompt=True)
         return [
-            self._finalise(sample, self.clean_triples(self.parse_response(response),
-                                              sample.get(self.initial_key, [])))
+            self._finalise(
+                sample, self.clean_triples(self.parse_response(response), sample.get(self.initial_key, []))
+            )
             for sample, response in zip(data, responses)
         ]
 
     def _title_and_content(self, context: str) -> Tuple[str, str]:
-        """Split a context into its title and content."""
+        """
+        Split a record's ``"context"`` into its title and its text. Used by ``_prompt_values``.
+
+        The context is expected as ``"Title: ... \\n\\n Content: \\n..."``, as ``SyntheticDataPreprocessor`` writes it.
+
+        Args:
+            context: The record's context.
+
+        Returns:
+            ``(title, content)``. If the context has no blank line, the title is ``""`` and the content is the whole
+            context.
+        """
         if "\n\n" not in context:
             return "", context.strip()
         title, content = context.split("\n\n", 1)
@@ -1617,7 +2555,22 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
         return title, content
 
     def _prompt_values(self, sample: Dict[str, Any], existing_triples: Any = None) -> Dict[str, Any]:
-        """Return the value of each placeholder for a record; these are the placeholders a template may use."""
+        """
+        Return the value of each placeholder for a record. Used by ``build_prompt`` and ``_check_template``: its keys
+        are the placeholders that a prompt may use.
+
+        Args:
+            sample: A record.
+            existing_triples: The value for ``{existing_triples}``. ``None`` uses the record's seed triples
+                (``initial_key``).
+
+        Returns:
+            A dict with ``"terms"``, ``"types"``, ``"existing_triples"``, ``"title"`` and ``"content"``. A field that
+            the record does not have gives an empty list.
+
+        Raises:
+            KeyError: If the record has no ``"context"``.
+        """
         title, content = self._title_and_content(sample["context"])
         return {
             "terms": sample.get("terms", []),
@@ -1628,11 +2581,72 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
         }
 
     def build_prompt(self, sample: Dict[str, Any], template_name: str, existing_triples: Any = None) -> str:
-        """Fill a template with a record's terms, types, seed triples (or ``existing_triples``), title and content."""
+        """
+        Fill a prompt template with a record's terms, types, triples, title and text. Needs no ``fit`` and no ``load``:
+        the model is not run.
+
+        ``build_messages`` uses it for the user message (``"finetune_input"``); you rarely need it directly.
+
+        Args:
+            sample: A record, with ``"context"`` and usually ``"terms"``, ``"types"`` and the seed triples
+                (``initial_key``).
+            template_name: Name of the prompt in ``prompt_templates``: ``"finetune_input"`` (``"finetune_system"`` has
+                no placeholders).
+            existing_triples: Triples for the ``{existing_triples}`` placeholder. ``None`` uses the record's seed
+                triples.
+
+        Returns:
+            The filled-in prompt.
+
+        Raises:
+            KeyError: If there is no prompt called ``template_name``.
+
+        Example::
+
+            learner = HybridAISquaredSFTLearner(model_id="Qwen/Qwen3-0.6B")
+            record = {
+                "id": "r1",
+                "context": "Title: Units \\n\\n Content: \\nThe metre is a unit of length.",
+                "terms": ["metre"],
+                "types": ["unit of length", "unit"],
+                "initial-primitive-ontology-triples": [["unit of length", "is-a", "unit"]],
+            }
+            print(learner.build_prompt(record, "finetune_input"))
+        """
+        if template_name not in self.prompt_templates:
+            raise KeyError(f"No prompt called {template_name!r}; the prompts are {sorted(self.prompt_templates)}.")
         return self.prompt_templates[template_name].format(**self._prompt_values(sample, existing_triples))
 
     def build_messages(self, sample: Dict[str, Any], with_target: bool = False) -> List[Dict[str, str]]:
-        """Build the chat messages for a record, with the gold triples as the answer if ``with_target``."""
+        """
+        Return the chat messages for a record: the instructions (``"finetune_system"``) as the system message, and the
+        record (``"finetune_input"``) as the user message. Needs no ``fit`` and no ``load``: the model is not run.
+
+        Args:
+            sample: A record, with ``"context"`` and usually ``"terms"``, ``"types"`` and the seed triples
+                (``initial_key``).
+            with_target: Also add the record's triples to add (its ``expansion_target`` field), as JSON, as the model's
+                answer. ``fit`` trains on these full conversations; ``predict`` sends them without the answer.
+
+        Returns:
+            A list of ``{"role": ..., "content": ...}`` dicts: system, user and, with ``with_target``, assistant.
+
+        Raises:
+            KeyError: If ``with_target`` is ``True`` and the record has no ``expansion_target`` field.
+
+        Example::
+
+            learner = HybridAISquaredSFTLearner(model_id="Qwen/Qwen3-0.6B")
+            record = {
+                "id": "r1",
+                "context": "Title: Units \\n\\n Content: \\nThe metre is a unit of length.",
+                "terms": ["metre"],
+                "types": ["unit of length", "unit"],
+                "initial-primitive-ontology-triples": [["unit of length", "is-a", "unit"]],
+            }
+            messages = learner.build_messages(record)
+            print(messages[1]["content"])  # the record's terms, types, triples, title and text
+        """
         messages = [
             {"role": "system", "content": self.prompt_templates["finetune_system"]},
             {"role": "user", "content": self.build_prompt(sample, "finetune_input")},
@@ -1642,7 +2656,19 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
         return messages
 
     def _chat_prompt(self, messages: List[Dict[str, str]]) -> str:
-        """Format messages with the chat template, with Qwen3 reasoning if enabled."""
+        """
+        Turn chat messages into the prompt text, with the model's chat template. Used by ``generate``; needs the
+        tokenizer that ``load`` loads.
+
+        The text ends where the model's answer starts. ``enable_thinking`` switches the reasoning of Qwen3 models on or
+        off; for a model whose chat template has no such switch, it is left out.
+
+        Args:
+            messages: Chat messages, such as ``[{"role": "user", "content": prompt}]``.
+
+        Returns:
+            The prompt text.
+        """
         kwargs = {"tokenize": False, "add_generation_prompt": True}
         try:
             return self.tokenizer.apply_chat_template(messages, enable_thinking=self.enable_thinking, **kwargs)
@@ -1650,11 +2676,35 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
             return self.tokenizer.apply_chat_template(messages, **kwargs)
 
     def generate(self, conversations: List[List[Dict[str, str]]], include_prompt: bool = False) -> List[str]:
-        """Generate one answer per conversation (a list of chat messages). Needs ``load``."""
-        import torch
+        """
+        Run the fine-tuned model on chat conversations and return the decoded text.
 
+        Call ``fit`` first (it trains the adapter and loads the model), or give an ``adapter_path`` and call ``load``.
+
+        The conversations run one after the other, with a progress bar. With ``temperature`` above 0, the answer is
+        sampled (``top_p`` and ``top_k`` also apply), so it can differ from run to run; with 0 it is always the same.
+
+        Args:
+            conversations: One conversation per answer, such as the ones from ``build_messages``.
+            include_prompt: Return the prompt text in front of each answer. ``predict`` uses ``True``, because
+                ``parse_response`` finds the answer after the last ``assistant`` line of the text.
+
+        Returns:
+            One text per conversation.
+
+        Raises:
+            RuntimeError: If there is no fine-tuned model yet.
+
+        Example::
+
+            learner = HybridAISquaredSFTLearner(model_id="Qwen/Qwen3-0.6B", device="cpu")
+            learner.fit(train_data, task="ontology_expansion", ontologizer=False)
+            text = learner.generate([learner.build_messages(test_data[0])], include_prompt=True)[0]
+            print(learner.parse_response(text))
+        """
         if self.model is None or self.tokenizer is None:
-            raise RuntimeError("Call load() before predict().")
+            raise RuntimeError("No fine-tuned model yet: call fit() to train one, or pass adapter_path= and "
+                               "call load().")
         generate_kwargs: Dict[str, Any] = {
             "max_new_tokens": self.max_new_tokens,
             "pad_token_id": self.tokenizer.pad_token_id,
@@ -1678,7 +2728,20 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
         return responses
 
     def _split_finetuned_answer(self, response: str) -> Tuple[str, Any]:
-        """Read the list of triples from a fine-tuned model's decoded prompt and answer."""
+        """
+        Split the fine-tuned model's output into the text before the answer and the list of triples. Used by
+        ``parse_response``.
+
+        The answer is the text after the last ``assistant`` line, and the list starts at its first ``[``. One extra pair
+        of brackets around the list is removed, and rows that do not have three items are dropped.
+
+        Args:
+            response: The decoded prompt and answer.
+
+        Returns:
+            ``(text_before, triples)``: the prompt and any reasoning, without ``<think>`` tags, and the triples.
+            ``triples`` is ``[]`` if the answer has no list that can be read.
+        """
         response = response.replace("```", "")
         parts = response.rsplit("\nassistant", 1)
         reasoning = parts[0].replace("<think>", "").replace("</think>", "").strip()
@@ -1704,8 +2767,17 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
                 prediction = []
         return reasoning, prediction
 
-    def _as_triples(self, prediction: Any) -> List[Triple]:
-        """Keep the three-item rows of a parsed answer, as strings."""
+    def _as_triples(self, prediction: Any) -> List[List[str]]:
+        """
+        Keep the rows of a parsed answer that have three items, with every item as a string. Used by ``clean_triples``
+        and ``_predict``.
+
+        Args:
+            prediction: What ``parse_response`` returned.
+
+        Returns:
+            The ``[subject, relation, object]`` lists, or ``[]`` if ``prediction`` is not a list.
+        """
         if not isinstance(prediction, (list, tuple)):
             return []
         return [[str(item) for item in row] for row in prediction
@@ -1713,7 +2785,18 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
 
     def parse_response(self, response: str) -> Any:
         """
-        Read the predicted triples from the decoded prompt and answer, before cleaning.
+        Read the triples in the fine-tuned model's output, before cleaning. Needs no ``fit`` and no ``load``: the model
+        is not run.
+
+        The output is the prompt followed by the answer, as ``generate(..., include_prompt=True)`` returns them. The
+        answer is the text after the last ``assistant`` line, and the list of triples starts at its first ``[``. Rows
+        that do not have three items are dropped.
+
+        Args:
+            response: The decoded prompt and answer.
+
+        Returns:
+            The ``[subject, relation, object]`` lists, or ``[]`` if no list could be read.
 
         Example:
             >>> learner = HybridAISquaredSFTLearner("Qwen/Qwen3-0.6B")
@@ -1722,8 +2805,22 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
         """
         return self._split_finetuned_answer(response)[1]
 
-    def drop_duplicate_triples(self, triples: List[Triple]) -> List[Triple]:
-        """Remove duplicate triples, keeping the order."""
+    def drop_duplicate_triples(self, triples: List[List[str]]) -> List[List[str]]:
+        """
+        Remove repeated triples, keeping the first of each, in order. Needs no ``fit`` and no ``load``: the model is not
+        run.
+
+        Args:
+            triples: ``[subject, relation, object]`` lists.
+
+        Returns:
+            The triples without repeats.
+
+        Example:
+            >>> learner = HybridAISquaredSFTLearner("Qwen/Qwen3-0.6B")
+            >>> learner.drop_duplicate_triples([["a", "is-a", "b"], ["c", "is-a", "d"], ["a", "is-a", "b"]])
+            [['a', 'is-a', 'b'], ['c', 'is-a', 'd']]
+        """
         unique, seen = [], set()
         for triple in triples:
             if tuple(triple) not in seen:
@@ -1731,18 +2828,62 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
                 unique.append(triple)
         return unique
 
-    def drop_seed_triples(self, triples: List[Triple], existing: List[Any]) -> List[Triple]:
-        """Drop triples that are already in the seed ontology."""
-        # Compare as lists, as the submission did with triples loaded from JSON.
+    def drop_seed_triples(self, triples: List[List[str]], existing: List[Any]) -> List[List[str]]:
+        """
+        Remove the triples that the ontology already has. Needs no ``fit`` and no ``load``: the model is not run.
+
+        Args:
+            triples: Predicted ``[subject, relation, object]`` lists.
+            existing: The record's seed triples (its ``initial_key`` field), as lists or tuples.
+
+        Returns:
+            The triples that are not in ``existing``. A triple must match exactly, case included, to be removed.
+
+        Example:
+            >>> learner = HybridAISquaredSFTLearner("Qwen/Qwen3-0.6B")
+            >>> learner.drop_seed_triples([["a", "is-a", "b"], ["c", "is-a", "d"]], existing=[("a", "is-a", "b")])
+            [['c', 'is-a', 'd']]
+        """
+        # Compare as lists: seed triples may be tuples, while predicted triples are lists.
         existing = [list(t) if isinstance(t, tuple) else t for t in existing]
         return [t for t in triples if t not in existing]
 
-    def drop_self_relations(self, triples: List[Triple]) -> List[Triple]:
-        """Drop triples from an entity to itself, and triples with a relation in ``removed_relations``."""
+    def drop_self_relations(self, triples: List[List[str]]) -> List[List[str]]:
+        """
+        Remove triples whose subject and object are the same, and all triples with a relation in ``removed_relations``
+        (by default ``is defined by``). Needs no ``fit`` and no ``load``: the model is not run.
+
+        Args:
+            triples: ``[subject, relation, object]`` lists.
+
+        Returns:
+            The remaining triples.
+
+        Example:
+            >>> learner = HybridAISquaredSFTLearner("Qwen/Qwen3-0.6B")
+            >>> learner.drop_self_relations([["a", "is-a", "a"], ["a", "is defined by", "b"], ["a", "is-a", "b"]])
+            [['a', 'is-a', 'b']]
+        """
         return [t for t in triples if t[1] not in self.removed_relations and t[0] != t[-1]]
 
-    def drop_redundant_relations(self, triples: List[Triple]) -> List[Triple]:
-        """Drop triples made redundant by a stronger relation on the same pair (see ``redundant_relations``)."""
+    def drop_redundant_relations(self, triples: List[List[str]]) -> List[List[str]]:
+        """
+        Remove a weaker relation when a stronger one links the same subject and object, as set in
+        ``redundant_relations``: for example, ``[A, type, B]`` is removed when ``[A, is-a, B]`` is there too. Needs no
+        ``fit`` and no ``load``: the model is not run.
+
+        Args:
+            triples: ``[subject, relation, object]`` lists. The list you pass is not changed.
+
+        Returns:
+            The triples without the weaker ones.
+
+        Example:
+            >>> learner = HybridAISquaredSFTLearner("Qwen/Qwen3-0.6B")
+            >>> learner.drop_redundant_relations([["a", "is-a", "b"], ["a", "type", "b"], ["a", "broader", "c"]])
+            [['a', 'is-a', 'b'], ['a', 'broader', 'c']]
+        """
+        triples = list(triples)  # leave the caller's list as it is
         # Loop over a copy: removing from the list being looped over would skip the next triple.
         for subj, reln, obj in list(triples):
             for drop_relation in self.redundant_relations.get(reln, []):
@@ -1752,15 +2893,30 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
                     triples.remove([subj, drop_relation, obj])
         return triples
 
-    def clean_triples(self, prediction: Any, existing: List[Any]) -> List[Triple]:
+    def clean_triples(self, prediction: Any, existing: List[Any]) -> List[List[str]]:
         """
-        Apply the cleaning steps that are switched on (``remove_*``); ``existing`` holds the record's seed triples.
+        Clean predicted triples, as ``predict`` does. Needs no ``fit`` and no ``load``: the model is not run.
+
+        First, rows that are not lists of three items are dropped, and every item becomes a string. Then the steps that
+        are switched on run, in this order:
+
+        1. ``remove_duplicate_triples`` (off by default): ``drop_duplicate_triples``.
+        2. ``remove_seed_triples`` (on): ``drop_seed_triples``.
+        3. ``remove_self_relations`` (off): ``drop_self_relations``.
+        4. ``remove_redundant_relations`` (on): ``drop_redundant_relations``.
+
+        Args:
+            prediction: The triples read from an answer, as ``parse_response`` returns them.
+            existing: The record's seed triples (its ``initial_key`` field), for step 2.
+
+        Returns:
+            The cleaned ``[subject, relation, object]`` lists.
 
         Example:
             >>> learner = HybridAISquaredSFTLearner("Qwen/Qwen3-0.6B")
-            >>> learner.clean_triples([["person", "is-a", "agent"], ["person", "type", "agent"], ["car", "is-a", "vehicle"]],
-            ...               existing=[["car", "is-a", "vehicle"]])
-            [['person', 'is-a', 'agent']]
+            >>> predicted = [["dog", "is-a", "animal"], ["dog", "type", "animal"], ["cat", "is-a", "pet"]]
+            >>> learner.clean_triples(predicted, existing=[["cat", "is-a", "pet"]])
+            [['dog', 'is-a', 'animal']]
         """
         triples = self._as_triples(prediction)
         if self.remove_duplicate_triples:
@@ -1773,14 +2929,33 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
             triples = self.drop_redundant_relations(triples)
         return triples
 
-    def _finalise(self, sample: Dict[str, Any], cleaned: List[Triple]) -> Dict[str, Any]:
-        """Return a record's prediction in the OntoLearner format."""
+    def _finalise(self, sample: Dict[str, Any], cleaned: List[List[str]]) -> Dict[str, Any]:
+        """
+        Return a record's prediction in the form that ``predict`` returns. Used by ``_predict``.
+
+        Args:
+            sample: The test record.
+            cleaned: Its cleaned triples.
+
+        Returns:
+            ``{"id": sample["id"], expansion_target: cleaned}``.
+        """
         return {"id": sample["id"], self.expansion_target: cleaned}
 
     def _to_dataset(self, tokenizer: Any, rows: List[Dict[str, Any]]) -> Any:
-        """Tokenize the full training chats."""
-        from datasets import Dataset
+        """
+        Turn training records into tokenized training examples. Used by ``_train``.
 
+        Each record becomes its full chat from ``build_messages(..., with_target=True)``: the instructions, the record
+        and the expected answer. A chat longer than ``max_train_sequence_length`` tokens is cut.
+
+        Args:
+            tokenizer: The base model's tokenizer.
+            rows: Training records.
+
+        Returns:
+            A Hugging Face ``Dataset`` with ``"input_ids"`` and ``"attention_mask"``.
+        """
         texts = [
             tokenizer.apply_chat_template(self.build_messages(row, with_target=True), tokenize=False)
             for row in rows
@@ -1789,27 +2964,26 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
         return Dataset.from_dict({"input_ids": encoded["input_ids"], "attention_mask": encoded["attention_mask"]})
 
     def _train(self, train_rows: List[Dict[str, Any]], eval_rows: List[Dict[str, Any]], adapter_dir: Path) -> None:
-        """Fine-tune a LoRA adapter and save it: 4-bit on CUDA, full precision on CPU."""
-        import torch
-        from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
-        from transformers import (
-            AutoModelForCausalLM,
-            AutoTokenizer,
-            BitsAndBytesConfig,
-            DataCollatorForLanguageModeling,
-            EarlyStoppingCallback,
-            Trainer,
-            TrainingArguments,
-            set_seed,
-        )
+        """
+        Fine-tune a LoRA adapter on the base model and save it. Used by ``_fit``.
 
+        On a GPU, the base model is stored in 4-bit and trained in 16-bit (QLoRA); on a CPU, it is trained in full
+        precision. The model is checked on ``eval_rows`` every ``eval_interval_steps`` updates. Training stops early
+        when the error on them (the loss) stops going down (``early_stopping_patience``), and the best checkpoint is
+        kept. Afterwards the training model is removed from memory, to make room for the model that ``load`` loads.
+
+        Args:
+            train_rows: Records to train on.
+            eval_rows: Held-out records to check the model on.
+            adapter_dir: Folder to save the adapter and the tokenizer in.
+        """
         set_seed(self.training_seed)
         on_cuda = self.device.startswith("cuda")
         tokenizer = AutoTokenizer.from_pretrained(self.model_id, trust_remote_code=True)
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
         if on_cuda:
-            # The submission's setup: 4-bit NF4 base model with LoRA (QLoRA).
+            # The base model in 4-bit (NF4), with LoRA on top (QLoRA).
             bf16 = torch.cuda.is_bf16_supported()
             dtype = torch.bfloat16 if bf16 else torch.float16
             model = AutoModelForCausalLM.from_pretrained(
@@ -1878,8 +3052,6 @@ class HybridAISquaredSFTLearner(PrimitiveOntologyLearner):
         adapter_dir.mkdir(parents=True, exist_ok=True)
         trainer.save_model(str(adapter_dir))
         tokenizer.save_pretrained(str(adapter_dir))
-
-        # Free training memory before the adapter is loaded for inference.
         del trainer, model
         gc.collect()
         if torch.cuda.is_available():

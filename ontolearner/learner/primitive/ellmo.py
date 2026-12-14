@@ -11,52 +11,75 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
 import ast
+import contextlib
 import copy
 import hashlib
 import inspect
+import io
 import json
 import math
 import os
 import random
 import re
 import string
+import tempfile
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
-
+import dspy
 import numpy as np
+import spacy
 from openai import OpenAI
-from sklearn.cluster import KMeans
+from sentence_transformers import SentenceTransformer
+from sklearn.cluster import HDBSCAN, KMeans
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import classification_report, precision_recall_fscore_support
 from tqdm import tqdm
 
 from ...base import PrimitiveOntologyLearner
 
-
 class ELLMoHybridLearner(PrimitiveOntologyLearner):
     """
-    Hybrid method: builds an ontology from text.
+    Ontology construction in five steps, with spaCy, an LLM and clustering.
 
-    For each document it does five steps:
+    For each document:
 
-    1. spaCy lists candidate entities: noun phrases, names and single nouns.
-    2. Simple rules remove junk (articles, pronouns, punctuation) and repeats.
-    3. The LLM keeps only the candidates that are real ontology terms.
-    4. HDBSCAN groups similar terms, using their embeddings.
-    5. The LLM writes ``[subject, relation, object]`` triples between the terms.
+    1. ``extract_candidates``: spaCy lists candidate entities: noun phrases, names and single nouns.
+    2. ``clean_candidates``: simple rules remove junk (articles, pronouns, punctuation) and repeats.
+    3. ``refine_entities``: the LLM keeps only the candidates that are real ontology terms of the text.
+    4. ``cluster_entities``: HDBSCAN groups similar terms, by their embeddings.
+    5. ``relate_entities``: the LLM writes ``[subject, relation, object]`` triples between the terms.
 
-    Nothing is trained, so ``fit`` does nothing. Each step is also a public method, so you can run the steps one
-    by one. ``get_config()`` returns the current settings.
+    Nothing is trained. The LLM is called through an OpenAI-compatible API: OpenAI's, or your own server such as vLLM
+    (``base_url``). Ontology expansion is not supported.
+
+    How to use it:
+
+    1. Create the learner and call ``load()``.
+    2. Call ``predict`` with the test records. ``fit`` does nothing here; it exists because every OntoLearner learner
+       has it, and ``LearnerPipeline`` calls it.
+
+    Records are dicts with an ``"id"`` and a ``"context"``: the document, as ``"Title: ...\\n\\nContent: ..."``. Steps 1
+    to 3 use the text after ``Content:``; step 5 sees the whole context. ``predict`` returns one
+    ``{"id": ..., "primitive-ontology-triples": [...]}`` dict per record (the field is ``construction_target``).
 
     Example::
 
-        learner = ELLMoHybridLearner(model_id="gpt-4o-mini", api_key="sk-...")
+        learner = ELLMoHybridLearner(model_id="gpt-4o-mini", api_key=api_key)
         learner.load()
-        predictions = learner.predict(test_records, task="ontology_construction", ontologizer=False)
+        predictions = learner.predict(test_data, task="ontology_construction", ontologizer=False)
+
+    What ``load`` and ``fit`` do, and which methods need them:
+
+    * ``load()`` loads the spaCy pipeline (``spacy_model``) and the embedding model (``embedding_model_id``), and
+      connects to the LLM's API. ``predict`` and steps 1, 3, 4 and 5 need it.
+    * ``fit`` does nothing for this learner, so no method needs it.
+    * ``clean_candidates`` (step 2) and ``get_config`` need neither.
+
+    When you use ``LearnerPipeline``, it calls ``load`` and ``fit`` for you. Each step is also a public method, so you
+    can run the steps one by one and look at what each returns.
     """
 
     def __init__(
@@ -65,28 +88,23 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
         *,
-        # Model calls
         temperature: Optional[float] = None,
         request_timeout: float = 1200.0,
         max_request_attempts: int = 6,
         max_concurrent_requests: int = 256,
-        # Candidate entities (spaCy)
         spacy_model: str = "en_core_web_sm",
         noun_phrase_extending_prepositions: Sequence[str] = ("of", "from", "for"),
         add_all_nouns: bool = True,
         add_all_proper_nouns: bool = True,
-        # Rule-based cleaning of the candidates
         non_entity_words: Optional[Sequence[str]] = None,
         leading_words_to_strip: Sequence[str] = ("a", "an", "the", "this", "that", "these", "those"),
         min_entity_length: int = 2,
         conjunction_to_split: str = " and ",
-        # Clustering
         embedding_model_id: str = "nomic-ai/nomic-embed-text-v1.5",
         device: Optional[str] = None,
         trust_remote_code: bool = True,
         hdbscan_min_cluster_size: int = 2,
         hdbscan_min_samples: int = 2,
-        # Prompts
         relations: Optional[Sequence[str]] = None,
         entity_cleaning_prompt_template: Optional[str] = None,
         relation_system_prompt_template: Optional[str] = None,
@@ -95,13 +113,13 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
         format_retry_instruction: str = "YOUR OUTPUT MUST BE A COMPATIBLE PYTHON-FORMATTED LIST OF TRIPLES.",
         unclustered_retry_instruction: str = ("Since you weren't able to find connections when the clusters were "
                                               "provided previously, try again with the unstructured entities."),
-        # Record fields
         construction_target: str = "primitive-ontology-triples",
     ) -> None:
         """
         Args:
             model_id: Name of the chat model.
-            api_key: Key for the model's API.
+            api_key: Key for the model's API. ``None`` reads the ``OPENAI_API_KEY`` environment variable; a server at
+                ``base_url``, such as vLLM, needs no key.
             base_url: Address of an OpenAI-compatible server, such as vLLM. ``None`` uses OpenAI.
             temperature: Randomness of the answers; 0 gives the same answer every time. ``None`` keeps the server's
                 default.
@@ -134,6 +152,9 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
             unclustered_retry_instruction: Added when the LLM found no triples; the terms are then sent again without
                 groups.
             construction_target: Record field where the predicted triples are written.
+
+        Raises:
+            ValueError: If a prompt template has an unknown placeholder, or a brace that is not part of a placeholder.
         """
         super().__init__()
         self.model_id = model_id
@@ -143,12 +164,10 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
         self.request_timeout = request_timeout
         self.max_request_attempts = max_request_attempts
         self.max_concurrent_requests = max_concurrent_requests
-
         self.spacy_model = spacy_model
         self.noun_phrase_extending_prepositions = list(noun_phrase_extending_prepositions)
         self.add_all_nouns = add_all_nouns
         self.add_all_proper_nouns = add_all_proper_nouns
-
         if non_entity_words is None:
             non_entity_words = ["a", "an", "the", "this", "that", "these", "those", "which", "who", "whom",
                                 "it", "they", "we", "i", "you", "he", "she", "them", "us"]
@@ -156,13 +175,11 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
         self.leading_words_to_strip = list(leading_words_to_strip)
         self.min_entity_length = min_entity_length
         self.conjunction_to_split = conjunction_to_split
-
         self.embedding_model_id = embedding_model_id
         self.device = device
         self.trust_remote_code = trust_remote_code
         self.hdbscan_min_cluster_size = hdbscan_min_cluster_size
         self.hdbscan_min_samples = hdbscan_min_samples
-
         if relations is None:
             relations = ["is-a", "instance-of", "is defined by", "equivalent class", "has part", "part_of",
                          "tree view", "exact match", "type", "disjoint with"]
@@ -269,15 +286,26 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
             "relation_user_prompt_template", relation_user_prompt_template, ["retry_instruction", "clusters", "text"])
         self.format_retry_instruction = format_retry_instruction
         self.unclustered_retry_instruction = unclustered_retry_instruction
-
         self.construction_target = construction_target
-
         self.nlp = None
         self.embedding_model = None
         self.client = None
 
     def _check_template(self, name: str, template: str, allowed: Sequence[str]) -> str:
-        """Return the template if it uses only the allowed placeholders."""
+        """
+        Check that a prompt template uses only the allowed placeholders. Used by ``__init__``.
+
+        Args:
+            name: Name of the setting, for the error message.
+            template: The prompt text.
+            allowed: Placeholders that the text may contain.
+
+        Returns:
+            The template, unchanged.
+
+        Raises:
+            ValueError: If the text has an unknown placeholder, or a brace that is not part of a placeholder.
+        """
         try:
             fields = {field for _, field, _, _ in string.Formatter().parse(template) if field is not None}
         except ValueError as exc:
@@ -292,34 +320,70 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
 
     def get_config(self) -> Dict[str, Any]:
         """
-        Return the current settings as a dict, without the API key.
+        Return the current settings, without the API key. Works at any time.
 
-        ``ELLMoHybridLearner(**learner.get_config())`` builds a learner with the same settings.
+        Returns:
+            A dict with each ``__init__`` argument except ``api_key``, and its current value.
+
+        Example::
+
+            config = learner.get_config()
+            same_learner = ELLMoHybridLearner(**config, api_key=api_key)  # a learner with the same settings
         """
         names = inspect.signature(type(self).__init__).parameters
         return {name: copy.deepcopy(getattr(self, name)) for name in names if name not in ("self", "api_key")}
 
     def load(self, model_id: Optional[str] = None, **kwargs: Any) -> None:
-        """Load spaCy, the embedding model and the API client. A ``model_id`` given here replaces the chat model."""
+        """
+        Load spaCy and the embedding model, and connect to the LLM's API.
+
+        Call it once before ``predict``, and before steps 1, 3, 4 and 5. ``LearnerPipeline`` calls it for you. The spaCy
+        pipeline must be installed first (for the default: ``python -m spacy download en_core_web_sm``); the embedding
+        model is downloaded the first time.
+
+        Args:
+            model_id: A chat model to use instead of ``model_id``. ``None`` keeps ``model_id``.
+            **kwargs: Not used; accepted so that every learner's ``load`` can be called the same way.
+
+        Raises:
+            EnvironmentError: If there is no API key: no ``api_key``, no ``OPENAI_API_KEY`` environment variable and no
+                ``base_url`` (a server at ``base_url``, such as vLLM, needs no key, so any value is sent).
+
+        Example::
+
+            learner = ELLMoHybridLearner(model_id="gpt-4o-mini", api_key=api_key)
+            learner.load()
+        """
         if model_id is not None:
             self.model_id = model_id
-        import spacy
-        from openai import OpenAI
-        from sentence_transformers import SentenceTransformer
-
         self.nlp = spacy.load(self.spacy_model)
         self.embedding_model = SentenceTransformer(self.embedding_model_id, device=self.device,
                                                    trust_remote_code=self.trust_remote_code)
-        # A vLLM server ignores the key, so any value works there.
         api_key = self.api_key or os.getenv("OPENAI_API_KEY") or ("anything" if self.base_url else None)
         if not api_key:
             raise EnvironmentError(f"No API key for '{self.model_id}': pass api_key=... or base_url=....")
         self.client = OpenAI(api_key=api_key, base_url=self.base_url, timeout=self.request_timeout)
 
     def _chat(self, messages: List[Dict[str, str]]) -> str:
-        """Send chat messages to the model and return its answer, retrying failed requests."""
+        """
+        Send chat messages to the LLM and return its answer. Used by ``refine_entities`` and ``_ask_for_triples``; needs
+        ``load``.
+
+        A failed request is sent again, up to ``max_request_attempts`` tries, after waiting 1, 2, 4, ... seconds (at
+        most 30).
+
+        Args:
+            messages: Chat messages, such as ``[{"role": "user", "content": prompt}]``.
+
+        Returns:
+            The LLM's answer, or ``""`` if it is empty.
+
+        Raises:
+            RuntimeError: If ``load`` has not been called.
+            Exception: The error of the last try, if every try failed.
+        """
         if self.client is None:
-            raise RuntimeError("Call load() before predict().")
+            raise RuntimeError("Call load() first: it connects to the LLM's API.")
         options = {} if self.temperature is None else {"temperature": self.temperature}
         for attempt in range(1, self.max_request_attempts + 1):
             try:
@@ -332,48 +396,108 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
         return ""
 
     def _ontology_construction(self, data: Any, test: bool = False) -> Optional[Any]:
-        """Predict the triples of each test record; there is nothing to train."""
+        """
+        Handle the records that ``fit`` and ``predict`` pass on with ``task="ontology_construction"``.
+
+        Nothing is trained, so training records (``test=False``) are ignored. Test records are predicted with
+        ``_predict``, which needs ``load``.
+
+        Args:
+            data: One record or a list of records.
+            test: ``True`` when called by ``predict``, ``False`` when called by ``fit``.
+
+        Returns:
+            With ``test=True``, one ``{"id": ..., construction_target: [...]}`` dict per record; otherwise ``None``.
+        """
         samples = data if isinstance(data, list) else [data]
         return self._predict(samples) if test else None
 
     def _ontology_expansion(self, data: Any, test: bool = False) -> Optional[Any]:
-        """Not supported: the hybrid method addresses ontology construction only."""
+        """
+        Not supported: this learner builds an ontology from text, but does not extend an existing one.
+
+        ``fit`` and ``predict`` call this method when ``task="ontology_expansion"``.
+
+        Args:
+            data: The records.
+            test: ``True`` when called by ``predict``, ``False`` when called by ``fit``.
+
+        Raises:
+            NotImplementedError: Always.
+        """
         raise NotImplementedError(f"{type(self).__name__} supports ontology construction only.")
 
     def _predict(self, data: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Find, clean and relate the entities of every record."""
+        """
+        Run the five steps on every record. Used by ``predict``; needs ``load``.
+
+        Steps 1 to 3 use the text after ``Content:``, and step 3 runs for up to ``max_concurrent_requests`` records at a
+        time. Steps 4 and 5 run for each record with at least two terms; step 5 sees the whole context, with literal
+        ``\\n`` sequences removed.
+
+        Args:
+            data: The test records.
+
+        Returns:
+            One ``{"id": ..., construction_target: [...]}`` dict per record, in the same order.
+
+        Raises:
+            RuntimeError: If ``load`` has not been called.
+        """
         if self.nlp is None or self.embedding_model is None:
-            raise RuntimeError("Call load() before predict().")
+            raise RuntimeError("Call load() first: it loads spaCy and the embedding model.")
         texts = [self._content(sample.get("context", "")) for sample in data]
         candidates = [self.clean_candidates(self.extract_candidates(text), text) for text in texts]
         with ThreadPoolExecutor(max_workers=max(1, self.max_concurrent_requests)) as pool:
             entities = list(pool.map(self.refine_entities, candidates, texts))
         predictions = []
         for sample, found in tqdm(list(zip(data, entities)), desc="ELLMo hybrid"):
-            # The relation step sees the whole context, without literal "\n" sequences.
             context = sample.get("context", "").replace("\\n", "")
             triples = self.relate_entities(self.cluster_entities(found), context, found) if len(found) > 1 else []
             predictions.append({"id": sample["id"], self.construction_target: triples})
         return predictions
 
     def _content(self, context: str) -> str:
-        """Return the text after ``Content:`` (the record format), or the whole context if there is none."""
+        """
+        Return the text after ``Content:`` in a record's context. Used by ``_predict``.
+
+        Args:
+            context: The record's context.
+
+        Returns:
+            The text after ``Content:`` (case ignored), or the whole context if it has none.
+        """
         match = re.search(r"(?is)\bcontent\s*:\s*(.*)\Z", context)
         return match.group(1).lstrip() if match else context
-
-    # ---- Candidate entities ----
 
     def extract_candidates(self, text: str) -> List[str]:
         """
         Step 1: return the candidate entities of a text, in the order they appear.
 
-        The candidates are noun phrases, groups of names and single nouns. Repeats and junk are removed in step 2.
+        Call ``load`` first: it loads the spaCy pipeline.
+
+        The candidates are noun phrases (extended by a following phrase that starts with one of
+        ``noun_phrase_extending_prepositions``), runs of names, and, with ``add_all_nouns``, every single noun. They are
+        sorted by their place in the text, so the prompts are the same in every run. Repeats and junk are removed in
+        step 2.
+
+        Args:
+            text: The document's text.
+
+        Returns:
+            The candidates, as text.
+
+        Raises:
+            RuntimeError: If ``load`` has not been called.
 
         Example::
 
-            >>> learner.extract_candidates("The kilogram is a unit of mass. Cheddar and Brie are cheeses.")
-            ['The', 'The kilogram', 'kilogram', 'a unit of mass', 'unit', 'mass', 'mass', 'Cheddar', 'Cheddar', ...]
+            learner.load()
+            learner.extract_candidates("The kilogram is a unit of mass. Cheddar and Brie are cheeses.")
+            # ['The', 'The kilogram', 'kilogram', 'a unit of mass', 'unit', 'mass', 'mass', 'Cheddar', 'Cheddar', ...]
         """
+        if self.nlp is None:
+            raise RuntimeError("Call load() first: it loads spaCy.")
         doc = self.nlp(text)
         mentions, names = [], []
         for chunk in doc.noun_chunks:
@@ -384,12 +508,21 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
         if self.add_all_nouns:
             kinds = {"NOUN", "PROPN"} if self.add_all_proper_nouns else {"NOUN"}
             candidates = candidates.union(token for token in doc if token.pos_ in kinds)
-        # Text order, not set order (which changes between runs), keeps the prompts repeatable.
         return [c.text for c in sorted(candidates, key=lambda c: (c.idx, c.idx + len(c.text)) if hasattr(c, "idx")
                                        else (c.start_char, c.end_char))]
 
     def _extend_noun_phrase(self, chunk: Any) -> Any:
-        """Extend a noun phrase with a following ``of``/``from``/``for`` phrase."""
+        """
+        Extend a spaCy noun phrase with a following phrase that starts with one of
+        ``noun_phrase_extending_prepositions``, so that ``bowl`` and ``of rice`` become ``bowl of rice``. Used by
+        ``extract_candidates``.
+
+        Args:
+            chunk: A spaCy noun chunk.
+
+        Returns:
+            The extended spaCy span.
+        """
         end = chunk.end
         for prep in chunk.root.children:
             if prep.dep_ == "prep" and prep.lower_ in self.noun_phrase_extending_prepositions:
@@ -397,7 +530,16 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
         return chunk.doc[chunk.start:end]
 
     def _proper_noun_groups(self, span: Any) -> List[Any]:
-        """Return the runs of proper nouns (or title-case words followed by proper nouns) in a span."""
+        """
+        Return the runs of names in a span: a name or a title-case word, followed by any names. Used by
+        ``extract_candidates``.
+
+        Args:
+            span: A spaCy span.
+
+        Returns:
+            The runs, as spaCy spans.
+        """
         doc, groups, i = span.doc, [], span.start
         while i < span.end:
             if doc[i].pos_ == "PROPN" or doc[i].text.istitle():
@@ -411,7 +553,15 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
         return groups
 
     def _unique_spans(self, spans: List[Any]) -> List[Any]:
-        """Remove spans with the same character offsets."""
+        """
+        Remove spans with the same start and end in the text, keeping the first. Used by ``extract_candidates``.
+
+        Args:
+            spans: spaCy spans.
+
+        Returns:
+            The spans without repeats.
+        """
         seen, unique = set(), []
         for span in spans:
             if (span.start_char, span.end_char) not in seen:
@@ -419,19 +569,26 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
                 unique.append(span)
         return unique
 
-    # ---- Rule-based cleaning ----
-
     def clean_candidates(self, candidates: List[str], text: str) -> List[str]:
         """
-        Step 2: tidy the candidates and drop junk.
+        Step 2: tidy the candidates and drop junk. Needs no ``load``.
 
-        Removes words such as ``the`` at the start, splits ``A and B``, and drops pronouns, very short candidates and
-        repeats (ignoring case).
+        Words such as ``the`` are removed from the start (``leading_words_to_strip``), trailing punctuation is removed,
+        and ``A and B`` is split when both parts appear in the text. Junk (see ``non_entity_words`` and
+        ``min_entity_length``) and repeats (case ignored) are dropped.
 
-        Example::
+        Args:
+            candidates: The candidates of step 1.
+            text: The document's text.
 
+        Returns:
+            The cleaned candidates, in order.
+
+        Example:
+            >>> learner = ELLMoHybridLearner()
+            >>> candidates = ["The kilogram", "a unit of mass.", "Cheddar and Brie", "it", "kilogram"]
             >>> learner.clean_candidates(candidates, "The kilogram is a unit of mass. Cheddar and Brie are cheeses.")
-            ['kilogram', 'unit of mass', 'unit', 'mass', 'Cheddar', 'Brie', 'cheeses']
+            ['kilogram', 'unit of mass', 'Cheddar', 'Brie']
         """
         normal_text = re.sub(r"\s+", " ", text).strip().replace("’", "'")
         cleaned = []
@@ -454,44 +611,94 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
         return unique
 
     def _is_junk(self, entity: str) -> bool:
-        """Whether a candidate is empty, too short, a non-entity word, or has no letter or digit."""
+        """
+        Tell whether a candidate is junk: empty, shorter than ``min_entity_length``, one of ``non_entity_words`` (case
+        ignored), or without any letter or digit. Used by ``clean_candidates``.
+
+        Args:
+            entity: A candidate.
+
+        Returns:
+            ``True`` for junk.
+        """
         return (not entity or len(entity) < self.min_entity_length or entity.lower() in self.non_entity_words
                 or not any(ch.isalnum() for ch in entity))
 
     def _split_conjunction(self, entity: str, text: str) -> List[str]:
-        """Split ``A and B`` into the parts found in the text; keep the candidate if neither is."""
+        """
+        Split a candidate ``A and B`` (``conjunction_to_split``) into the parts that appear in the text. Used by
+        ``clean_candidates``.
+
+        Args:
+            entity: A candidate.
+            text: The document's text.
+
+        Returns:
+            The parts that appear in the text, or the candidate itself if it has no conjunction or neither part appears.
+        """
         if self.conjunction_to_split not in entity:
             return [entity]
         left, right = (part.strip() for part in entity.split(self.conjunction_to_split, 1))
         parts = [part for part in (left, right) if part and part in text]
         return parts or [entity]
 
-    # ---- LLM steps and clustering ----
-
     def refine_entities(self, candidates: List[str], text: str) -> List[str]:
         """
         Step 3: ask the LLM which candidates are real ontology terms of the text.
 
-        If the answer is not usable JSON, all candidates are kept.
+        Call ``load`` first: it connects to the LLM's API. The prompt is ``entity_cleaning_prompt_template``.
+
+        Args:
+            candidates: The cleaned candidates of step 2.
+            text: The document's text.
+
+        Returns:
+            The terms that the LLM kept; it may also fix their spelling to match the text. If its answer is not JSON of
+            the form ``{"entities": [...]}``, all candidates are kept.
+
+        Raises:
+            RuntimeError: If ``load`` has not been called.
+
+        Example::
+
+            learner.load()
+            text = "The kilogram is a unit of mass."
+            terms = learner.refine_entities(learner.clean_candidates(learner.extract_candidates(text), text), text)
         """
         prompt = self.entity_cleaning_prompt_template.format(text=text, entities=candidates)
         answer = self._chat([{"role": "user", "content": prompt}])
         try:
             parsed = json.loads(answer)
         except json.JSONDecodeError:
-            return list(candidates)  # not JSON: keep the candidates
+            return list(candidates)
         if not isinstance(parsed, dict) or not isinstance(parsed.get("entities"), list):
-            return list(candidates)  # not the expected shape: keep the candidates
+            return list(candidates)
         return [e.text if hasattr(e, "text") else str(e) for e in parsed["entities"]]
 
     def cluster_entities(self, entities: List[str]) -> Dict[str, List[str]]:
         """
-        Step 4: group the terms by their embeddings with HDBSCAN.
+        Step 4: group the terms by their embeddings, with HDBSCAN.
 
-        Returns ``{group label: terms}``. The label ``"-1"`` holds the terms that are in no group.
+        Call ``load`` first: it loads the embedding model.
+
+        Args:
+            entities: The terms of step 3; at least two.
+
+        Returns:
+            ``{group label: terms}``, such as ``{"0": [...], "1": [...], "-1": [...]}``. The label ``"-1"`` holds the
+            terms that are in no group.
+
+        Raises:
+            RuntimeError: If ``load`` has not been called.
+
+        Example::
+
+            learner.load()
+            learner.cluster_entities(["kilogram", "gram", "metre", "centimetre"])
+            # for example {'0': ['kilogram', 'gram'], '1': ['metre', 'centimetre']}
         """
-        from sklearn.cluster import HDBSCAN
-
+        if self.embedding_model is None:
+            raise RuntimeError("Call load() first: it loads the embedding model.")
         hdbscan = HDBSCAN(min_cluster_size=self.hdbscan_min_cluster_size, min_samples=self.hdbscan_min_samples,
                           n_jobs=-1)
         labels = hdbscan.fit_predict(self.embedding_model.encode(entities))
@@ -504,8 +711,30 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
         """
         Step 5: ask the LLM for ``[subject, relation, object]`` triples among the grouped terms.
 
-        If the answer is not a Python list, the LLM gets one more try. If it finds no triples, the terms are sent
-        again without groups.
+        Call ``load`` first: it connects to the LLM's API.
+
+        The instructions (``relation_system_prompt_template``, listing ``relations``) and the request
+        (``relation_user_prompt_template``) are sent together. If the answer is not a Python list, the LLM gets one more
+        try (``format_retry_instruction``). If it finds no triples, the terms are sent once more without groups
+        (``unclustered_retry_instruction``).
+
+        Args:
+            clusters: The groups of step 4.
+            text: The text shown to the LLM; ``predict`` gives the whole context.
+            entities: The terms of step 3, for the try without groups.
+
+        Returns:
+            The ``[subject, relation, object]`` lists; ``[]`` if the LLM found none.
+
+        Raises:
+            RuntimeError: If ``load`` has not been called.
+
+        Example::
+
+            learner.load()
+            groups = learner.cluster_entities(terms)
+            learner.relate_entities(groups, text, terms)
+            # for example [['kilogram', 'instance-of', 'unit of mass']]
         """
         triples = self._ask_for_triples(clusters, text)
         if triples is None:
@@ -518,12 +747,26 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
                 if isinstance(triple, (list, tuple)) and len(triple) == 3]
 
     def _ask_for_triples(self, clusters: Any, text: str, retry_instruction: str = "", format_retry: bool = True) -> Any:
-        """Send the relation prompt and read the answer as a Python literal; ``None`` if it cannot be read."""
+        """
+        Send the relation prompt once and read the answer as a Python value. Used by ``relate_entities``; needs
+        ``load``.
+
+        The instructions are sent as an assistant message, followed by the request as a user message. If the answer
+        cannot be read and ``format_retry`` is on, the request is sent once more with ``format_retry_instruction``.
+
+        Args:
+            clusters: The groups (or, for the try without groups, the terms) put into ``{clusters}``.
+            text: The text put into ``{text}``.
+            retry_instruction: Text put into ``{retry_instruction}``.
+            format_retry: Try once more when the answer cannot be read.
+
+        Returns:
+            The answer as a Python value, normally a list of triples, or ``None`` if it could not be read.
+        """
         system_prompt = self.relation_system_prompt_template.format(
             relations="[" + ",\n    ".join(f'"{relation}"' for relation in self.relations) + "]")
         user_prompt = self.relation_user_prompt_template.format(
             retry_instruction=retry_instruction, clusters=clusters, text=text)
-        # The instructions go in an assistant message.
         answer = self._chat([{"role": "assistant", "content": system_prompt}, {"role": "user", "content": user_prompt}])
         try:
             return ast.literal_eval(answer)
@@ -535,33 +778,62 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
 
 class ELLMoPipelineLearner(PrimitiveOntologyLearner):
     """
-    LLM pipeline: builds or extends an ontology from text.
+    Ontology construction and expansion with an LLM pipeline and trained relation classifiers.
 
-    For each document it does four steps:
+    For each document:
 
-    1. DSPy asks the LLM for the document's terms (instances, like ``Cheddar``) and types (classes, like
-       ``cheese``).
-    2. The LLM links terms to their types: ``[Cheddar, instance-of, cheese]``.
-    3. The LLM links types to broader types: ``[cheese, is-a, dairy product]``.
-    4. Relation classifiers add the other relations between the entities, such as ``seeAlso``.
+    1. ``extract_terms_and_types``: DSPy asks the LLM for the document's terms (instances, like ``Cheddar``) and types
+       (classes, like ``cheese``).
+    2. ``find_instance_of``: the LLM links terms to their types: ``[Cheddar, instance-of, cheese]``.
+    3. ``find_is_a``: the LLM links types to broader types: ``[cheese, is-a, dairy product]``.
+    4. ``find_non_taxonomic``: trained relation classifiers add the other relations between the entities, such as
+       ``seeAlso``.
 
-    ``fit`` trains the classifiers of step 4 on the training triples. For each relation, the LLM writes down
-    which signals point to it (shared words, similar embeddings, other names of the entities), and a logistic
-    regression learns how much each signal counts. Steps 1 to 3 need no training.
+    ``fit`` trains the classifiers of step 4 on the training triples. For each relation, the LLM writes down which
+    signals point to it (shared words, similar embeddings, other names of the entities), and a logistic regression
+    learns how much each signal counts. Steps 1 to 3 need no training. To extend an ontology
+    (``task="ontology_expansion"``), the steps also see the record's known terms, types and triples, and known triples
+    are not predicted again.
 
-    To extend an ontology (``task="ontology_expansion"``), the steps also see the record's known terms, types and
-    triples, and known triples are not predicted again.
+    The LLM and the embedding model are called through an OpenAI-compatible API: OpenAI's, or your own server such as
+    vLLM (``base_url``).
 
-    Each step is also a public method, so you can run the steps one by one. ``get_config()`` returns the
-    current settings.
+    How to use it:
+
+    1. Create the learner and call ``load()``.
+    2. Call ``fit`` with the training records: it trains the classifiers of step 4.
+    3. Call ``predict`` with the test records.
+
+    Records are dicts, as ``SyntheticDataPreprocessor`` makes them:
+
+    * construction: ``"id"`` and ``"context"`` (the document); training records also have
+      ``"primitive-ontology-triples"`` (``construction_target``);
+    * expansion: ``"id"``, ``"context"``, ``"terms"``, ``"types"`` and ``"initial-primitive-ontology-triples"``
+      (``initial_key``, the known triples); training records also have ``"extended-primitive-ontology-triples"``
+      (``expansion_target``).
+
+    ``predict`` returns one ``{"id": ..., <field>: [...]}`` dict per record, where ``<field>`` is
+    ``construction_target`` or ``expansion_target``.
 
     Example::
 
-        learner = ELLMoPipelineLearner(model_id="gpt-4o-mini", api_key="sk-...",
+        learner = ELLMoPipelineLearner(model_id="gpt-4o-mini", api_key=api_key,
                                        embedding_model_id="text-embedding-3-small", enable_thinking=None)
         learner.load()
-        learner.fit(train_records, task="ontology_construction", ontologizer=False)
-        predictions = learner.predict(test_records, task="ontology_construction", ontologizer=False)
+        learner.fit(train_data, task="ontology_construction", ontologizer=False)
+        predictions = learner.predict(test_data, task="ontology_construction", ontologizer=False)
+
+    What ``load`` and ``fit`` do, and which methods need them:
+
+    * ``load()`` connects to the LLM's API, for the API client and for DSPy. Steps 1 to 3 and ``predict`` need it, and
+      so does ``fit``, which uses the API key that ``load`` found.
+    * ``fit(train_data, task=..., ontologizer=False)`` trains the classifiers of step 4
+      (``train_relation_classifiers``), unless ``predict_non_taxonomic`` is off. It calls the LLM and the embedding
+      model many times and writes its files to ``work_dir``. Step 4 needs it; without it, step 4 adds nothing.
+    * ``build_messages`` and ``get_config`` need neither.
+
+    When you use ``LearnerPipeline``, it calls ``load`` and ``fit`` for you. Each step is also a public method, so you
+    can run the steps one by one and look at what each returns.
     """
 
     def __init__(
@@ -569,23 +841,18 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
         model_id: str = "google/gemma-4-31B-it",
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
-        *,
-        # Model calls
         temperature: float = 0.0,
         max_tokens: Optional[int] = None,
         request_timeout: float = 120.0,
         max_request_attempts: int = 3,
         retry_wait_seconds: float = 5.0,
-        # Steps
         predict_instance_of: bool = True,
         predict_is_a: bool = True,
         predict_non_taxonomic: bool = True,
-        # Terms and types (DSPy)
         term_type_chain_of_thought: bool = True,
         term_type_program_path: Optional[str] = None,
         extract_terms_types: bool = True,
         merge_seed_terms_types: bool = True,
-        # instance-of and is-a
         instance_of_uses_text: bool = True,
         is_a_uses_text: bool = True,
         instance_of_includes_both: bool = True,
@@ -594,7 +861,6 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
         is_a_known_examples: int = 8,
         keep_known_instance_of: bool = False,
         keep_known_is_a: bool = False,
-        # Non-taxonomic relations
         non_taxonomic_relations: Optional[Sequence[str]] = None,
         embedding_model_id: str = "sentence-transformers/all-MiniLM-L6-v2",
         enable_thinking: Optional[bool] = True,
@@ -609,7 +875,6 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
         work_dir: Optional[str] = None,
         verbose: bool = False,
         include_seed_triples_in_output: bool = False,
-        # Training of the relation classifiers
         classifier_request_timeout: float = 12000.0,
         classifier_random_seed: int = 42,
         classifier_train_fraction: float = 0.7,
@@ -644,9 +909,7 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
         logistic_regression_max_iterations: int = 2000,
         probability_threshold_grid: Optional[Sequence[float]] = None,
         min_probability_threshold: float = 0.25,
-        # Prompts
         prompt_templates: Optional[Dict[str, str]] = None,
-        # Record fields
         construction_target: str = "primitive-ontology-triples",
         expansion_target: str = "extended-primitive-ontology-triples",
         initial_key: str = "initial-primitive-ontology-triples",
@@ -703,21 +966,21 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
             classifier_request_timeout: Seconds to wait for one answer while step 4 trains.
             classifier_random_seed: Random seed of step 4's training, so that runs can be repeated.
             classifier_train_fraction: Share of each relation's training triples that its classifier learns from.
-            classifier_validation_fraction: Share used to choose the decision threshold and to judge the revision
-                (see ``revise_schemas``). The rest is kept for a final test.
+            classifier_validation_fraction: Share used to choose the decision threshold and to judge the revision (see
+                ``revise_schemas``). The rest is kept for a final test.
             classifier_max_split_attempts: Tries to split the triples so that every part has every relation.
             schema_positive_examples: Triples of a relation shown to the LLM when it writes the relation's signals.
             schema_negative_examples: Triples of other relations shown to the LLM as counter-examples.
             schema_prompt_max_train_examples: Most training triples listed in that prompt.
             schema_prompt_max_annotation_examples: Most entity descriptions listed in that prompt.
             max_schema_generation_retries: Tries to get usable signals from the LLM for a relation.
-            revise_schemas: Let the LLM revise each relation's signals once, after seeing its mistakes. The
-                revision is kept only if it scores better.
+            revise_schemas: Let the LLM revise each relation's signals once, after seeing its mistakes. The revision is
+                kept only if it scores better.
             max_schema_revision_retries: Tries to get a usable revision.
             revision_max_error_examples: Mistakes per relation shown to the LLM for the revision.
             revision_max_correct_examples: Correct finds per relation shown to the LLM for the revision.
-            llm_term_enrichment: Let the LLM suggest other names for each entity (aliases, formal names); these
-                help to find relations.
+            llm_term_enrichment: Let the LLM suggest other names for each entity (aliases, formal names); these help to
+                find relations.
             term_guess_batch_size: Entities per request for those suggestions.
             term_guess_parallel_requests: Suggestion requests sent at the same time.
             embedding_batch_size: Texts per embedding request.
@@ -731,19 +994,25 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
             grounding_character_weight: Weight of similar characters in the match score.
             grounding_token_weight: Weight of shared words in the match score.
             grounding_embedding_weight: Weight of embedding similarity in the match score.
-            negatives_per_positive: Wrong entity pairs sampled per correct pair, so that a classifier also learns
-                what is not its relation.
+            negatives_per_positive: Wrong entity pairs sampled per correct pair, so that a classifier also learns what
+                is not its relation.
             max_negative_sampling_attempts: Tries to find one such wrong pair.
             logistic_regression_c: Regularisation of the classifiers; smaller values give simpler classifiers.
             logistic_regression_max_iterations: Iteration limit when a classifier is trained.
-            probability_threshold_grid: Decision thresholds tried on the validation triples. ``None`` tries 0.05 to
-                0.95 in steps of 0.05.
+            probability_threshold_grid: Decision thresholds tried on the validation triples. ``None`` tries 0.05 to 0.95
+                in steps of 0.05.
             min_probability_threshold: Lowest decision threshold a relation can get.
             prompt_templates: Prompts to replace, by name; ``learner.prompt_templates`` shows all 14. The step 2 and 3
-                prompts can use ``{text}``, ``{terms}``, ``{types}`` and ``{known_links}``.
+                prompts can use ``{text}``, ``{terms}``, ``{types}`` and ``{known_links}``; the ``term_type_...``
+                instructions of step 1 are plain text, not templates.
             construction_target: Record field holding the triples of a document (construction).
             expansion_target: Record field holding the triples to add (expansion).
             initial_key: Record field holding the known triples (expansion).
+
+        Raises:
+            ValueError: If ``relation_annotation_mode`` or ``relation_pruning_mode`` is unknown, if ``prompt_templates``
+                has an unknown name, or if a prompt has an unknown placeholder or a brace that is not part of a
+                placeholder.
         """
         super().__init__()
         self.model_id = model_id
@@ -754,16 +1023,13 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
         self.request_timeout = request_timeout
         self.max_request_attempts = max_request_attempts
         self.retry_wait_seconds = retry_wait_seconds
-
         self.predict_instance_of = predict_instance_of
         self.predict_is_a = predict_is_a
         self.predict_non_taxonomic = predict_non_taxonomic
-
         self.term_type_chain_of_thought = term_type_chain_of_thought
         self.term_type_program_path = term_type_program_path
         self.extract_terms_types = extract_terms_types
         self.merge_seed_terms_types = merge_seed_terms_types
-
         self.instance_of_uses_text = instance_of_uses_text
         self.is_a_uses_text = is_a_uses_text
         self.instance_of_includes_both = instance_of_includes_both
@@ -772,7 +1038,6 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
         self.is_a_known_examples = is_a_known_examples
         self.keep_known_instance_of = keep_known_instance_of
         self.keep_known_is_a = keep_known_is_a
-
         self.non_taxonomic_relations = list(non_taxonomic_relations) if non_taxonomic_relations is not None else None
         self.embedding_model_id = embedding_model_id
         self.enable_thinking = enable_thinking
@@ -827,25 +1092,21 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
             probability_threshold_grid = [round(0.05 * i, 2) for i in range(1, 20)]
         self.probability_threshold_grid = list(probability_threshold_grid)
         self.min_probability_threshold = min_probability_threshold
-
         self.construction_target = construction_target
         self.expansion_target = expansion_target
         self.initial_key = initial_key
-
-        # Prompts: the defaults (see _default_prompt_templates); prompt_templates={name: text} replaces one.
         defaults = self._default_prompt_templates()
         unknown = sorted(set(prompt_templates or {}) - set(defaults))
         if unknown:
             raise ValueError(f"Unknown prompt templates {unknown}; the prompts are {sorted(defaults)}.")
         self.prompt_templates = dict(defaults)
         for name, text in (prompt_templates or {}).items():
-            if not name.startswith("term_type"):  # the DSPy instructions are not templates
+            if not name.startswith("term_type"):
                 self._check_template(name, text, ["text", "terms", "types", "known_links"])
             self.prompt_templates[name] = text
-
         self.client = None
         self.term_type_lm = None
-        self._relation_settings: Dict[str, Any] = {}  # set by fit
+        self._relation_settings: Dict[str, Any] = {}
         self._relation_api_client = None
         self.trained_relations: List[str] = []
         self._model_dir: Optional[str] = None
@@ -866,26 +1127,47 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
 
     def get_config(self) -> Dict[str, Any]:
         """
-        Return the current settings as a dict, without the API key.
+        Return the current settings, without the API key. Works at any time.
 
-        ``ELLMoPipelineLearner(**learner.get_config())`` builds a learner with the same settings.
+        Returns:
+            A dict with each ``__init__`` argument except ``api_key``, and its current value.
+
+        Example::
+
+            config = learner.get_config()
+            same_learner = ELLMoPipelineLearner(**config, api_key=api_key)  # a learner with the same settings
         """
         names = inspect.signature(type(self).__init__).parameters
         return {name: copy.deepcopy(getattr(self, name)) for name in names if name not in ("self", "api_key")}
 
     def load(self, model_id: Optional[str] = None, **kwargs: Any) -> None:
-        """Create the API client and the DSPy model. A ``model_id`` given here replaces the chat model."""
+        """
+        Connect to the LLM's API: create the API client and the DSPy model of step 1. No request is sent yet.
+
+        Call it once before ``fit`` and ``predict``, and before steps 1 to 3. ``LearnerPipeline`` calls it for you. DSPy
+        calls the model through LiteLLM, where a ``model_id`` without a provider prefix (such as ``openai/`` or
+        ``hosted_vllm/``) is sent to an OpenAI-compatible API.
+
+        Args:
+            model_id: A chat model to use instead of ``model_id``. ``None`` keeps ``model_id``.
+            **kwargs: Not used; accepted so that every learner's ``load`` can be called the same way.
+
+        Raises:
+            EnvironmentError: If there is no API key: no ``api_key``, no ``OPENAI_API_KEY`` environment variable and no
+                ``base_url`` (a server at ``base_url``, such as vLLM, needs no key, so any value is sent).
+
+        Example::
+
+            learner = ELLMoPipelineLearner(model_id="gpt-4o-mini", api_key=api_key,
+                                           embedding_model_id="text-embedding-3-small", enable_thinking=None)
+            learner.load()
+        """
         if model_id is not None:
             self.model_id = model_id
-        import dspy
-        from openai import OpenAI
-
-        # A vLLM server ignores the key, so any value works there.
         api_key = self.api_key or os.getenv("OPENAI_API_KEY") or ("anything" if self.base_url else None)
         if not api_key:
             raise EnvironmentError(f"No API key for '{self.model_id}': pass api_key=... or base_url=....")
         self.client = OpenAI(api_key=api_key, base_url=self.base_url, timeout=self.request_timeout)
-        # DSPy calls the model through LiteLLM, where "openai/<model>" means an OpenAI-compatible endpoint.
         providers = ("openai/", "hosted_vllm/", "anthropic/", "azure/", "gemini/", "vertex_ai/", "ollama/",
                      "bedrock/", "cohere/", "mistral/", "huggingface/")
         dspy_model = self.model_id if self.model_id.startswith(providers) else f"openai/{self.model_id}"
@@ -897,8 +1179,6 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
     def _api_key(self) -> str:
         """Return the key the API client uses."""
         return self.client.api_key if self.client is not None else (self.api_key or "anything")
-
-    # ---- Framework hooks ----
 
     def _ontology_construction(self, data: Any, test: bool = False) -> Optional[Any]:
         """Train the relation classifiers on the labeled records, or predict the triples of each test record."""
@@ -919,8 +1199,6 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
     def _work_path(self, *parts: str) -> str:
         """Return a path in the working directory (a temporary one unless ``work_dir`` is set)."""
         if self.work_dir is None:
-            import tempfile
-
             self.work_dir = tempfile.mkdtemp(prefix="ellmo_")
         path = os.path.join(self.work_dir, *parts)
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -980,12 +1258,23 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
 
     def train_relation_classifiers(self, records: List[Dict[str, Any]], expansion: bool = False) -> None:
         """
-        Train step 4 on the triples of training records (``fit`` calls this).
+        Train the relation classifiers of step 4 on the triples of training records. ``fit`` calls it.
 
-        The triples are read from ``construction_target``, or, with ``expansion=True``, from ``initial_key`` and
-        ``expansion_target``. Each relation other than ``is-a`` and ``instance-of`` gets its own classifier;
-        ``learner.trained_relations`` lists them afterwards. Training calls the chat and embedding models many times.
-        Its files, caches and models are written to ``work_dir``.
+        Call ``load`` first: training calls the chat and embedding models many times, with the API key that ``load``
+        found. Each relation other than ``is-a`` and ``instance-of`` (or each of ``non_taxonomic_relations``) gets its
+        own classifier; ``learner.trained_relations`` lists them afterwards. Files, caches and models are written to
+        ``work_dir``. If the records have no such triples, nothing is trained, and step 4 adds nothing.
+
+        Args:
+            records: Training records.
+            expansion: Read the triples from ``initial_key`` and ``expansion_target`` instead of
+                ``construction_target``.
+
+        Example::
+
+            learner.load()
+            learner.train_relation_classifiers(train_data)
+            print(learner.trained_relations)  # for example ['seeAlso', 'part_of']
         """
         fields = [self.initial_key, self.expansion_target] if expansion else [self.construction_target]
         pairs, entities = [], []
@@ -1004,7 +1293,7 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
                     pairs.append({"ID": f"{record.get('id')}:{len(pairs)}", "head": head, "tail": tail,
                                   "relation": relation})
         relations = self._dedupe_exact(p["relation"] for p in pairs)
-        if not pairs:  # no non-taxonomic training triples: the step is skipped
+        if not pairs:
             self.trained_relations = []
             return
         config = self._relation_config("relations")
@@ -1022,15 +1311,12 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
 
     def _quiet(self) -> Any:
         """Silence the classifiers' progress messages unless ``verbose``."""
-        import contextlib
-        import io
-
         return contextlib.nullcontext() if self.verbose else contextlib.redirect_stdout(io.StringIO())
 
     def _predict(self, data: List[Dict[str, Any]], expansion: bool) -> List[Dict[str, Any]]:
         """Run the steps on every record and combine their triples."""
         if self.client is None or self.term_type_lm is None:
-            raise RuntimeError("Call load() before predict().")
+            raise RuntimeError("Call load() first: it connects to the LLM's API.")
         records = [self.extract_terms_and_types(sample, expansion) for sample in tqdm(data, desc="ELLMo terms/types")]
         instance_of = [self.find_instance_of(record, expansion) if self.predict_instance_of else []
                        for record in tqdm(records, desc="ELLMo instance-of")]
@@ -1045,8 +1331,6 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
                 triples = [list(t) for t in self._initial_triples(record)] + triples
             predictions.append({"id": sample.get("id"), target: self._dedupe_triples(triples)})
         return predictions
-
-    # ---- Helpers on labels and triples ----
 
     def _dedupe_exact(self, items: Any) -> List[str]:
         """Remove repeats (exact strings), keeping the order."""
@@ -1123,12 +1407,8 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
                                         if t is not None) if p == predicate and s != o]
         return self._dedupe_pairs(pairs)
 
-    # ---- Step 1: terms and types (DSPy) ----
-
     def _term_type_program(self, expansion: bool) -> Any:
         """Build the DSPy program of the term/type step."""
-        import dspy
-
         both = "labels that function as both terms and types"
         if expansion:
             fields = {
@@ -1166,8 +1446,8 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
 
     def _dspy_lm(self) -> Any:
         """Use the learner's model for DSPy calls."""
-        import dspy
-
+        if self.term_type_lm is None:
+            raise RuntimeError("Call load() first: it connects DSPy to the LLM.")
         return dspy.context(lm=self.term_type_lm)
 
     def _labels(self, value: Any, strip: bool) -> List[str]:
@@ -1207,9 +1487,27 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
         """
         Step 1: find the terms and types of a record with DSPy.
 
-        Returns a copy of the record with four new fields: ``found-terms`` (instances), ``found-types`` (classes),
-        ``found-both`` (labels that are both) and ``found-entities`` (all of them, without repeats). For extension,
-        the LLM also sees the record's own terms, types and known triples, and the record's own labels are kept.
+        Call ``load`` first: it connects DSPy to the LLM. ``fit`` is not needed.
+
+        Args:
+            sample: A record with a ``"context"`` (and, for expansion, its ``"terms"``, ``"types"`` and known triples).
+            expansion: Also show the LLM the record's own terms, types and known triples, and keep the record's own
+                labels (``merge_seed_terms_types``). With ``extract_terms_types=False``, only the record's own labels
+                are used.
+
+        Returns:
+            A copy of the record with four new fields: ``"found-terms"`` (instances), ``"found-types"`` (classes),
+            ``"found-both"`` (labels that are both) and ``"found-entities"`` (all of them, without repeats). Steps 2 to
+            4 take this record.
+
+        Raises:
+            RuntimeError: If ``load`` has not been called.
+
+        Example::
+
+            learner.load()
+            record = learner.extract_terms_and_types(test_data[0])
+            print(record["found-terms"], record["found-types"])
         """
         record = dict(sample)
         if not expansion:
@@ -1261,8 +1559,6 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
                           "\nKnown initial is-a links:",
                           lines(self._initial_pairs(record, "is-a"), "is-a", "subtype", "supertype")])
 
-    # ---- Steps 2 and 3: instance-of and is-a ----
-
     def _bullets(self, items: List[str]) -> str:
         """Format a candidate list for a prompt."""
         return "\n".join(f"- {x}" for x in items) if items else "(empty)"
@@ -1276,6 +1572,8 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
 
     def _call_llm(self, messages: List[Dict[str, str]]) -> str:
         """Send chat messages to the model, retrying failed requests."""
+        if self.client is None:
+            raise RuntimeError("Call load() first: it connects to the LLM's API.")
         options = {"temperature": self.temperature}
         if self.max_tokens is not None and self.max_tokens > 0:
             options["max_tokens"] = self.max_tokens
@@ -1293,9 +1591,31 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
                        terms: Optional[List[str]] = None, types: Optional[List[str]] = None,
                        known_pairs: Optional[List[Tuple[str, str]]] = None) -> List[Dict[str, str]]:
         """
-        Return the chat messages that step 2 (``step="instance_of"``) or step 3 (``step="is_a"``) sends for a record.
+        Return the chat messages that step 2 or step 3 sends for a record. Needs no ``load`` and no ``fit``: the model
+        is not called.
 
-        Useful to see the prompts. ``terms``, ``types`` and ``known_pairs`` fill the prompt's lists.
+        Args:
+            step: ``"instance_of"`` (step 2) or ``"is_a"`` (step 3).
+            record: A record; its ``"context"`` fills ``{text}`` when the step shows the text
+                (``instance_of_uses_text``, ``is_a_uses_text``).
+            expansion: Use the expansion prompts, which also list the known links.
+            terms: Terms for ``{terms}``, one per line.
+            types: Types for ``{types}``, one per line.
+            known_pairs: Known ``(left, right)`` pairs for ``{known_links}`` (expansion); at most
+                ``instance_of_known_examples`` or ``is_a_known_examples`` of them are shown.
+
+        Returns:
+            ``[{"role": "system", "content": ...}, {"role": "user", "content": ...}]``.
+
+        Raises:
+            KeyError: If ``step`` is not ``"instance_of"`` or ``"is_a"``.
+
+        Example:
+            >>> learner = ELLMoPipelineLearner()
+            >>> record = {"context": "A cheddar is a cheese."}
+            >>> messages = learner.build_messages("is_a", record, types=["cheddar", "cheese"])
+            >>> messages[1]["content"][:65]
+            'SOURCE_TEXT:\\n\\nA cheddar is a cheese.\\n\\nTYPES / candidate classes:\\n'
         """
         uses_text = self.instance_of_uses_text if step == "instance_of" else self.is_a_uses_text
         limit = self.instance_of_known_examples if step == "instance_of" else self.is_a_known_examples
@@ -1316,7 +1636,7 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
 
         def first(item: Dict[str, Any], keys: Sequence[str]) -> Any:
             value = None
-            for key in keys:  # as `item.get(k1) or item.get(k2) or ...`
+            for key in keys:
                 value = item.get(key)
                 if value:
                     break
@@ -1353,7 +1673,7 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
             return json.loads(stripped)
         except json.JSONDecodeError:
             pass
-        stripped = self._strip_fence(stripped)  # strip a second fence, if any, before searching
+        stripped = self._strip_fence(stripped)
         for opening, closing in (("[", "]"), ("{", "}")):
             start = stripped.find(opening)
             if start == -1:
@@ -1391,10 +1711,28 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
 
     def find_instance_of(self, record: Dict[str, Any], expansion: bool = False) -> List[Tuple[str, str]]:
         """
-        Step 2: return the ``(term, type)`` pairs the LLM finds for a record.
+        Step 2: return the ``(term, type)`` pairs that the LLM finds for a record.
 
-        Give it a record from ``extract_terms_and_types``. Only pairs of the record's own labels are kept; for
-        extension, pairs that are already known are left out.
+        Call ``load`` first: it connects to the LLM's API.
+
+        Only pairs of the record's own labels are kept: terms (with ``instance_of_includes_both``, also the labels that
+        are both) on the left, types on the right. For expansion, known pairs are left out, unless
+        ``keep_known_instance_of``.
+
+        Args:
+            record: A record from ``extract_terms_and_types``.
+            expansion: Use the expansion prompts and leave out known pairs.
+
+        Returns:
+            ``(term, type)`` pairs, without repeats; ``[]`` if the record has no terms or no types.
+
+        Raises:
+            RuntimeError: If ``load`` has not been called.
+
+        Example::
+
+            record = learner.extract_terms_and_types(test_data[0])
+            print(learner.find_instance_of(record))  # for example [('Cheddar', 'cheese')]
         """
         terms = self._as_list(record.get("found-terms", []))
         types = self._as_list(record.get("found-types", []))
@@ -1420,10 +1758,27 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
 
     def find_is_a(self, record: Dict[str, Any], expansion: bool = False) -> List[Tuple[str, str]]:
         """
-        Step 3: return the ``(subtype, supertype)`` pairs the LLM finds among a record's types.
+        Step 3: return the ``(subtype, supertype)`` pairs that the LLM finds among a record's types.
 
-        Give it a record from ``extract_terms_and_types``. Only pairs of the record's own types are kept; for
-        extension, pairs that are already known are left out.
+        Call ``load`` first: it connects to the LLM's API.
+
+        Only pairs of the record's own types (with ``is_a_includes_both``, also the labels that are both) are kept, and
+        no type is linked to itself. For expansion, known pairs are left out, unless ``keep_known_is_a``.
+
+        Args:
+            record: A record from ``extract_terms_and_types``.
+            expansion: Use the expansion prompts and leave out known pairs.
+
+        Returns:
+            ``(subtype, supertype)`` pairs, without repeats; ``[]`` if the record has no types.
+
+        Raises:
+            RuntimeError: If ``load`` has not been called.
+
+        Example::
+
+            record = learner.extract_terms_and_types(test_data[0])
+            print(learner.find_is_a(record))  # for example [('cheese', 'dairy product')]
         """
         types = self._as_list(record.get("found-types", []))
         if expansion and not types:
@@ -1443,8 +1798,6 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
             pairs = self._dedupe_pairs(p for p in pairs if p not in set(known))
         return pairs
 
-    # ---- Step 4: non-taxonomic relations ----
-
     def _record_entities(self, record: Dict[str, Any], expansion: bool) -> List[str]:
         """Return the entities of a record for the classifiers (its labels, and in expansion its seed entities)."""
         entities = (list(record.get("found-terms") or []) + list(record.get("found-types") or [])
@@ -1458,10 +1811,27 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
 
     def find_non_taxonomic(self, records: List[Dict[str, Any]], expansion: bool = False) -> List[List[List[str]]]:
         """
-        Step 4 for records: return each record's non-taxonomic triples.
+        Step 4: return the non-taxonomic triples of each record.
 
-        Give it records from ``extract_terms_and_types``. The entities of all records are classified together, and each record gets the triples whose two entities it contains. For extension, triples that
-        are already known are left out.
+        Call ``fit`` first: it trains the classifiers. Without trained classifiers (or with ``predict_non_taxonomic``
+        off), every record gets ``[]``.
+
+        The entities of all records are classified together, and each record gets the triples whose two entities it
+        contains. For expansion, known triples are left out (``drop_seed_triples``).
+
+        Args:
+            records: Records from ``extract_terms_and_types``.
+            expansion: Also use the entities of each record's known triples (``include_seed_entities``), and leave out
+                known triples.
+
+        Returns:
+            One list of ``[head, relation, tail]`` triples per record.
+
+        Example::
+
+            learner.fit(train_data, task="ontology_construction", ontologizer=False)
+            records = [learner.extract_terms_and_types(record) for record in test_data]
+            triples_per_record = learner.find_non_taxonomic(records)
         """
         if not self.predict_non_taxonomic or not self.trained_relations:
             return [[] for _ in records]
@@ -1480,14 +1850,26 @@ class ELLMoPipelineLearner(PrimitiveOntologyLearner):
         """
         Step 4 for a list of entities: return the triples that the trained classifiers find between them.
 
-        Every relation in ``trained_relations`` is checked for every pair of entities. Train first, with ``fit``
-        or ``train_relation_classifiers``.
+        Call ``fit`` (or ``train_relation_classifiers``) first: it trains the classifiers. With
+        ``relation_annotation_mode="llm"``, the LLM is called too, with the API key that ``load`` found.
+
+        Every relation in ``trained_relations`` is checked for the pairs of entities that ``relation_pruning_mode``
+        picks.
+
+        Args:
+            entities: The entities.
+
+        Returns:
+            ``[head, relation, tail]`` lists.
+
+        Raises:
+            RuntimeError: If no classifiers are trained.
 
         Example::
 
-            learner.fit(train_records, task="ontology_construction", ontologizer=False)
+            learner.fit(train_data, task="ontology_construction", ontologizer=False)
             triples = learner.classify_relations(["sweet corn", "maize", "rice flour"])
-            # a list of [head, relation, tail], for example [["sweet corn", "seeAlso", "maize"]]
+            # for example [['sweet corn', 'seeAlso', 'maize']]
         """
         if not self.trained_relations:
             raise RuntimeError("No trained relation classifiers: call fit() or train_relation_classifiers() first.")
@@ -1753,13 +2135,13 @@ Rules:
         return state
 
     def _build_feature_tables(self):
-        """Build the tables of pair features (names, families and tags)."""
+        """
+        Build the tables of the pair features that step 4 uses: their names, families and tags, and the sets of features
+        with a special role. Used by ``train_relation_classifiers``.
 
-
-        # ============================================================
-        # Feature registry
-        # ============================================================
-
+        One of these sets holds the features that inverted indexes can produce exactly. When a relation requires one of
+        them, looking pairs up in its index finds every pair that can pass, so no pair is missed (``"strict"`` pruning).
+        """
         self._feature_registry = {
             "head_is_obsolete": {
                 "family": "structural_boolean",
@@ -1815,7 +2197,6 @@ Rules:
                 "tags": ["status", "directional", "type_compatibility"],
                 "description": "True if the tail is obsolete and the head looks formal or reference-like."
             },
-
             "head_has_formal": {
                 "family": "structural_boolean",
                 "value_type": "boolean",
@@ -1936,7 +2317,6 @@ Rules:
                 "tags": ["type_compatibility", "directional", "blocker_candidate"],
                 "description": "True if naming asymmetry is present but no lexical or name bridge is detected."
             },
-
             "normalized_exact_match": {
                 "family": "continuous_similarity",
                 "value_type": "boolean",
@@ -1991,7 +2371,6 @@ Rules:
                 "tags": ["lexical", "bridge_candidate", "high_precision"],
                 "description": "True if a strong lexical bridge exists through exact normalization, canonical overlap, alias overlap, or strong similarity."
             },
-
             "canonical_overlap": {
                 "family": "group_match",
                 "value_type": "boolean",
@@ -2046,7 +2425,6 @@ Rules:
                 "tags": ["grounded_group", "bridge_candidate", "xref_relevant"],
                 "description": "True if canonical labels on one side overlap common names on the other."
             },
-
             "raw_guess_overlap": {
                 "family": "group_match",
                 "value_type": "boolean",
@@ -2083,7 +2461,6 @@ Rules:
                 "tags": ["guess_bridge", "bridge_candidate", "thresholdable"],
                 "description": "Best bridge score between a side’s raw guesses and the other side’s grounded names."
             },
-
             "has_contradiction_cue": {
                 "family": "structural_boolean",
                 "value_type": "boolean",
@@ -2103,21 +2480,13 @@ Rules:
                 "description": "True if both sides contain range-like numeric patterns."
             },
         }
-
         self._features_by_family = defaultdict(list)
         self._features_by_tag = defaultdict(list)
         for fname, meta in self._feature_registry.items():
             self._features_by_family[meta["family"]].append(fname)
             for tag in meta["tags"]:
                 self._features_by_tag[tag].append(fname)
-
-
-        # ============================================================
-        # Evidence schema induction
-        # ============================================================
-
         self._feature_catalog = list(self._feature_registry.keys())
-
         self._status_only_features = {
             "head_is_obsolete",
             "tail_is_obsolete",
@@ -2125,31 +2494,16 @@ Rules:
             "both_sides_obsolete",
             "neither_side_obsolete",
         }
-
-
-        # ============================================================
-        # Classification
-        # ============================================================
-
         self._specificity_priority = {
             "high": 3,
             "medium": 2,
             "low": 1
         }
-
-
         self._specificity_priority = {
             "high": 3,
             "medium": 2,
             "low": 1,
         }
-
-
-        # These features can be generated exactly by inverted indexes.
-        # If a required_all gate contains one of these features, using it as a candidate
-        # source is complete because every passing pair must satisfy that feature.
-        #
-        # If required_any contains ONLY these features, using their union is complete.
         self._exact_indexable_features = {
             "normalized_exact_match",
             "canonical_overlap",
@@ -2175,8 +2529,6 @@ Rules:
             "both_sides_obsolete",
             "neither_side_obsolete",
         }
-
-
         self._heuristic_broad_features = [
             "all_name_overlap",
             "canonical_overlap",
@@ -2227,14 +2579,12 @@ Rules:
             return json.loads(text)
         except Exception:
             pass
-
         m = re.search(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", text, flags=re.S)
         if m:
             try:
                 return json.loads(m.group(1))
             except Exception:
                 pass
-
         return default if default is not None else {}
 
     def _chunked(self, lst, n):
@@ -2380,7 +2730,6 @@ Rules:
         types = self._read_lines(self._relation_settings["types_file"])
         relations = self._read_lines(self._relation_settings["relations_file"])
         pairs = self._read_json(self._relation_settings["pairs_file"])
-
         cleaned_pairs = []
         for p in pairs:
             cleaned_pairs.append({
@@ -2389,50 +2738,40 @@ Rules:
                 "tail": self._normalize_space(p["tail"]),
                 "relation": self._normalize_space(p["relation"]),
             })
-
         return types, relations, cleaned_pairs
 
     def _stratified_relation_split(self, pairs, relations):
         by_rel = defaultdict(list)
         for p in pairs:
             by_rel[p["relation"]].append(p)
-
         for _attempt in range(self._relation_settings["max_split_attempts"]):
             train, valid, test = [], [], []
-
             ok = True
             for rel in relations:
                 items = by_rel.get(rel, [])[:]
                 if not items:
                     continue
                 random.shuffle(items)
-
                 n = len(items)
                 n_train = max(1, int(round(n * self._relation_settings["train_frac"])))
                 n_valid = max(1, int(round(n * self._relation_settings["valid_frac"]))) if n >= 3 else 0
                 n_test = n - n_train - n_valid
-
                 if n_test < 1 and n >= 3:
                     n_test = 1
                     if n_train > 1:
                         n_train -= 1
                     elif n_valid > 1:
                         n_valid -= 1
-
                 if n_train < 1:
                     ok = False
                     break
-
                 train.extend(items[:n_train])
                 valid.extend(items[n_train:n_train+n_valid])
                 test.extend(items[n_train+n_valid:])
-
             required_rels = set(r for r in relations if any(pp["relation"] == r for pp in pairs))
             train_rels = set(p["relation"] for p in train)
-
             if ok and required_rels.issubset(train_rels):
                 return train, valid, test
-
         raise RuntimeError("Could not produce a split with all relations represented in train.")
 
     def _build_positive_set(self, pairs):
@@ -2444,7 +2783,6 @@ Rules:
     def _generate_negative_examples(self, split_pairs, all_pairs, negatives_per_positive=1):
         positives = self._build_positive_set(all_pairs)
         all_terms = self._build_all_terms(all_pairs)
-
         negatives = []
         for p in split_pairs:
             for _ in range(negatives_per_positive):
@@ -2456,7 +2794,6 @@ Rules:
                     else:
                         new_head = random.choice(all_terms)
                         new_tail = p["tail"]
-
                     if (new_head, new_tail, p["relation"]) not in positives and not (new_head == p["head"] and new_tail == p["tail"]):
                         negatives.append({
                             "ID": f"NEG_{self._sha1_text(p['ID'] + new_head + new_tail)[:10]}",
@@ -2479,35 +2816,29 @@ Rules:
         cache = {}
         if os.path.exists(cache_path):
             cache = self._read_json(cache_path)
-
         missing = [t for t in terms if t not in cache]
         batches = list(self._chunked(missing, self._relation_settings["embedding_batch_size"]))
         total_batches = len(batches)
-
         start_time = time.time()
         for i, batch in enumerate(batches, start=1):
             elapsed = time.time() - start_time
             avg_per_batch = elapsed / i if i > 0 else 0.0
             remaining = avg_per_batch * (total_batches - i)
             print(f"[embed_terms:{cache_name}] batch {i}/{total_batches} ({len(batch)} terms) | elapsed={self._format_seconds(elapsed)} | eta={self._format_seconds(remaining)}")
-
             vecs = llm._relation_embed(batch)
             for t, v in zip(batch, vecs):
                 cache[t] = v.tolist()
             self._write_json(cache, cache_path)
-
         return {t: np.array(cache[t], dtype=np.float32) for t in terms}
 
     def _select_representative_terms(self, term_list, embeddings, k=10):
         if len(term_list) <= k:
             return term_list[:]
-
         X = np.array([embeddings[t] for t in term_list])
         n_clusters = min(k, len(term_list))
         kmeans = KMeans(n_clusters=n_clusters, random_state=self._relation_settings["random_seed"], n_init=10)
         labels = kmeans.fit_predict(X)
         centers = kmeans.cluster_centers_
-
         reps = []
         for c in range(n_clusters):
             idxs = np.where(labels == c)[0]
@@ -2521,13 +2852,10 @@ Rules:
     def _build_relation_examples(self, train_pairs, relation, embeddings):
         pos = [p for p in train_pairs if p["relation"] == relation]
         neg = [p for p in train_pairs if p["relation"] != relation]
-
         pos_sample = self._sample_list(pos, self._relation_settings["representative_examples_per_relation"])
         neg_sample = self._sample_list(neg, self._relation_settings["contrastive_negative_examples_per_relation"])
-
         terms = sorted(set([p["head"] for p in pos_sample] + [p["tail"] for p in pos_sample]))
         reps = self._select_representative_terms(terms, embeddings, k=min(10, len(terms))) if terms else []
-
         return pos_sample, neg_sample, reps
 
     def _registry_for_prompt(self):
@@ -2661,22 +2989,16 @@ Return JSON with keys:
         normalized = self._normalize_basic(original)
         stripped = self._prefix_strip_obsolete(original)
         stripped_normalized = self._normalize_basic(stripped)
-
         is_obsolete = self._term_is_obsolete(original)
         status_markers = ["obsolete"] if is_obsolete else []
-
         token_set = self._tokenize_label(original)
         parenthetical_qualifiers = self._extract_parenthetical_qualifiers(original)
         lexical_headwords, descriptive_modifiers = self._guess_headword_and_modifiers(original)
-
         identifier_like_tokens = re.findall(r"\b[A-Za-z]+_[0-9]+\b", original)
-
         formal_like = self._looks_identifier_like_text(original) or self._looks_binomial_like_text(stripped)
         common_like = not formal_like
-
         scientific_or_formal_names = [stripped_normalized] if formal_like else []
         common_or_informal_names = [stripped_normalized] if common_like else []
-
         ann = {
             "original_label": original,
             "normalized_label": normalized,
@@ -2702,9 +3024,7 @@ Return JSON with keys:
             },
             "grounded_enrichment_provenance": []
         }
-
         ann.update(self._empty_entry_lists())
-
         for val in scientific_or_formal_names:
             ann["scientific_or_formal_name_entries"].append(
                 self._make_entry(
@@ -2717,7 +3037,6 @@ Return JSON with keys:
                     grounding_components={"exact": 1.0}
                 )
             )
-
         for val in common_or_informal_names:
             ann["common_or_informal_name_entries"].append(
                 self._make_entry(
@@ -2730,7 +3049,6 @@ Return JSON with keys:
                     grounding_components={"exact": 1.0}
                 )
             )
-
         return ann
 
     def _sanitize_lower_string_list(self, values):
@@ -2747,18 +3065,14 @@ Return JSON with keys:
         original = self._normalize_space(term)
         stripped = self._prefix_strip_obsolete(original)
         stripped_norm = self._normalize_basic(stripped)
-
         variants = set()
         variants.add(stripped_norm)
-
         no_paren = self._normalize_basic(re.sub(r"\(.*?\)", "", stripped))
         if no_paren:
             variants.add(no_paren)
-
         punct_light = self._normalize_basic(re.sub(r"[-_/]", " ", stripped))
         if punct_light:
             variants.add(punct_light)
-
         weak = stripped_norm
         weak = re.sub(r"\bfood product\b", "", weak).strip()
         weak = re.sub(r"\bproduct\b", "", weak).strip()
@@ -2766,7 +3080,6 @@ Return JSON with keys:
         weak = self._normalize_space(weak).lower()
         if weak:
             variants.add(weak)
-
         variants.discard("")
         return sorted(variants)
 
@@ -2800,8 +3113,6 @@ Terms:
             {"role": "system", "content": "You are an ontology enrichment guess generator. Prefer plausible short guesses over empty outputs when reasonable."},
             {"role": "user", "content": prompt}
         ]
-
-        # JSON schema of the answer.
         schema = {'$defs': {'TermGuessRecord': {'properties': {'original_label': {'title': 'Original Label',
                                                                                   'type': 'string'},
                                                                'guessed_aliases': {'items': {'type': 'string'},
@@ -2833,7 +3144,6 @@ Terms:
                   'required': ['terms'],
                   'title': 'TermGuessBatch',
                   'type': 'object'}
-
         try:
             out = llm._relation_chat_json_schema(
                 messages=messages,
@@ -2858,22 +3168,18 @@ Terms:
     def _lexical_candidate_terms(self, guess_norm, vocab_terms):
         guess_tokens = set(self._tokenize_label(guess_norm))
         scored = []
-
         for t in vocab_terms:
             tn = self._normalize_basic(t)
             if tn == guess_norm:
                 scored.append((1.0, t))
                 continue
-
             score = 0.0
             if self._contains_after_normalization(guess_norm, tn):
                 score += 1.0
             score += 0.5 * self._jaccard_set(guess_tokens, set(self._tokenize_label(tn)))
             score += 0.5 * self._char_ngram_jaccard(guess_norm, tn, n=3)
-
             if score > 0:
                 scored.append((score, t))
-
         scored.sort(key=lambda x: x[0], reverse=True)
         return [t for _, t in scored[:self._relation_settings["grounding_top_lexical_candidates"]]]
 
@@ -2886,12 +3192,10 @@ Terms:
 
     def _grounding_score(self, guess_norm, vocab_term, guess_vec, term_embeddings):
         vocab_norm = self._normalize_basic(vocab_term)
-
         exact = 1.0 if guess_norm == vocab_norm else 0.0
         char_sim = self._char_ngram_jaccard(guess_norm, vocab_norm, n=3)
         token_sim = self._jaccard_set(set(self._tokenize_label(guess_norm)), set(self._tokenize_label(vocab_norm)))
         embed_sim = self._cosine_similarity(guess_vec, term_embeddings[vocab_term])
-
         score = (
             self._relation_settings["grounding_weight_exact"] * exact
             + self._relation_settings["grounding_weight_char"] * char_sim
@@ -2909,7 +3213,6 @@ Terms:
         guess_norm = self._normalize_basic(guess)
         if not guess_norm:
             return None
-
         if self._relation_settings["grounding_exact_accept"] and guess_norm in vocab_norm_to_originals:
             matched = vocab_norm_to_originals[guess_norm][0]
             return {
@@ -2920,27 +3223,21 @@ Terms:
                 "components": {"exact": 1.0, "char3": 1.0, "token_jaccard": 1.0, "embedding_cosine": 1.0},
                 "method": "exact_normalized_match"
             }
-
         guess_vec = llm._relation_embed([guess_norm])[0]
-
         lexical_cands = self._lexical_candidate_terms(guess_norm, vocab_terms)
         embed_cands = self._top_embedding_candidates(guess_norm, guess_vec, term_embeddings, vocab_terms)
         candidates = self._unique_preserve(lexical_cands + embed_cands)
         candidates = candidates[:self._relation_settings["grounding_max_vocab_candidates_per_guess"]]
-
         if not candidates:
             return None
-
         scored = []
         for cand in candidates:
             score, components = self._grounding_score(guess_norm, cand, guess_vec, term_embeddings)
             scored.append((score, cand, components))
-
         scored.sort(key=lambda x: x[0], reverse=True)
         best_score, best_term, best_components = scored[0]
         second_score = scored[1][0] if len(scored) > 1 else -999.0
         margin = best_score - second_score
-
         if best_score >= self._relation_settings["grounding_min_score"] and margin >= self._relation_settings["grounding_min_margin"]:
             return {
                 "guess": guess_norm,
@@ -2950,7 +3247,6 @@ Terms:
                 "components": best_components,
                 "method": "similarity_grounding"
             }
-
         return None
 
     def _classify_grounded_match_field(self, matched_vocab_term):
@@ -2962,7 +3258,6 @@ Terms:
         alias_entries = ann.get("alias_entries", [])
         formal_entries = ann.get("scientific_or_formal_name_entries", [])
         common_entries = ann.get("common_or_informal_name_entries", [])
-
         ann["aliases"] = self._entry_values(alias_entries)
         ann["scientific_or_formal_names"] = self._entry_values(formal_entries)
         ann["common_or_informal_names"] = self._entry_values(common_entries)
@@ -2971,27 +3266,21 @@ Terms:
     def _merge_grounded_enrichment(self, base_ann, grounded_records, raw_guesses=None):
         merged = json.loads(json.dumps(base_ann))
         provenance = []
-
         if raw_guesses is None:
             raw_guesses = {}
-
         merged["raw_llm_guesses"] = {
             "aliases": self._sanitize_lower_string_list(raw_guesses.get("guessed_aliases", [])),
             "scientific_or_formal_names": self._sanitize_lower_string_list(raw_guesses.get("guessed_scientific_or_formal_names", [])),
             "common_or_informal_names": self._sanitize_lower_string_list(raw_guesses.get("guessed_common_or_informal_names", []))
         }
-
         alias_entries = merged.get("alias_entries", [])
         formal_entries = merged.get("scientific_or_formal_name_entries", [])
         common_entries = merged.get("common_or_informal_name_entries", [])
-
         for rec in grounded_records:
             if rec is None:
                 continue
-
             matched_norm = rec["matched_normalized"]
             matched_vocab_term = rec["matched_vocab_term"]
-
             entry = self._make_entry(
                 value=matched_norm,
                 source=rec.get("method", "grounded"),
@@ -3002,44 +3291,34 @@ Terms:
                 grounding_components=rec.get("components", {}),
                 guess_origin_field=rec.get("guess_origin_field")
             )
-
             if matched_norm != merged["prefix_stripped_label"]:
                 alias_entries.append(entry)
-
             target_family = self._classify_grounded_match_field(matched_vocab_term)
             if target_family == "scientific_or_formal_name_entries":
                 formal_entries.append(entry)
             else:
                 common_entries.append(entry)
-
             provenance.append(rec)
-
         merged["alias_entries"] = self._dedupe_entries(alias_entries)
         merged["scientific_or_formal_name_entries"] = self._dedupe_entries(formal_entries)
         merged["common_or_informal_name_entries"] = self._dedupe_entries(common_entries)
         merged["grounded_enrichment_provenance"] = provenance
-
         merged = self._rebuild_flat_fields_from_entries(merged)
         return merged
 
     def _annotate_terms_parallel(self, llm, terms, relation_strategies, term_embeddings):
         cache_path = self._get_term_annotation_cache_path()
         guess_cache_path = self._get_term_guess_cache_path()
-
         cache = {}
         if os.path.exists(cache_path):
             cache = self._read_json(cache_path)
-
         guess_cache = {}
         if os.path.exists(guess_cache_path):
             guess_cache = self._read_json(guess_cache_path)
-
         missing = [t for t in terms if t not in cache]
         if not missing:
             return {t: cache[t] for t in terms}
-
         base_annotations = {t: self._deterministic_term_annotation(t) for t in missing}
-
         if self._relation_settings["enable_llm_term_enrichment"]:
             missing_guess = [t for t in missing if t not in guess_cache]
             if missing_guess:
@@ -3047,9 +3326,7 @@ Terms:
                 total_batches = len(batches)
                 completed_batches = 0
                 start_time = time.time()
-
                 print(f"[term_guess_enrichment] starting {total_batches} batches for {len(missing_guess)} terms")
-
                 with ThreadPoolExecutor(max_workers=self._relation_settings["llm_guess_parallel_calls"]) as ex:
                     futures = {
                         ex.submit(self._llm_guess_term_batch, llm, batch): batch
@@ -3058,7 +3335,6 @@ Terms:
                     for fut in as_completed(futures):
                         batch = futures[fut]
                         completed_batches += 1
-
                         elapsed = time.time() - start_time
                         avg_per_batch = elapsed / completed_batches if completed_batches > 0 else 0.0
                         remaining = avg_per_batch * (total_batches - completed_batches)
@@ -3066,13 +3342,11 @@ Terms:
                             f"[term_guess_enrichment] completed batch {completed_batches}/{total_batches} "
                             f"({len(batch)} terms) | elapsed={self._format_seconds(elapsed)} | eta={self._format_seconds(remaining)}"
                         )
-
                         try:
                             anns = fut.result()
                             preview = anns[:2] if isinstance(anns, list) else []
                             if preview:
                                 print(f"[term_guess_enrichment] preview guesses: {json.dumps(preview, ensure_ascii=False)[:500]}")
-
                             by_term = {}
                             for a in anns:
                                 term = a.get("original_label")
@@ -3095,15 +3369,11 @@ Terms:
                                     "guessed_common_or_informal_names": [],
                                     "notes": ""
                                 }
-
                         self._write_json(guess_cache, guess_cache_path)
-
             vocab_terms = terms[:]
             vocab_norm_to_originals = self._build_vocab_maps(vocab_terms)
-
             print(f"[term_grounding] grounding enrichments for {len(missing)} terms")
             start_time = time.time()
-
             for idx, t in enumerate(missing, start=1):
                 if idx % 50 == 0 or idx == 1 or idx == len(missing):
                     elapsed = time.time() - start_time
@@ -3112,7 +3382,6 @@ Terms:
                     print(
                         f"[term_grounding] term {idx}/{len(missing)} | elapsed={self._format_seconds(elapsed)} | eta={self._format_seconds(remaining)}"
                     )
-
                 base = base_annotations[t]
                 guesses = guess_cache.get(t, {
                     "guessed_aliases": [],
@@ -3120,9 +3389,7 @@ Terms:
                     "guessed_common_or_informal_names": [],
                     "notes": ""
                 })
-
                 grounded_records = []
-
                 surface_vars = self._direct_surface_variants(t)
                 for sv in surface_vars:
                     if sv in vocab_norm_to_originals:
@@ -3135,7 +3402,6 @@ Terms:
                             "method": "surface_exact",
                             "guess_origin_field": "surface_variant"
                         })
-
                 raw_guess_items = []
                 for field_name, guess_field in [
                     ("aliases", "guessed_aliases"),
@@ -3144,14 +3410,12 @@ Terms:
                 ]:
                     for guess in guesses.get(guess_field, []):
                         raw_guess_items.append((field_name, guess))
-
                 seen_guess_norms = set()
                 for origin_field, guess in raw_guess_items:
                     guess_norm = self._normalize_basic(guess)
                     if not guess_norm or guess_norm in seen_guess_norms:
                         continue
                     seen_guess_norms.add(guess_norm)
-
                     grounded = self._ground_guess_to_vocab(
                         guess=guess,
                         llm=llm,
@@ -3162,15 +3426,12 @@ Terms:
                     if grounded is not None:
                         grounded["guess_origin_field"] = origin_field
                         grounded_records.append(grounded)
-
                 merged = self._merge_grounded_enrichment(base, grounded_records, raw_guesses=guesses)
                 merged["notes"] = guesses.get("notes") or ""
                 cache[t] = merged
-
         else:
             for t in missing:
                 cache[t] = base_annotations[t]
-
         self._write_json(cache, cache_path)
         return {t: cache[t] for t in terms}
 
@@ -3185,7 +3446,6 @@ Terms:
     def _best_raw_guess_bridge_score(self, raw_guesses, target_name_set):
         if not raw_guesses or not target_name_set:
             return 0.0
-
         best = 0.0
         for g in raw_guesses:
             gtoks = set(self._tokenize_label(g))
@@ -3198,50 +3458,36 @@ Terms:
     def _extract_pair_features(self, pair, annotations):
         h = annotations[pair["head"]]
         t = annotations[pair["tail"]]
-
         head_original = pair["head"]
         tail_original = pair["tail"]
-
         head_stripped = self._prefix_strip_obsolete(head_original)
         tail_stripped = self._prefix_strip_obsolete(tail_original)
-
         head_tokens = self._list_to_lower_set(h.get("token_set", []))
         tail_tokens = self._list_to_lower_set(t.get("token_set", []))
-
         head_aliases = self._list_to_lower_set(h.get("aliases", []))
         tail_aliases = self._list_to_lower_set(t.get("aliases", []))
-
         head_canonical = self._list_to_lower_set(h.get("candidate_canonical_labels", []))
         tail_canonical = self._list_to_lower_set(t.get("candidate_canonical_labels", []))
-
         head_formal = self._list_to_lower_set(h.get("scientific_or_formal_names", []))
         tail_formal = self._list_to_lower_set(t.get("scientific_or_formal_names", []))
-
         head_common = self._list_to_lower_set(h.get("common_or_informal_names", []))
         tail_common = self._list_to_lower_set(t.get("common_or_informal_names", []))
-
         head_id = self._list_to_lower_set(h.get("identifier_like_tokens", []))
         tail_id = self._list_to_lower_set(t.get("identifier_like_tokens", []))
-
         head_parenthetical = self._list_to_lower_set(h.get("parenthetical_qualifiers", []))
         tail_parenthetical = self._list_to_lower_set(t.get("parenthetical_qualifiers", []))
-
         stripped_head_norm = self._normalize_basic(head_stripped)
         stripped_tail_norm = self._normalize_basic(tail_stripped)
-
         all_head_names = set().union(head_aliases, head_canonical, head_formal, head_common, {stripped_head_norm})
         all_tail_names = set().union(tail_aliases, tail_canonical, tail_formal, tail_common, {stripped_tail_norm})
-
         head_raw_guess_set = self._get_raw_guess_set(h)
         tail_raw_guess_set = self._get_raw_guess_set(t)
-
         contradiction_hits = []
         for a, b in self._contradiction_patterns():
             if re.search(a, head_original, flags=re.I) and re.search(b, tail_original, flags=re.I):
                 contradiction_hits.append(f"{a}__{b}")
             elif re.search(a, tail_original, flags=re.I) and re.search(b, head_original, flags=re.I):
                 contradiction_hits.append(f"{b}__{a}")
-
         if re.search(r"\bnot\s+", head_original, flags=re.I):
             stripped = re.sub(r"\bnot\s+", "", head_original, flags=re.I).strip().lower()
             if stripped == tail_original.strip().lower():
@@ -3250,11 +3496,9 @@ Terms:
             stripped = re.sub(r"\bnot\s+", "", tail_original, flags=re.I).strip().lower()
             if stripped == head_original.strip().lower():
                 contradiction_hits.append("x_vs_not_x")
-
         head_intervals = self._extract_numeric_intervals(head_original)
         tail_intervals = self._extract_numeric_intervals(tail_original)
         numeric_range_conflict = self._intervals_non_overlapping(head_intervals, tail_intervals)
-
         token_j = self._jaccard_set(head_tokens, tail_tokens)
         char3_j = self._char_ngram_jaccard(head_original, tail_original, n=3)
         norm_containment = self._contains_after_normalization(head_original, tail_original)
@@ -3262,14 +3506,12 @@ Terms:
         all_name_overlap = len(all_head_names & all_tail_names) > 0
         canonical_overlap = len(head_canonical & tail_canonical) > 0
         alias_overlap = len(head_aliases & tail_aliases) > 0
-
         weak_lexical_bridge = (
             norm_containment
             or token_j >= 0.20
             or char3_j >= 0.25
             or all_name_overlap
         )
-
         strong_lexical_bridge = (
             norm_exact
             or canonical_overlap
@@ -3277,110 +3519,87 @@ Terms:
             or token_j >= 0.50
             or char3_j >= 0.50
         )
-
         head_has_formal = len(head_formal) > 0 or self._looks_binomial_like_text(head_original) or self._looks_binomial_like_text(head_stripped)
         tail_has_formal = len(tail_formal) > 0 or self._looks_binomial_like_text(tail_original) or self._looks_binomial_like_text(tail_stripped)
-
         head_has_common = len(head_common) > 0
         tail_has_common = len(tail_common) > 0
-
         head_has_identifier = len(head_id) > 0 or self._looks_identifier_like_text(head_original)
         tail_has_identifier = len(tail_id) > 0 or self._looks_identifier_like_text(tail_original)
-
         head_is_reference_like = head_has_identifier or head_has_formal
         tail_is_reference_like = tail_has_identifier or tail_has_formal
-
         naming_asymmetry = (
             ((head_has_common and tail_has_formal) or (head_has_formal and tail_has_common))
             or (head_has_identifier ^ tail_has_identifier)
         )
-
         naming_asymmetry_without_bridge = naming_asymmetry and (not weak_lexical_bridge)
-
         head_obsolete_tail_active = bool(h.get("is_obsolete", False)) and not bool(t.get("is_obsolete", False))
         tail_obsolete_head_active = bool(t.get("is_obsolete", False)) and not bool(h.get("is_obsolete", False))
-
         head_obsolete_tail_reference_like = head_obsolete_tail_active and tail_is_reference_like
         tail_obsolete_head_reference_like = tail_obsolete_head_active and head_is_reference_like
-
         raw_guess_overlap = len(head_raw_guess_set & tail_raw_guess_set) > 0
         raw_guess_to_canonical_overlap = (len(head_raw_guess_set & tail_canonical) > 0) or (len(tail_raw_guess_set & head_canonical) > 0)
         raw_guess_to_formal_overlap = (len(head_raw_guess_set & tail_formal) > 0) or (len(tail_raw_guess_set & head_formal) > 0)
         raw_guess_to_common_overlap = (len(head_raw_guess_set & tail_common) > 0) or (len(tail_raw_guess_set & head_common) > 0)
-
         head_guess_bridge = self._best_raw_guess_bridge_score(head_raw_guess_set, all_tail_names)
         tail_guess_bridge = self._best_raw_guess_bridge_score(tail_raw_guess_set, all_head_names)
         raw_guess_embedding_bridge_score = max(head_guess_bridge, tail_guess_bridge)
         raw_guess_embedding_bridge = raw_guess_embedding_bridge_score >= 0.55
-
         features = {
             "head_is_obsolete": bool(h.get("is_obsolete", False)),
             "tail_is_obsolete": bool(t.get("is_obsolete", False)),
             "exactly_one_side_obsolete": bool(h.get("is_obsolete", False)) ^ bool(t.get("is_obsolete", False)),
             "both_sides_obsolete": bool(h.get("is_obsolete", False)) and bool(t.get("is_obsolete", False)),
             "neither_side_obsolete": not bool(h.get("is_obsolete", False)) and not bool(t.get("is_obsolete", False)),
-
             "head_has_formal": head_has_formal,
             "tail_has_formal": tail_has_formal,
             "head_has_common": head_has_common,
             "tail_has_common": tail_has_common,
             "head_has_identifier": head_has_identifier,
             "tail_has_identifier": tail_has_identifier,
-
             "head_is_reference_like": head_is_reference_like,
             "tail_is_reference_like": tail_is_reference_like,
-
             "exactly_one_side_formal": head_has_formal ^ tail_has_formal,
             "both_sides_formal": head_has_formal and tail_has_formal,
             "exactly_one_side_common": head_has_common ^ tail_has_common,
             "both_sides_common": head_has_common and tail_has_common,
             "exactly_one_side_identifier": head_has_identifier ^ tail_has_identifier,
             "both_sides_identifier": head_has_identifier and tail_has_identifier,
-
             "normalized_exact_match": norm_exact,
             "normalized_containment": norm_containment,
             "token_jaccard": token_j,
             "char3_jaccard": char3_j,
-
             "canonical_overlap": canonical_overlap,
             "alias_overlap": alias_overlap,
             "token_overlap": len(head_tokens & tail_tokens) > 0,
             "parenthetical_overlap": len(head_parenthetical & tail_parenthetical) > 0,
             "all_name_overlap": all_name_overlap,
-
             "common_to_formal_overlap": len(head_common & tail_formal) > 0,
             "formal_to_common_overlap": len(head_formal & tail_common) > 0,
             "common_to_common_overlap": len(head_common & tail_common) > 0,
             "formal_to_formal_overlap": len(head_formal & tail_formal) > 0,
             "canonical_to_formal_overlap": len(head_canonical & tail_formal) > 0 or len(tail_canonical & head_formal) > 0,
             "canonical_to_common_overlap": len(head_canonical & tail_common) > 0 or len(tail_canonical & head_common) > 0,
-
             "head_obsolete_tail_active": head_obsolete_tail_active,
             "tail_obsolete_head_active": tail_obsolete_head_active,
             "head_obsolete_tail_reference_like": head_obsolete_tail_reference_like,
             "tail_obsolete_head_reference_like": tail_obsolete_head_reference_like,
-
             "head_formal_tail_common": head_has_formal and tail_has_common,
             "head_common_tail_formal": head_has_common and tail_has_formal,
             "head_identifier_tail_lexical": head_has_identifier and (len(tail_tokens) > 0),
             "tail_identifier_head_lexical": tail_has_identifier and (len(head_tokens) > 0),
-
             "has_contradiction_cue": len(contradiction_hits) > 0,
             "contradiction_hits": contradiction_hits,
             "numeric_range_conflict": numeric_range_conflict,
             "has_numeric_range_both": self._has_range_pattern(head_original) and self._has_range_pattern(tail_original),
-
             "weak_relatedness": (
                 (len(head_tokens & tail_tokens) > 0)
                 or norm_containment
                 or (len(head_parenthetical & tail_parenthetical) > 0)
             ),
-
             "weak_lexical_bridge": weak_lexical_bridge,
             "strong_lexical_bridge": strong_lexical_bridge,
             "naming_asymmetry": naming_asymmetry,
             "naming_asymmetry_without_bridge": naming_asymmetry_without_bridge,
-
             "raw_guess_overlap": raw_guess_overlap,
             "raw_guess_to_canonical_overlap": raw_guess_to_canonical_overlap,
             "raw_guess_to_formal_overlap": raw_guess_to_formal_overlap,
@@ -3388,7 +3607,6 @@ Terms:
             "raw_guess_embedding_bridge": raw_guess_embedding_bridge,
             "raw_guess_embedding_bridge_score": raw_guess_embedding_bridge_score,
         }
-
         NON_REGISTRY_TRACE_FIELDS = {"contradiction_hits"}
         missing_in_registry = [
             k for k in features.keys()
@@ -3396,19 +3614,14 @@ Terms:
         ]
         if missing_in_registry:
             raise ValueError(f"Features missing from registry: {missing_in_registry}")
-
         return features
 
     def _regularize_schema(self, schema):
         schema = json.loads(json.dumps(schema))
-
-        # Remove status-only features from supporting evidence
         schema["supporting"] = [
             item for item in schema.get("supporting", [])
             if item["feature"] not in self._status_only_features
         ]
-
-        # For high-specificity relations, require at least one bridge-candidate
         if schema.get("specificity") == "high":
             req_any = schema.get("required_any", [])
             if not req_any:
@@ -3417,7 +3630,6 @@ Terms:
                     f for f in supporting_feats
                     if f in self._feature_registry and "bridge_candidate" in self._feature_registry[f]["tags"]
                 ]
-
                 if bridge_feats:
                     schema["required_any"] = sorted(set(bridge_feats))
                 else:
@@ -3428,26 +3640,21 @@ Terms:
                         "all_name_overlap",
                         "raw_guess_overlap"
                     ]
-
         return schema
 
     def _build_schema_prompt_examples(self, train_pairs, relation, annotations):
         pos = [p for p in train_pairs if p["relation"] == relation]
         neg = [p for p in train_pairs if p["relation"] != relation]
-
         pos = self._sample_list(pos, self._relation_settings["max_train_examples_for_schema_prompt"])
         neg = self._sample_list(neg, self._relation_settings["max_train_examples_for_schema_prompt"])
-
         pos_examples = []
         for p in pos[:self._relation_settings["max_annotation_examples_for_schema_prompt"]]:
             feats = self._extract_pair_features(p, annotations)
             pos_examples.append({"pair": p, "features": feats})
-
         neg_examples = []
         for p in neg[:self._relation_settings["max_annotation_examples_for_schema_prompt"]]:
             feats = self._extract_pair_features(p, annotations)
             neg_examples.append({"pair": p, "features": feats})
-
         return pos_examples, neg_examples
 
     def _generate_relation_evidence_schema(self, llm, relation, strategy, pos_examples, neg_examples):
@@ -3533,15 +3740,11 @@ Return valid JSON with exactly this structure:
             "directional_tail_to_head",
             "unknown"
         }
-
         schema = json.loads(json.dumps(schema))
-
         if schema.get("specificity") not in allowed_specificity:
             return None, "invalid specificity"
-
         if schema.get("directionality") not in allowed_directionality:
             return None, "invalid directionality"
-
         for k in ["required_all", "required_any", "blocking"]:
             vals = schema.get(k, [])
             if not isinstance(vals, list):
@@ -3549,37 +3752,29 @@ Return valid JSON with exactly this structure:
             for feat in vals:
                 if feat not in self._feature_catalog:
                     return None, f"invalid feature in {k}: {feat}"
-
         normalized_supporting = []
         for item in schema.get("supporting", []):
             feat = item.get("feature")
             w = item.get("weight")
-
             if feat not in self._feature_catalog:
                 return None, f"invalid supporting feature: {feat}"
-
             try:
                 w = int(round(float(w)))
             except Exception:
                 return None, f"invalid supporting weight: {w}"
-
             w = max(1, min(3, w))
             normalized_supporting.append({
                 "feature": feat,
                 "weight": w
             })
-
         schema["supporting"] = normalized_supporting
-
         thr = schema.get("score_threshold")
         try:
             thr = int(round(float(thr)))
         except Exception:
             return None, "invalid score_threshold"
-
         thr = max(0, min(10, thr))
         schema["score_threshold"] = thr
-
         return schema, None
 
     def _generate_validated_evidence_schema(self, llm, relation, strategy, pos_examples, neg_examples):
@@ -3611,21 +3806,16 @@ Return valid JSON with exactly this structure:
             "required_any_failed": [],
             "blocking_triggered": [],
         }
-
         for feat in schema.get("blocking", []):
             if self._feature_value_truthy(features, feat):
                 trace["blocking_triggered"].append(feat)
-
         if trace["blocking_triggered"]:
             return False, trace
-
         for feat in schema.get("required_all", []):
             if not self._feature_value_truthy(features, feat):
                 trace["required_all_failed"].append(feat)
-
         if trace["required_all_failed"]:
             return False, trace
-
         req_any = schema.get("required_any", [])
         if req_any:
             any_ok = False
@@ -3636,18 +3826,15 @@ Return valid JSON with exactly this structure:
             if not any_ok:
                 trace["required_any_failed"] = req_any[:]
                 return False, trace
-
         return True, trace
 
     def _symbolic_support_score(self, schema, features):
         score = 0.0
         triggered = []
-
         for item in schema.get("supporting", []):
             feat = item["feature"]
             weight = float(item["weight"])
             val = features.get(feat)
-
             if isinstance(val, bool):
                 feat_score = 1.0 if val else 0.0
             elif feat in {"token_jaccard", "char3_jaccard", "raw_guess_embedding_bridge_score"}:
@@ -3656,7 +3843,6 @@ Return valid JSON with exactly this structure:
                 feat_score = float(val)
             else:
                 feat_score = 1.0 if self._feature_value_truthy(features, feat) else 0.0
-
             if feat_score > 0:
                 contribution = weight * feat_score
                 score += contribution
@@ -3668,32 +3854,25 @@ Return valid JSON with exactly this structure:
                     "schema_weight": weight,
                     "contribution": contribution
                 })
-
         return score, triggered
 
     def _numeric_feature_transform(self, feat_name, val):
         if isinstance(val, bool):
             return float(val)
-
         if feat_name in {"token_jaccard", "char3_jaccard", "raw_guess_embedding_bridge_score"}:
             return float(val)
-
         if isinstance(val, (int, float)):
             return float(val)
-
         return 0.0
 
     def _build_relation_training_matrix(self, examples, annotations, schema, target_relation):
         support_feats = [item["feature"] for item in schema.get("supporting", [])]
-
         X = []
         y = []
         meta = []
-
         for ex in examples:
             feats = self._extract_pair_features(ex, annotations)
             gate_ok, gate_trace = self._evaluate_gates(schema, feats)
-
             row = []
             for feat in support_feats:
                 row.append(self._numeric_feature_transform(feat, feats.get(feat, 0)))
@@ -3706,7 +3885,6 @@ Return valid JSON with exactly this structure:
                 "gate_trace": gate_trace,
                 "features": feats
             })
-
         X = np.array(X, dtype=np.float32) if X else np.zeros((0, len(support_feats)), dtype=np.float32)
         y = np.array(y, dtype=np.int32)
         return X, y, meta, support_feats
@@ -3714,10 +3892,8 @@ Return valid JSON with exactly this structure:
     def _fit_relation_model(self, train_examples, valid_examples, annotations, schema, relation):
         X_train, y_train, train_meta, support_feats = self._build_relation_training_matrix(train_examples, annotations, schema, relation)
         X_valid, y_valid, valid_meta, _ = self._build_relation_training_matrix(valid_examples, annotations, schema, relation)
-
         gate_ok_train = np.array([m["gate_ok"] for m in train_meta], dtype=bool)
         gate_ok_valid = np.array([m["gate_ok"] for m in valid_meta], dtype=bool)
-
         model_info = {
             "relation": relation,
             "support_features": support_feats,
@@ -3727,47 +3903,38 @@ Return valid JSON with exactly this structure:
             "used_logreg": False,
             "fallback_mode": "symbolic_schema_score"
         }
-
         X_fit = X_train[gate_ok_train]
         y_fit = y_train[gate_ok_train]
-
         if len(support_feats) == 0 or len(X_fit) == 0 or len(set(y_fit.tolist())) < 2:
             model_info["used_logreg"] = False
             model_info["threshold"] = float(schema.get("score_threshold", 1))
             return model_info
-
         clf = LogisticRegression(
             C=self._relation_settings["logreg_C"],
             max_iter=self._relation_settings["logreg_max_iter"],
             random_state=self._relation_settings["random_seed"]
         )
         clf.fit(X_fit, y_fit)
-
         model_info["used_logreg"] = True
         model_info["intercept"] = float(clf.intercept_[0])
         model_info["coefficients"] = {
             feat: float(coef)
             for feat, coef in zip(support_feats, clf.coef_[0])
         }
-
         valid_probs = np.zeros(len(y_valid), dtype=np.float32)
         if len(X_valid) > 0 and np.any(gate_ok_valid):
             valid_probs[gate_ok_valid] = clf.predict_proba(X_valid[gate_ok_valid])[:, 1]
-
         best_thresh = 0.5
         best_f1 = -1.0
-
         for thr in self._relation_settings["threshold_grid"]:
             y_pred = np.zeros(len(y_valid), dtype=np.int32)
             y_pred[(gate_ok_valid) & (valid_probs >= thr)] = 1
-
             _, _, f1, _ = precision_recall_fscore_support(
                 y_valid, y_pred, average="binary", zero_division=0
             )
             if f1 > best_f1:
                 best_f1 = f1
                 best_thresh = thr
-
         best_thresh = max(best_thresh, self._relation_settings["min_probability_threshold"])
         model_info["threshold"] = float(best_thresh)
         return model_info
@@ -3782,7 +3949,6 @@ Return valid JSON with exactly this structure:
 
     def _evaluate_relation_with_model(self, schema, learned_model, features):
         gate_ok, gate_trace = self._evaluate_gates(schema, features)
-
         trace = {
             "relation": schema.get("relation"),
             "required_all_failed": gate_trace["required_all_failed"],
@@ -3800,20 +3966,16 @@ Return valid JSON with exactly this structure:
             "used_logreg": learned_model.get("used_logreg", False),
             "fallback_mode": learned_model.get("fallback_mode", None),
         }
-
         if not gate_ok:
             return trace
-
         symbolic_score, symbolic_triggered = self._symbolic_support_score(schema, features)
         trace["symbolic_score"] = symbolic_score
-
         if learned_model.get("used_logreg", False):
             support_feats = learned_model.get("support_features", [])
             x = np.array([
                 self._numeric_feature_transform(f, features.get(f, 0))
                 for f in support_feats
             ], dtype=np.float32)
-
             triggered = []
             for feat, val in zip(support_feats, x):
                 if abs(float(val)) > 1e-12:
@@ -3824,13 +3986,10 @@ Return valid JSON with exactly this structure:
                         "value": float(val),
                         "weight": float(learned_model.get("coefficients", {}).get(feat, 0.0))
                     })
-
             trace["supporting_triggered"] = triggered
-
             z = float(learned_model["intercept"])
             for feat, val in zip(support_feats, x):
                 z += learned_model["coefficients"].get(feat, 0.0) * float(val)
-
             prob = 1.0 / (1.0 + math.exp(-z))
             trace["score"] = z
             trace["probability"] = prob
@@ -3840,34 +3999,27 @@ Return valid JSON with exactly this structure:
             trace["score"] = symbolic_score
             trace["probability"] = 0.0
             trace["passed"] = symbolic_score >= float(schema.get("score_threshold", 1))
-
         return trace
 
     def _classify_pair_with_traces(self, pair, annotations, schemas, learned_models):
         features = self._extract_pair_features(pair, annotations)
-
         traces = {}
         passing = []
-
         for rel, schema in schemas.items():
             tr = self._evaluate_relation_with_model(schema, learned_models[rel], features)
             traces[rel] = tr
             if tr["passed"]:
                 passing.append((rel, tr))
-
         if not passing:
             return "NO_RELATION", traces, features
-
         high_med = []
         low = []
-
         for rel, tr in passing:
             spec = schemas[rel].get("specificity", "medium")
             if spec in {"high", "medium"}:
                 high_med.append((rel, tr))
             else:
                 low.append((rel, tr))
-
         if high_med:
             high_med_sorted = sorted(
                 high_med,
@@ -3881,7 +4033,6 @@ Return valid JSON with exactly this structure:
             )
             pred = high_med_sorted[0][0]
             return pred, traces, features
-
         low_sorted = sorted(
             low,
             key=lambda x: (
@@ -3898,17 +4049,14 @@ Return valid JSON with exactly this structure:
         y_true = []
         y_pred = []
         rows = []
-
         total = len(examples)
         start_time = time.time()
-
         for i, ex in enumerate(examples, start=1):
             if i % 200 == 0 or i == 1 or i == total:
                 elapsed = time.time() - start_time
                 avg = elapsed / i if i > 0 else 0.0
                 eta = avg * (total - i)
                 print(f"[evaluate:{name}] {i}/{total} | elapsed={self._format_seconds(elapsed)} | eta={self._format_seconds(eta)}")
-
             pred, traces, features = self._classify_pair_with_traces(ex, annotations, schemas, learned_models)
             y_true.append(ex["relation"])
             y_pred.append(pred)
@@ -3921,12 +4069,10 @@ Return valid JSON with exactly this structure:
                 "features": features,
                 "traces": traces
             })
-
         labels = relations + ["NO_RELATION"]
         p, r, f1, support = precision_recall_fscore_support(
             y_true, y_pred, labels=labels, zero_division=0
         )
-
         metrics = []
         for rel, pp, rr, ff, ss in zip(labels, p, r, f1, support):
             metrics.append({
@@ -3936,9 +4082,7 @@ Return valid JSON with exactly this structure:
                 "f1": float(ff),
                 "support": int(ss)
             })
-
         report = classification_report(y_true, y_pred, labels=labels, zero_division=0, output_dict=True)
-
         return {
             "split": name,
             "metrics": metrics,
@@ -3949,7 +4093,6 @@ Return valid JSON with exactly this structure:
     def _sample_correct_incorrect(self, rows, relation, n=5):
         correct = [r for r in rows if r["gold"] == relation and r["pred"] == relation]
         incorrect = [r for r in rows if r["gold"] == relation and r["pred"] != relation]
-
         if len(correct) > n:
             correct = random.sample(correct, n)
         if len(incorrect) > n:
@@ -3962,7 +4105,6 @@ Return valid JSON with exactly this structure:
             f.write("## Metrics\n\n")
             for m in eval_result["metrics"]:
                 f.write(json.dumps(m, ensure_ascii=False) + "\n")
-
             f.write("\n## Examples by relation\n\n")
             for rel in relations + ["NO_RELATION"]:
                 c, ic = self._sample_correct_incorrect(eval_result["rows"], rel)
@@ -3980,7 +4122,6 @@ Return valid JSON with exactly this structure:
         tp = [r for r in rows if r["gold"] == relation and r["pred"] == relation]
         fn = [r for r in rows if r["gold"] == relation and r["pred"] != relation]
         fp = [r for r in rows if r["gold"] != relation and r["pred"] == relation]
-
         return {
             "true_positives": self._sample_list(tp, self._relation_settings["max_correct_examples_per_relation_for_revision"]),
             "false_negatives": self._sample_list(fn, self._relation_settings["max_error_examples_per_relation_for_revision"]),
@@ -4016,7 +4157,6 @@ Return valid JSON with exactly this structure:
                     fname = item["feature"]
                     counter[fname] += 1
             return counter
-
         summary = {
             "tp_active_features_top": count_active_feature_names(tp_rows).most_common(15),
             "fn_active_features_top": count_active_feature_names(fn_rows).most_common(15),
@@ -4044,7 +4184,6 @@ Return valid JSON with exactly this structure:
         metrics = self._relation_metric_lookup(valid_eval_result).get(relation, {})
         examples = self._summarize_relation_errors(valid_eval_result, relation)
         patterns = self._summarize_feature_patterns(valid_eval_result["rows"], relation)
-
         prompt = f"""
 You are revising a transferable ontology relation evidence schema.
 
@@ -4106,7 +4245,6 @@ Return valid JSON with exactly this structure:
             {"role": "system", "content": "You are an ontology schema revision engine. Return valid JSON only."},
             {"role": "user", "content": prompt}
         ]
-
         last_err = None
         for _attempt in range(self._relation_settings["max_revision_retries"]):
             out = llm._relation_chat(messages, temperature=0)
@@ -4120,7 +4258,6 @@ Return valid JSON with exactly this structure:
                 continue
             data = self._regularize_schema(data)
             return data
-
         raise ValueError(f"Could not revise schema for {relation}: {last_err}")
 
     def _revise_all_schemas(
@@ -4151,33 +4288,25 @@ Return valid JSON with exactly this structure:
     def _train_relation_model(self):
         self._ensure_dirs()
         self._set_seed(self._relation_settings["random_seed"])
-
         llm = self
-
         print("Loading data...")
         types, relations, pairs = self._load_data()
         print(f"Loaded {len(types)} types, {len(relations)} relations, {len(pairs)} positive pairs")
-
         print("Splitting data...")
         train_pos, valid_pos, test_pos = self._stratified_relation_split(pairs, relations)
         print(f"Train positives: {len(train_pos)}")
         print(f"Valid positives: {len(valid_pos)}")
         print(f"Test positives: {len(test_pos)}")
-
         print("Generating negatives...")
         train_neg = self._generate_negative_examples(train_pos, pairs, self._relation_settings["negatives_per_positive_eval"])
         valid_neg = self._generate_negative_examples(valid_pos, pairs, self._relation_settings["negatives_per_positive_eval"])
         test_neg = self._generate_negative_examples(test_pos, pairs, self._relation_settings["negatives_per_positive_eval"])
-
         train_eval = train_pos + train_neg
         valid_eval = valid_pos + valid_neg
         test_eval = test_pos + test_neg
-
         all_terms = self._build_all_terms(pairs)
-
         print(f"Embedding {len(all_terms)} terms...")
         term_embeddings = self._embed_terms(llm, all_terms, cache_name="all_terms")
-
         print("Generating relation strategies...")
         relation_strategies = {}
         for idx, rel in enumerate(relations, start=1):
@@ -4185,11 +4314,9 @@ Return valid JSON with exactly this structure:
             pos_examples, neg_examples, rep_terms = self._build_relation_examples(train_pos, rel, term_embeddings)
             relation_strategies[rel] = self._generate_relation_strategy(llm, rel, pos_examples, neg_examples, rep_terms)
         self._write_json(relation_strategies, os.path.join(self._relation_settings["output_dir"], "relation_strategies.json"))
-
         print("Annotating terms with deterministic core + graded guesses + grounding...")
         annotations = self._annotate_terms_parallel(llm, all_terms, relation_strategies, term_embeddings)
         self._write_json(annotations, os.path.join(self._relation_settings["output_dir"], "term_annotations.json"))
-
         print("Generating relation evidence schemas...")
         schemas = {}
         for idx, rel in enumerate(relations, start=1):
@@ -4204,21 +4331,16 @@ Return valid JSON with exactly this structure:
             )
             schema = self._regularize_schema(schema)
             schemas[rel] = schema
-
         self._write_json(self._feature_registry, os.path.join(self._relation_settings["output_dir"], "feature_registry.json"))
         self._write_json(schemas, os.path.join(self._relation_settings["output_dir"], "relation_evidence_schemas_initial.json"))
-
         print("Learning initial relation-specific weights and thresholds...")
         learned_models = self._fit_all_relation_models(train_eval, valid_eval, annotations, schemas, relations)
         self._write_learned_models(learned_models, os.path.join(self._relation_settings["output_dir"], "learned_relation_models_initial.json"))
-
         print("Evaluating initial validation...")
         valid_result_initial = self._evaluate_split("valid_initial", valid_eval, annotations, schemas, learned_models, relations)
         self._write_json(valid_result_initial, os.path.join(self._relation_settings["output_dir"], "valid_eval_initial.json"))
-
         final_schemas = schemas
         final_models = learned_models
-
         if self._relation_settings["enable_schema_revision_loop"]:
             print("Running schema revision loop...")
             revised_schemas = self._revise_all_schemas(
@@ -4230,20 +4352,16 @@ Return valid JSON with exactly this structure:
                 valid_eval_result=valid_result_initial,
             )
             self._write_json(revised_schemas, os.path.join(self._relation_settings["output_dir"], "relation_evidence_schemas_revised.json"))
-
             print("Learning revised relation-specific weights and thresholds...")
             revised_models = self._fit_all_relation_models(train_eval, valid_eval, annotations, revised_schemas, relations)
             self._write_learned_models(revised_models, os.path.join(self._relation_settings["output_dir"], "learned_relation_models_revised.json"))
-
             print("Evaluating revised validation...")
             valid_result_revised = self._evaluate_split("valid_revised", valid_eval, annotations, revised_schemas, revised_models, relations)
             self._write_json(valid_result_revised, os.path.join(self._relation_settings["output_dir"], "valid_eval_revised.json"))
 
-            # Simple model selection: compare macro F1 over named relations + NO_RELATION
             def macro_f1(res):
                 vals = [m["f1"] for m in res["metrics"]]
                 return float(sum(vals) / len(vals)) if vals else 0.0
-
             if macro_f1(valid_result_revised) >= macro_f1(valid_result_initial):
                 print("[schema_revision] revised schemas selected")
                 final_schemas = revised_schemas
@@ -4252,25 +4370,20 @@ Return valid JSON with exactly this structure:
                 print("[schema_revision] initial schemas retained")
                 final_schemas = schemas
                 final_models = learned_models
-
         self._write_json(final_schemas, os.path.join(self._relation_settings["output_dir"], "relation_evidence_schemas_final.json"))
         self._write_learned_models(final_models, os.path.join(self._relation_settings["output_dir"], "learned_relation_models_final.json"))
-
         print("Evaluating train...")
         train_result = self._evaluate_split("train", train_eval, annotations, final_schemas, final_models, relations)
         self._write_json(train_result, os.path.join(self._relation_settings["output_dir"], "train_eval.json"))
         self._save_human_readable_summary(train_result, relations, os.path.join(self._relation_settings["output_dir"], "train_summary.txt"))
-
         print("Evaluating valid...")
         valid_result = self._evaluate_split("valid", valid_eval, annotations, final_schemas, final_models, relations)
         self._write_json(valid_result, os.path.join(self._relation_settings["output_dir"], "valid_eval.json"))
         self._save_human_readable_summary(valid_result, relations, os.path.join(self._relation_settings["output_dir"], "valid_summary.txt"))
-
         print("Evaluating test...")
         test_result = self._evaluate_split("test", test_eval, annotations, final_schemas, final_models, relations)
         self._write_json(test_result, os.path.join(self._relation_settings["output_dir"], "test_eval.json"))
         self._save_human_readable_summary(test_result, relations, os.path.join(self._relation_settings["output_dir"], "test_summary.txt"))
-
         print("\nDone.")
         print("Outputs:")
         print(os.path.join(self._relation_settings["output_dir"], "relation_strategies.json"))
@@ -4290,25 +4403,19 @@ Return valid JSON with exactly this structure:
 
     def _read_flat_string_list(self, path: str, name: str) -> List[str]:
         data = self._read_json(path)
-
         if not isinstance(data, list):
             raise ValueError(f"{name} must be a flat JSON list of strings: {path}")
-
         out = []
         seen = set()
-
         for i, x in enumerate(data):
             if not isinstance(x, str):
                 raise ValueError(f"{name}[{i}] is not a string: {repr(x)}")
-
             s = self._normalize_space(x)
             if not s:
                 continue
-
             if s not in seen:
                 seen.add(s)
                 out.append(s)
-
         return out
 
     def _load_schemas_and_models(
@@ -4318,36 +4425,26 @@ Return valid JSON with exactly this structure:
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         schemas_path = os.path.join(model_dir, schemas_filename)
         models_path = os.path.join(model_dir, models_filename)
-
         if not os.path.exists(schemas_path):
             raise FileNotFoundError(f"Schema file not found: {schemas_path}")
-
         if not os.path.exists(models_path):
             raise FileNotFoundError(f"Learned model file not found: {models_path}")
-
         schemas = self._read_json(schemas_path)
         learned_models = self._read_json(models_path)
-
         if not isinstance(schemas, dict):
             raise ValueError(f"Schemas file must contain a JSON object: {schemas_path}")
-
         if not isinstance(learned_models, dict):
             raise ValueError(f"Models file must contain a JSON object: {models_path}")
-
         return schemas, learned_models
 
     def _load_trained_annotations(self, model_dir: str, annotations_filename: str) -> Dict[str, Any]:
         path = os.path.join(model_dir, annotations_filename)
-
         if not os.path.exists(path):
             print(f"[annotations] trained annotation file not found: {path}")
             return {}
-
         anns = self._read_json(path)
-
         if not isinstance(anns, dict):
             raise ValueError(f"Annotation file must contain a JSON object: {path}")
-
         print(f"[annotations] loaded {len(anns)} trained annotations from {path}")
         return anns
 
@@ -4358,19 +4455,16 @@ Return valid JSON with exactly this structure:
     ) -> List[str]:
         missing_from_schemas = [r for r in requested_relations if r not in schemas]
         missing_from_models = [r for r in requested_relations if r not in learned_models]
-
         if missing_from_schemas:
             raise ValueError(
                 "Requested relations missing from trained schemas:\n"
                 + json.dumps(missing_from_schemas, indent=2)
             )
-
         if missing_from_models:
             raise ValueError(
                 "Requested relations missing from learned models:\n"
                 + json.dumps(missing_from_models, indent=2)
             )
-
         return requested_relations
 
     def _annotation_cache_path(self, cache_dir: str) -> str:
@@ -4395,23 +4489,19 @@ Return valid JSON with exactly this structure:
         entities. Existing inference cache is reused unless force_reannotate
         is set.
     """
-
         os.makedirs(cache_dir, exist_ok=True)
         inf_cache_path = self._annotation_cache_path(cache_dir)
-
         inference_cache = {}
         if os.path.exists(inf_cache_path) and not force_reannotate:
             inference_cache = self._read_json(inf_cache_path)
             if not isinstance(inference_cache, dict):
                 inference_cache = {}
             print(f"[annotations] loaded {len(inference_cache)} cached inference annotations")
-
         if annotation_mode == "deterministic":
             annotations = {}
             n_trained = 0
             n_cached = 0
             n_det = 0
-
             for ent in entities:
                 if ent in inference_cache:
                     annotations[ent] = inference_cache[ent]
@@ -4422,42 +4512,30 @@ Return valid JSON with exactly this structure:
                 else:
                     annotations[ent] = self._deterministic_term_annotation(ent)
                     n_det += 1
-
             self._write_json(annotations, inf_cache_path)
             print(
                 "[annotations] deterministic mode complete | "
                 f"cached={n_cached}, trained={n_trained}, new_deterministic={n_det}"
             )
             return annotations
-
         if annotation_mode != "llm":
             raise ValueError(f"Unsupported annotation mode: {annotation_mode}")
-
         missing = [ent for ent in entities if ent not in inference_cache]
-
         if not missing:
             print("[annotations] all entities found in inference annotation cache")
             return {ent: inference_cache[ent] for ent in entities}
-
         print(f"[annotations] LLM mode: annotating {len(missing)} missing entities")
-
         self._relation_settings["cache_dir"] = cache_dir
         os.makedirs(self._relation_settings["cache_dir"], exist_ok=True)
-
         llm = self
-
         print(f"[annotations] embedding {len(entities)} total entities")
         term_embeddings = self._embed_terms(llm, entities, cache_name="inference_entities")
-
-        # annotate_terms_parallel itself has internal caches. Passing all entities
-        # lets grounding see the full inference vocabulary.
         inferred_annotations = self._annotate_terms_parallel(
             llm=llm,
             terms=entities,
             relation_strategies={},
             term_embeddings=term_embeddings,
         )
-
         annotations = {}
         for ent in entities:
             if ent in inferred_annotations:
@@ -4468,10 +4546,8 @@ Return valid JSON with exactly this structure:
                 annotations[ent] = trained_annotations[ent]
             else:
                 annotations[ent] = self._deterministic_term_annotation(ent)
-
         self._write_json(annotations, inf_cache_path)
         print(f"[annotations] wrote inference annotations to {inf_cache_path}")
-
         return annotations
 
     def _as_norm_set(self, values: Any) -> Set[str]:
@@ -4491,7 +4567,6 @@ Return valid JSON with exactly this structure:
 
     def _compiled_term_record(self, term: str, ann: Dict[str, Any]) -> Dict[str, Any]:
         stripped_norm = self._normalize_basic(self._prefix_strip_obsolete(term))
-
         canonical = self._as_norm_set(ann.get("candidate_canonical_labels", []))
         aliases = self._as_norm_set(ann.get("aliases", []))
         formal = self._as_norm_set(ann.get("scientific_or_formal_names", []))
@@ -4499,21 +4574,16 @@ Return valid JSON with exactly this structure:
         tokens = self._as_norm_set(ann.get("token_set", []))
         parenthetical = self._as_norm_set(ann.get("parenthetical_qualifiers", []))
         raw = self._raw_guess_set(ann)
-
-        # Match extract_pair_features, which adds stripped labels into all_name sets.
         all_names = set()
         all_names.update(canonical)
         all_names.update(aliases)
         all_names.update(formal)
         all_names.update(common)
         all_names.add(stripped_norm)
-
         is_obsolete = bool(ann.get("is_obsolete", False))
-
         has_formal = len(formal) > 0
         has_identifier = len(self._as_norm_set(ann.get("identifier_like_tokens", []))) > 0
         is_reference_like = has_formal or has_identifier
-
         return {
             "stripped": {stripped_norm},
             "canonical": canonical,
@@ -4539,7 +4609,6 @@ Return valid JSON with exactly this structure:
         annotations: Dict[str, Any],
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Set[int]]], Dict[str, Set[int]]]:
         print("[indexes] compiling annotations and building inverted indexes")
-
         compiled = []
         indexes = {
             "stripped": defaultdict(set),
@@ -4552,32 +4621,26 @@ Return valid JSON with exactly this structure:
             "raw": defaultdict(set),
             "all_names": defaultdict(set),
         }
-
         groups = {
             "obsolete": set(),
             "active": set(),
             "reference_like": set(),
             "non_reference_like": set(),
         }
-
         for idx, ent in enumerate(entities):
             ann = annotations[ent]
             rec = self._compiled_term_record(ent, ann)
             compiled.append(rec)
-
             for field in indexes.keys():
                 self._add_index_values(indexes[field], rec[field], idx)
-
             if rec["is_obsolete"]:
                 groups["obsolete"].add(idx)
             else:
                 groups["active"].add(idx)
-
             if rec["is_reference_like"]:
                 groups["reference_like"].add(idx)
             else:
                 groups["non_reference_like"].add(idx)
-
         print("[indexes] done")
         print(f"[indexes] obsolete={len(groups['obsolete'])}, active={len(groups['active'])}")
         return compiled, indexes, groups
@@ -4593,9 +4656,7 @@ Return valid JSON with exactly this structure:
                 continue
             if max_bucket_size is not None and n > max_bucket_size:
                 continue
-
             ents = list(ents_set)
-
             for h in ents:
                 for t in ents:
                     if not include_self and h == t:
@@ -4609,14 +4670,11 @@ Return valid JSON with exactly this structure:
         max_bucket_product: Optional[int] = None,
     ) -> Iterable[Tuple[int, int]]:
         shared_values = set(left_index.keys()) & set(right_index.keys())
-
         for value in shared_values:
             left = list(left_index[value])
             right = list(right_index[value])
-
             if max_bucket_product is not None and len(left) * len(right) > max_bucket_product:
                 continue
-
             for h in left:
                 for t in right:
                     if not include_self and h == t:
@@ -4657,25 +4715,21 @@ Return valid JSON with exactly this structure:
                 indexes["stripped"],
                 include_self=include_self,
             )
-
         elif feature == "canonical_overlap":
             yield from self._ordered_pairs_from_same_bucket(
                 indexes["canonical"],
                 include_self=include_self,
             )
-
         elif feature == "alias_overlap":
             yield from self._ordered_pairs_from_same_bucket(
                 indexes["aliases"],
                 include_self=include_self,
             )
-
         elif feature == "all_name_overlap":
             yield from self._ordered_pairs_from_same_bucket(
                 indexes["all_names"],
                 include_self=include_self,
             )
-
         elif feature == "common_to_formal_overlap":
             yield from self._ordered_pairs_from_cross_indexes(
                 indexes["common"],
@@ -4683,7 +4737,6 @@ Return valid JSON with exactly this structure:
                 include_self=include_self,
                 max_bucket_product=max_cross_bucket_product,
             )
-
         elif feature == "formal_to_common_overlap":
             yield from self._ordered_pairs_from_cross_indexes(
                 indexes["formal"],
@@ -4691,19 +4744,16 @@ Return valid JSON with exactly this structure:
                 include_self=include_self,
                 max_bucket_product=max_cross_bucket_product,
             )
-
         elif feature == "common_to_common_overlap":
             yield from self._ordered_pairs_from_same_bucket(
                 indexes["common"],
                 include_self=include_self,
             )
-
         elif feature == "formal_to_formal_overlap":
             yield from self._ordered_pairs_from_same_bucket(
                 indexes["formal"],
                 include_self=include_self,
             )
-
         elif feature == "canonical_to_formal_overlap":
             yield from self._ordered_pairs_from_cross_indexes(
                 indexes["canonical"],
@@ -4717,7 +4767,6 @@ Return valid JSON with exactly this structure:
                 include_self=include_self,
                 max_bucket_product=max_cross_bucket_product,
             )
-
         elif feature == "canonical_to_common_overlap":
             yield from self._ordered_pairs_from_cross_indexes(
                 indexes["canonical"],
@@ -4731,13 +4780,11 @@ Return valid JSON with exactly this structure:
                 include_self=include_self,
                 max_bucket_product=max_cross_bucket_product,
             )
-
         elif feature == "raw_guess_overlap":
             yield from self._ordered_pairs_from_same_bucket(
                 indexes["raw"],
                 include_self=include_self,
             )
-
         elif feature == "raw_guess_to_canonical_overlap":
             yield from self._ordered_pairs_from_cross_indexes(
                 indexes["raw"],
@@ -4751,7 +4798,6 @@ Return valid JSON with exactly this structure:
                 include_self=include_self,
                 max_bucket_product=max_cross_bucket_product,
             )
-
         elif feature == "raw_guess_to_formal_overlap":
             yield from self._ordered_pairs_from_cross_indexes(
                 indexes["raw"],
@@ -4765,7 +4811,6 @@ Return valid JSON with exactly this structure:
                 include_self=include_self,
                 max_bucket_product=max_cross_bucket_product,
             )
-
         elif feature == "raw_guess_to_common_overlap":
             yield from self._ordered_pairs_from_cross_indexes(
                 indexes["raw"],
@@ -4779,48 +4824,41 @@ Return valid JSON with exactly this structure:
                 include_self=include_self,
                 max_bucket_product=max_cross_bucket_product,
             )
-
         elif feature == "token_overlap":
             yield from self._ordered_pairs_from_same_bucket(
                 indexes["tokens"],
                 include_self=include_self,
                 max_bucket_size=max_token_bucket_size,
             )
-
         elif feature == "parenthetical_overlap":
             yield from self._ordered_pairs_from_same_bucket(
                 indexes["parenthetical"],
                 include_self=include_self,
             )
-
         elif feature == "head_obsolete_tail_active":
             yield from self._ordered_pairs_from_groups(
                 groups["obsolete"],
                 groups["active"],
                 include_self=include_self,
             )
-
         elif feature == "tail_obsolete_head_active":
             yield from self._ordered_pairs_from_groups(
                 groups["active"],
                 groups["obsolete"],
                 include_self=include_self,
             )
-
         elif feature == "head_obsolete_tail_reference_like":
             yield from self._ordered_pairs_from_groups(
                 groups["obsolete"],
                 groups["active"] & groups["reference_like"],
                 include_self=include_self,
             )
-
         elif feature == "tail_obsolete_head_reference_like":
             yield from self._ordered_pairs_from_groups(
                 groups["active"] & groups["reference_like"],
                 groups["obsolete"],
                 include_self=include_self,
             )
-
         elif feature == "exactly_one_side_obsolete":
             yield from self._ordered_pairs_from_groups(
                 groups["obsolete"],
@@ -4832,21 +4870,18 @@ Return valid JSON with exactly this structure:
                 groups["obsolete"],
                 include_self=include_self,
             )
-
         elif feature == "both_sides_obsolete":
             yield from self._ordered_pairs_from_groups(
                 groups["obsolete"],
                 groups["obsolete"],
                 include_self=include_self,
             )
-
         elif feature == "neither_side_obsolete":
             yield from self._ordered_pairs_from_groups(
                 groups["active"],
                 groups["active"],
                 include_self=include_self,
             )
-
         else:
             return
 
@@ -4867,42 +4902,29 @@ Return valid JSON with exactly this structure:
         True if candidate generation is complete with respect to schema gates,
         False if heuristic.
     """
-
         required_all = schema.get("required_all", []) or []
         required_any = schema.get("required_any", []) or []
-
         indexable_required_all = [
             f for f in required_all
             if f in self._exact_indexable_features
         ]
-
         if indexable_required_all:
-            # Complete: every passing pair must satisfy every required_all feature.
-            # Using any one such feature gives a safe superset.
             return "required_all_index", [indexable_required_all[0]], True
-
         if required_any:
             all_req_any_indexable = all(f in self._exact_indexable_features for f in required_any)
             if all_req_any_indexable:
-                # Complete: gate passes if any required_any feature is true.
                 return "required_any_index", list(required_any), True
-
             if pruning_mode == "strict":
                 return "all_pairs", [], True
-
             heuristic_sources = [
                 f for f in required_any
                 if f in self._exact_indexable_features
             ]
             if not heuristic_sources:
                 heuristic_sources = self._heuristic_broad_features[:]
-
             return "heuristic", heuristic_sources, False
-
-        # No required_any and no indexable required_all.
         if pruning_mode == "strict":
             return "all_pairs", [], True
-
         return "heuristic", self._heuristic_broad_features[:], False
 
     def _relation_candidate_pair_iterator(
@@ -4921,7 +4943,6 @@ Return valid JSON with exactly this structure:
             schema=schema,
             pruning_mode=pruning_mode,
         )
-
         if strategy_name == "all_pairs":
             return strategy_name, complete, self._all_ordered_pairs(
                 num_entities,
@@ -4930,7 +4951,6 @@ Return valid JSON with exactly this structure:
 
         def gen() -> Iterable[Tuple[int, int]]:
             seen = set()
-
             for feature in feature_sources:
                 for h, t in self._candidate_pairs_for_feature(
                     feature=feature,
@@ -4945,7 +4965,6 @@ Return valid JSON with exactly this structure:
                         continue
                     seen.add(key)
                     yield h, t
-
         return strategy_name, complete, gen()
 
     def _write_jsonl_row(self, f, row: Dict[str, Any]) -> None:
@@ -4973,13 +4992,10 @@ Return valid JSON with exactly this structure:
             "required_any_satisfied": trace.get("required_any_satisfied", []),
             "supporting_triggered": trace.get("supporting_triggered", []),
         }
-
         if include_features and features is not None:
             row["features"] = features
-
         if include_trace:
             row["trace"] = trace
-
         return row
 
     def _classify_pair_for_relation(
@@ -4997,36 +5013,28 @@ Return valid JSON with exactly this structure:
     ) -> Optional[Dict[str, Any]]:
         h = entities[h_idx]
         t = entities[t_idx]
-
         pair = {
             "ID": f"INFER_{h_idx}_{t_idx}",
             "head": h,
             "tail": t,
             "relation": "UNKNOWN",
         }
-
         features = self._extract_pair_features(pair, annotations)
-
         trace = self._evaluate_relation_with_model(
             schema=schema,
             learned_model=learned_model,
             features=features,
         )
-
         if not trace.get("passed", False):
             return None
-
         prob = float(trace.get("probability", 0.0))
         score = float(trace.get("score", 0.0))
-
         if min_probability is not None and trace.get("used_logreg", False):
             if prob < min_probability:
                 return None
-
         if min_score is not None:
             if score < min_score:
                 return None
-
         return self._make_output_row(
             head=h,
             tail=t,
@@ -5044,18 +5052,14 @@ Return valid JSON with exactly this structure:
     ) -> Iterable[List[Tuple[int, int]]]:
         batch = []
         count = 0
-
         for item in it:
             if max_items is not None and count >= max_items:
                 break
-
             batch.append(item)
             count += 1
-
             if len(batch) >= batch_size:
                 yield batch
                 batch = []
-
         if batch:
             yield batch
 
@@ -5082,13 +5086,10 @@ Return valid JSON with exactly this structure:
         evaluated = 0
         emitted = 0
         start = time.time()
-
         for h_idx, t_idx in pair_iter:
             if max_pairs is not None and evaluated >= max_pairs:
                 break
-
             evaluated += 1
-
             row = self._classify_pair_for_relation(
                 h_idx=h_idx,
                 t_idx=t_idx,
@@ -5102,18 +5103,15 @@ Return valid JSON with exactly this structure:
                 min_probability=min_probability,
                 min_score=min_score,
             )
-
             if row is not None:
                 self._write_jsonl_row(out_f, row)
                 emitted += 1
-
             if evaluated == 1 or evaluated % progress_every == 0:
                 elapsed = time.time() - start
                 print(
                     f"[apply:{relation}] evaluated={evaluated} emitted={emitted} "
                     f"elapsed={self._format_seconds(elapsed)}"
                 )
-
         return evaluated, emitted
 
     def _classify_relation_parallel(
@@ -5136,13 +5134,11 @@ Return valid JSON with exactly this structure:
         evaluated = 0
         emitted = 0
         start = time.time()
-
         batch_iter = self._chunked_iterable(
             pair_iter,
             batch_size=batch_size,
             max_items=max_pairs,
         )
-
         with ProcessPoolExecutor(
             max_workers=workers,
             initializer=ELLMoPipelineLearner._start_worker_process,
@@ -5160,26 +5156,18 @@ Return valid JSON with exactly this structure:
             ),
         ) as ex:
             for rows in ex.map(ELLMoPipelineLearner._classify_batch_in_worker, batch_iter, chunksize=1):
-
-                # We cannot directly see the input batch length here from ex.map output,
-                # so use emitted rows plus batch_size approximation for progress.
-                # Better progress is obtained by wrapping batches below.
                 for row in rows:
                     self._write_jsonl_row(out_f, row)
                     emitted += 1
-
                 evaluated += batch_size
-
                 if evaluated == batch_size or evaluated % progress_every < batch_size:
                     elapsed = time.time() - start
                     print(
                         f"[apply:{relation}] evaluated≈{evaluated} emitted={emitted} "
                         f"elapsed={self._format_seconds(elapsed)}"
                     )
-
         if max_pairs is not None:
             evaluated = min(evaluated, max_pairs)
-
         return evaluated, emitted
 
     def _relation_api(self) -> Any:
@@ -5192,7 +5180,7 @@ Return valid JSON with exactly this structure:
 
     def _relation_chat(self, messages, temperature=0, enable_thinking_override=None):
         enable_thinking = self._relation_settings["enable_thinking"] if enable_thinking_override is None else enable_thinking_override
-        extra_body = None if enable_thinking is None else {  # vLLM options; None for other servers
+        extra_body = None if enable_thinking is None else {
             "chat_template_kwargs": {"enable_thinking": enable_thinking},
             "skip_special_tokens": False
         }
@@ -5209,7 +5197,7 @@ Return valid JSON with exactly this structure:
 
     def _relation_chat_json_schema(self, messages, schema, temperature=0, enable_thinking_override=None):
         enable_thinking = self._relation_settings["enable_thinking"] if enable_thinking_override is None else enable_thinking_override
-        extra_body = None if enable_thinking is None else {  # vLLM options; None for other servers
+        extra_body = None if enable_thinking is None else {
             "chat_template_kwargs": {"enable_thinking": enable_thinking},
             "skip_special_tokens": False
         }
@@ -5298,7 +5286,7 @@ Return valid JSON with exactly this structure:
     ) -> None:
         """Classify the pairs of ``entities`` for each relation and write the rows to ``out`` (JSON lines)."""
         seen, entity_list = set(), []
-        for i, x in enumerate(entities):  # as read_flat_string_list: normalised, unique, non-empty
+        for i, x in enumerate(entities):
             if not isinstance(x, str):
                 raise ValueError(f"entities[{i}] is not a string: {repr(x)}")
             s = self._normalize_space(x)
