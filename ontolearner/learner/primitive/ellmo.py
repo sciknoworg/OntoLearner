@@ -87,7 +87,6 @@ class ELLMoHybridLearner(PrimitiveOntologyLearner):
         model_id: str = "google/gemma-4-31B-it",
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
-        *,
         temperature: Optional[float] = None,
         request_timeout: float = 1200.0,
         max_request_attempts: int = 6,
