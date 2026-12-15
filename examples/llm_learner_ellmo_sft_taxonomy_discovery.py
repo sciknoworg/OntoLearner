@@ -1,7 +1,5 @@
 # Import core modules from the OntoLearner library
 from ontolearner import GeoNames, train_test_split, LearnerPipeline
-
-# Import ELLMo's fine-tuned three-way cross-encoder learner
 from ontolearner.learner.taxonomy_discovery import ELLMoSFTLearner
 
 # 1) Load the GeoNames ontology and split its is-a links into train and test sets

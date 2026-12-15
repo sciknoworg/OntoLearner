@@ -1,10 +1,7 @@
 # Import core modules from the OntoLearner library
 from ontolearner import train_test_split, LearnerPipeline
 from ontolearner.ontology import FOAF
-
-# Import ELLMo's zero-shot prompting learner
 from ontolearner.learner.taxonomy_discovery import ELLMoZSLearner
-
 
 # Fill in your key directly here, and do not commit it
 api_key = ""  # OpenAI API key
