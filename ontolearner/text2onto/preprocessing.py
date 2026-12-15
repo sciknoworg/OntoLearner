@@ -273,9 +273,6 @@ Triples:
         self.random_state = random_state
         self.label_cache: Dict[str, str] = {"disjointWith": "disjoint with"}   # labels already cleaned
 
-    # ------------------------------------------------------------------ #
-    # Entry point
-    # ------------------------------------------------------------------ #
     def preprocess(self,
                    synthetic_data: Union[SyntheticText2OntoData, List[Dict[str, Any]]],
                    ontological_data: OntologyData) -> List[Dict[str, Any]]:
@@ -301,9 +298,6 @@ Triples:
                     len(samples), self.task)
         return samples
 
-    # ------------------------------------------------------------------ #
-    # Steps 1-2: documents -> records, with the LLM adding missing spaces
-    # ------------------------------------------------------------------ #
     def prepare_items(self, synthetic_data: SyntheticText2OntoData) -> List[Dict[str, Any]]:
         """
         Pair every generated document with the pseudo-sentences it was written from (matched by ID). A
@@ -396,9 +390,6 @@ Triples:
         self.label_cache[label] = phrase
         return phrase
 
-    # ------------------------------------------------------------------ #
-    # Step 3: six-stage deep cleaning
-    # ------------------------------------------------------------------ #
     def deep_clean(self, records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Clean every record with ``deep_clean_record``. A record whose cleaning raises an error is logged and
         kept unchanged."""
@@ -580,9 +571,6 @@ Triples:
             corrected.append([new_head, relation, new_tail])
         return new_context, corrected
 
-    # ------------------------------------------------------------------ #
-    # Step 4: alignment filter, an LLM as judge
-    # ------------------------------------------------------------------ #
     def annotate_alignment(self, records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """
         Ask the LLM judge how well each context supports its triples.
@@ -632,9 +620,6 @@ Triples:
         section = getattr(ontological_data, "type_non_taxonomic_relations", None)
         return [[r.head, r.relation, r.tail] for r in (getattr(section, "non_taxonomies", None) or [])]
 
-    # ------------------------------------------------------------------ #
-    # Step 5: task samples (ontology construction or expansion)
-    # ------------------------------------------------------------------ #
     def prepare_samples(self, records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """
         Turn records into the samples of ``task`` (step 5 of the class description). ``preprocess`` calls it
@@ -695,9 +680,6 @@ Triples:
             extended.extend(group[cut:])
         return initial, extended
 
-    # ------------------------------------------------------------------ #
-    # OpenAI requests
-    # ------------------------------------------------------------------ #
     def _call_tool(self, prompt: str, name: str, description: str, properties: Dict[str, Any],
                    attempts: Optional[int]) -> Optional[Dict[str, Any]]:
         """Send ``prompt`` to ``model`` with one function (tool) the model must call, and return the arguments

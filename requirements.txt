@@ -16,11 +16,11 @@ setuptools~=78.1.0
 huggingface-hub~=1.11.0
 transformers~=5.7.0
 torch~=2.8.0
-peft = "^0.21.2"
-datasets = "^5.0.1"
-rank-bm25 = "^0.2.2"
-spacy = "^3.8.21"
-dspy = "^3.5.0"
+peft~=0.21.2
+datasets~=5.0.1
+rank-bm25~=0.2.2
+spacy~=3.8.21
+dspy~=3.5.0
 sentence-transformers~=5.4.1
 scikit-learn~=1.6.1
 bitsandbytes>=0.45.1,<0.46.0; platform_system == "Linux"
