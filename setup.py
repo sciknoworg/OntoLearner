@@ -37,7 +37,8 @@ setup(
         "protobuf<5",
         "Levenshtein",
         "gensim",
-        "openai"
+        "openai",
+        "trl"
     ],
     classifiers=[
         "Development Status :: 5 - Production/Stable",

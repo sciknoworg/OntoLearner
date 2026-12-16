@@ -24,3 +24,4 @@ protobuf<5
 Levenshtein
 gensim
 openai
+trl
