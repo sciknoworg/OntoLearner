@@ -37,7 +37,12 @@ setup(
         "protobuf<5",
         "Levenshtein",
         "gensim",
-        "openai"
+        "openai",
+        "peft>=0.21.2,<0.22.0",
+        "datasets>=5.0.1,<6.0.0",
+        "rank-bm25>=0.2.2,<0.3.0",
+        "spacy>=3.8.21,<4.0.0",
+        "dspy>=3.5.0,<4.0.0"
     ],
     classifiers=[
         "Development Status :: 5 - Production/Stable",

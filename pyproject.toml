@@ -34,6 +34,11 @@ mistral-common = { version = "^1.8.5", extras = ["sentencepiece"] }
 protobuf = "^6.33.5"
 Levenshtein = "*"
 gensim="*"
+peft = "^0.21.2"
+datasets = "^5.0.1"
+rank-bm25 = "^0.2.2"
+spacy = "^3.8.21"
+dspy = "^3.5.0"
 
 [tool.poetry.dev-dependencies]
 ruff = "*"
